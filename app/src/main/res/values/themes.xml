@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.EntropicCast" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/entropic_bg</item>
+        <item name="android:statusBarColor">@color/entropic_bg</item>
+        <item name="android:navigationBarColor">@color/entropic_bg</item>
+        <item name="android:colorAccent">@color/entropic_cyan</item>
+        <item name="android:textColorPrimary">@color/entropic_text_primary</item>
+        <item name="android:textColorSecondary">@color/entropic_text_secondary</item>
+    </style>
+</resources>
