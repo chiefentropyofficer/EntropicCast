@@ -219,11 +219,11 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8) }
         }
 
-        row1.addView(makeActionButton("CAST (PHOTO)", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
+        row1.addView(makeActionButton("CAST (PHOTO)", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
             if (host.isBlank()) {
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required for Test Cast"))
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required"))
             } else {
                 testStreamServer.pushDlnaTestCast(host, mode = "photo") { ok, msg ->
                     mainHandler.post {
@@ -233,13 +233,27 @@ class MainActivity : Activity() {
             }
         })
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(4), 1) })
-        row1.addView(makeActionButton("CAST (MJPEG)", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
+        row1.addView(makeActionButton("CAST (MPEG-TS)", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
             if (host.isBlank()) {
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required for Test Cast"))
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required"))
             } else {
-                testStreamServer.pushDlnaTestCast(host, mode = "video") { ok, msg ->
+                testStreamServer.pushDlnaTestCast(host, mode = "ts") { ok, msg ->
+                    mainHandler.post {
+                        appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
+                    }
+                }
+            }
+        })
+        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(4), 1) })
+        row1.addView(makeActionButton("SLIDESHOW", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
+            refreshActiveLink()
+            val host = hostInput.text.toString().trim()
+            if (host.isBlank()) {
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required"))
+            } else {
+                testStreamServer.pushDlnaTestCast(host, mode = "live_photo") { ok, msg ->
                     mainHandler.post {
                         appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
                     }
