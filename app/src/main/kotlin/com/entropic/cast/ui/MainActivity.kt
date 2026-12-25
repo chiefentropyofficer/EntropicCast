@@ -219,13 +219,27 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8) }
         }
 
-        row1.addView(makeActionButton("TEST CAST (DLNA)", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
+        row1.addView(makeActionButton("CAST (PHOTO)", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
             if (host.isBlank()) {
                 appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required for Test Cast"))
             } else {
-                testStreamServer.pushDlnaTestCast(host) { ok, msg ->
+                testStreamServer.pushDlnaTestCast(host, mode = "photo") { ok, msg ->
+                    mainHandler.post {
+                        appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
+                    }
+                }
+            }
+        })
+        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(4), 1) })
+        row1.addView(makeActionButton("CAST (MJPEG)", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
+            refreshActiveLink()
+            val host = hostInput.text.toString().trim()
+            if (host.isBlank()) {
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required for Test Cast"))
+            } else {
+                testStreamServer.pushDlnaTestCast(host, mode = "video") { ok, msg ->
                     mainHandler.post {
                         appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
                     }
