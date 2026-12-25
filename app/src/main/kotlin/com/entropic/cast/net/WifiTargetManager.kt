@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -16,22 +17,26 @@ import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
+import com.entropic.cast.model.ActiveWifiLink
 import com.entropic.cast.model.WifiTarget
 import java.net.Inet4Address
 
 /**
- * Rootless Wi-Fi target discovery, local credential storage, and no-internet hotspot binding.
+ * Real rootless Wi-Fi discovery, active-link inspection, and no-internet hotspot binding.
  *
- * Passwords are stored strictly in app-private SharedPreferences (never logged or exported).
- * Uses ConnectivityManager.requestNetwork without NET_CAPABILITY_INTERNET so Android does not
- * drop receiver hotspots that lack internet access.
+ * Key Android API 33-36 facts enforced here:
+ *  - WifiManager.startScan()/getScanResults() strictly require ACCESS_FINE_LOCATION.
+ *  - System Location Services toggle MUST be enabled or Android returns empty scan results.
+ *  - Manual Wi-Fi hotspot connections are detected directly via ConnectivityManager.allNetworks.
  */
 class WifiTargetManager(private val context: Context) {
 
     private val appCtx = context.applicationContext
-    private val wifiManager = appCtx.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    val wifiManager = appCtx.getSystemService(Context.WIFI_SERVICE) as WifiManager
     private val connectivityManager =
         appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val locationManager =
+        appCtx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     private val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private var scanReceiver: BroadcastReceiver? = null
@@ -39,15 +44,42 @@ class WifiTargetManager(private val context: Context) {
     @Volatile var boundNetwork: Network? = null
         private set
 
-    fun hasScanPermission(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    fun requiredPermissions(): Array<String> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            )
+        } else {
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+        }
+
+    fun hasFineLocation(): Boolean =
+        appCtx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+
+    fun hasNearbyWifi(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             appCtx.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) ==
                 PackageManager.PERMISSION_GRANTED
         } else {
-            appCtx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
-                PackageManager.PERMISSION_GRANTED
+            true
         }
-    }
+
+    fun hasAllScanPermissions(): Boolean = hasFineLocation() && hasNearbyWifi()
+
+    fun isLocationServiceEnabled(): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            locationManager.isLocationEnabled
+        } else {
+            locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        }
+    }.getOrDefault(false)
 
     fun savedPasswordFor(ssid: String): String? =
         prefs.getString(keyForSsid(ssid), null)?.takeIf { it.isNotEmpty() }
@@ -61,29 +93,61 @@ class WifiTargetManager(private val context: Context) {
         prefs.edit().remove(keyForSsid(ssid)).apply()
     }
 
+    fun findActiveWifiNetwork(): Network? {
+        boundNetwork?.let { return it }
+        @Suppress("DEPRECATION")
+        val all = runCatching { connectivityManager.allNetworks }.getOrDefault(emptyArray())
+        for (net in all) {
+            val caps = connectivityManager.getNetworkCapabilities(net) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return net
+        }
+        val active = connectivityManager.activeNetwork ?: return null
+        val caps = connectivityManager.getNetworkCapabilities(active) ?: return null
+        return if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) active else null
+    }
+
     @SuppressLint("MissingPermission")
-    fun currentWifiInfo(): WifiInfo? = runCatching { wifiManager.connectionInfo }.getOrNull()
+    fun inspectActiveWifiLink(): ActiveWifiLink {
+        val net = findActiveWifiNetwork()
+        val info: WifiInfo? = runCatching { wifiManager.connectionInfo }.getOrNull()
+        val lp = net?.let { connectivityManager.getLinkProperties(it) }
+        val caps = net?.let { connectivityManager.getNetworkCapabilities(it) }
 
-    fun currentLinkSpeedMbps(): Int = currentWifiInfo()?.linkSpeed?.coerceAtLeast(1) ?: 54
+        val ssidRaw = info?.ssid?.removePrefix("\"")?.removeSuffix("\"").orEmpty()
+        val ssid = if (ssidRaw.isBlank() || ssidRaw == "<unknown ssid>") "(hidden/unknown)" else ssidRaw
 
-    fun currentRssiDbm(): Int = currentWifiInfo()?.rssi ?: -70
+        val phoneIp = lp?.linkAddresses
+            ?.mapNotNull { it.address as? Inet4Address }
+            ?.firstOrNull { !it.isLoopbackAddress }
+            ?.hostAddress.orEmpty()
 
-    fun currentGatewayIp(): String? {
-        val active = boundNetwork ?: connectivityManager.activeNetwork ?: return null
-        val lp = connectivityManager.getLinkProperties(active) ?: return null
-        return lp.routes
-            .firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
-            ?.gateway?.hostAddress
-            ?: lp.dhcpServerAddress?.hostAddress
+        val gatewayIp = lp?.routes
+            ?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
+            ?.gateway?.hostAddress.orEmpty()
+
+        val dhcpIp = lp?.dhcpServerAddress?.hostAddress.orEmpty()
+        val effectiveGw = gatewayIp.ifBlank { dhcpIp }.ifBlank { inferSubnetDotOne(phoneIp) }
+
+        val connected = net != null || phoneIp.isNotBlank()
+        return ActiveWifiLink(
+            connected = connected,
+            ssid = ssid,
+            phoneIp = phoneIp,
+            gatewayIp = effectiveGw,
+            dhcpServerIp = dhcpIp,
+            linkSpeedMbps = info?.linkSpeed ?: -1,
+            rssiDbm = info?.rssi ?: -127,
+            frequencyMhz = info?.frequency ?: -1,
+            hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        )
     }
 
     @SuppressLint("MissingPermission")
     fun readCachedTargets(): List<WifiTarget> {
-        if (!hasScanPermission()) return emptyList()
-        val connectedSsid = currentWifiInfo()?.ssid
-            ?.removePrefix("\"")?.removeSuffix("\"")
-            ?.takeIf { it != "<unknown ssid>" }
-            .orEmpty()
+        if (!hasFineLocation()) return emptyList()
+        val connectedSsid = runCatching {
+            wifiManager.connectionInfo?.ssid?.removePrefix("\"")?.removeSuffix("\"")
+        }.getOrNull()?.takeIf { it != "<unknown ssid>" }.orEmpty()
 
         val results: List<ScanResult> = runCatching { wifiManager.scanResults }.getOrDefault(emptyList())
         val bestBySsid = LinkedHashMap<String, ScanResult>()
@@ -91,9 +155,7 @@ class WifiTargetManager(private val context: Context) {
             val ssid = sr.SSID.orEmpty().trim()
             if (ssid.isEmpty()) continue
             val prev = bestBySsid[ssid]
-            if (prev == null || sr.level > prev.level) {
-                bestBySsid[ssid] = sr
-            }
+            if (prev == null || sr.level > prev.level) bestBySsid[ssid] = sr
         }
         return bestBySsid.values
             .sortedByDescending { it.level }
@@ -115,16 +177,33 @@ class WifiTargetManager(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    fun startScan(onResults: (List<WifiTarget>, Boolean) -> Unit) {
-        if (!hasScanPermission()) {
-            onResults(emptyList(), false)
+    fun startScan(onResults: (targets: List<WifiTarget>, statusNote: String) -> Unit) {
+        if (!hasFineLocation()) {
+            onResults(emptyList(), "BLOCKED: ACCESS_FINE_LOCATION not granted (required even on Android 13-16)")
+            return
+        }
+        if (!isLocationServiceEnabled()) {
+            onResults(readCachedTargets(), "BLOCKED: System Location toggle is OFF (Android hides Wi-Fi scan results when Location is off)")
+            return
+        }
+        if (!wifiManager.isWifiEnabled) {
+            onResults(emptyList(), "BLOCKED: Wi-Fi radio is turned OFF")
             return
         }
         unregisterScanReceiver()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
+                val updated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    intent?.getBooleanExtra(WifiManager.EXTRA_RESULTS_UPDATED, false) ?: false
+                } else true
                 unregisterScanReceiver()
-                onResults(readCachedTargets(), true)
+                val list = readCachedTargets()
+                val note = if (updated) {
+                    "Live scan complete: ${list.size} SSID(s)"
+                } else {
+                    "Scan throttled (4/2min limit): ${list.size} cached SSID(s)"
+                }
+                onResults(list, note)
             }
         }
         scanReceiver = receiver
@@ -137,7 +216,8 @@ class WifiTargetManager(private val context: Context) {
         val started = runCatching { wifiManager.startScan() }.getOrDefault(false)
         if (!started) {
             unregisterScanReceiver()
-            onResults(readCachedTargets(), false)
+            val list = readCachedTargets()
+            onResults(list, "startScan() returned false (throttled or denied): ${list.size} cached SSID(s)")
         }
     }
 
@@ -148,9 +228,8 @@ class WifiTargetManager(private val context: Context) {
     ) {
         releaseBoundNetwork()
         val specBuilder = WifiNetworkSpecifier.Builder().setSsid(ssid)
-        if (!password.isNullOrEmpty()) {
-            specBuilder.setWpa2Passphrase(password)
-        }
+        if (!password.isNullOrEmpty()) specBuilder.setWpa2Passphrase(password)
+
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -161,15 +240,14 @@ class WifiTargetManager(private val context: Context) {
             override fun onAvailable(network: Network) {
                 boundNetwork = network
                 connectivityManager.bindProcessToNetwork(network)
-                val gw = currentGatewayIp()
-                if (!password.isNullOrEmpty()) {
-                    savePasswordFor(ssid, password)
-                }
-                onStatus(true, "Bound without internet requirement${if (gw != null) " (gw $gw)" else ""}", gw)
+                val link = inspectActiveWifiLink()
+                if (!password.isNullOrEmpty()) savePasswordFor(ssid, password)
+                val gw = link.gatewayIp.takeIf { it.isNotBlank() }
+                onStatus(true, "Bound to $ssid (phone=${link.phoneIp}, gw=${gw ?: "unknown"})", gw)
             }
 
             override fun onUnavailable() {
-                onStatus(false, "Network unavailable or passphrase rejected", null)
+                onStatus(false, "Network unavailable, cancelled, or passkey rejected", null)
             }
 
             override fun onLost(network: Network) {
@@ -190,19 +268,20 @@ class WifiTargetManager(private val context: Context) {
     }
 
     fun releaseBoundNetwork() {
-        networkCallback?.let { cb ->
-            runCatching { connectivityManager.unregisterNetworkCallback(cb) }
-        }
+        networkCallback?.let { cb -> runCatching { connectivityManager.unregisterNetworkCallback(cb) } }
         networkCallback = null
         boundNetwork = null
         runCatching { connectivityManager.bindProcessToNetwork(null) }
     }
 
     fun unregisterScanReceiver() {
-        scanReceiver?.let { r ->
-            runCatching { appCtx.unregisterReceiver(r) }
-        }
+        scanReceiver?.let { r -> runCatching { appCtx.unregisterReceiver(r) } }
         scanReceiver = null
+    }
+
+    private fun inferSubnetDotOne(phoneIp: String): String {
+        val parts = phoneIp.split(".")
+        return if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}.1" else ""
     }
 
     private fun securityLabel(caps: String): String {
