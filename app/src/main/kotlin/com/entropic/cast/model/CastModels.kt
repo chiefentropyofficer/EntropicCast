@@ -1,18 +1,5 @@
 package com.entropic.cast.model
 
-/**
- * The seven ConduitCube-inspired slots for wireless casting adapters.
- */
-enum class CastSlot(val index: Int, val label: String) {
-    LINK(1, "Link"),
-    TRUST(2, "Trust"),
-    TALK(3, "Talk"),
-    VIDEO(4, "Video"),
-    PACK(5, "Pack"),
-    SEND(6, "Send"),
-    SUSTAIN(7, "Sustain")
-}
-
 enum class ProbeLevel {
     INFO,
     STEP,
@@ -45,6 +32,18 @@ data class PortProbeResult(
     val latencyMs: Long = -1L
 )
 
+data class ActiveWifiLink(
+    val connected: Boolean,
+    val ssid: String,
+    val phoneIp: String,
+    val gatewayIp: String,
+    val dhcpServerIp: String,
+    val linkSpeedMbps: Int,
+    val rssiDbm: Int,
+    val frequencyMhz: Int,
+    val hasInternet: Boolean
+)
+
 data class WifiTarget(
     val ssid: String,
     val bssid: String,
@@ -73,26 +72,12 @@ data class WifiTarget(
         }
 }
 
-enum class SeesawPhase(val label: String) {
-    CLIMBING("CLIMBING"),
-    BALANCED("BALANCED"),
-    THROTTLING("THROTTLING"),
-    BREAK_RECOVERY("BREAK RECOVERY"),
-    FLOOR_GUARD("FLOOR GUARD")
-}
-
-data class SeesawSnapshot(
-    val targetBitrateBps: Int,
-    val targetFps: Int,
-    val bitsPerFrame: Int,
-    val upperCeilingBps: Int,
-    val usabilityFloorBps: Int,
-    val measuredLatencyMs: Float,
-    val linkSpeedMbps: Int,
-    val rssiDbm: Int,
-    val activityScore: Float,
-    val phase: SeesawPhase,
-    val reason: String
+data class SsdpDevice(
+    val location: String,
+    val server: String,
+    val st: String,
+    val usn: String,
+    val sourceIp: String
 )
 
 data class EncoderCandidate(
@@ -107,20 +92,11 @@ data class EncoderCandidate(
     val score: Int
 )
 
-enum class FrameSourceMode(val label: String) {
-    SANDBOX_TEST("Sandbox Test"),
-    VIEWPORT_MIRROR("1:1 Viewport")
-}
-
-/**
- * Measured receiver capability snapshot (analogous to EntropicLinux SiliconVector).
- */
 data class ReceiverVector(
     val targetHost: String = "",
-    val linkBoundWithoutInternet: Boolean = false,
+    val openPorts: List<Int> = emptyList(),
+    val ssdpLocations: List<String> = emptyList(),
+    val mdnsReplies: List<String> = emptyList(),
     val wfdDialIn7236: PortVerdict = PortVerdict.UNKNOWN,
-    val airPlay7000: PortVerdict = PortVerdict.UNKNOWN,
-    val airPlay7100: PortVerdict = PortVerdict.UNKNOWN,
-    val dlna60099: PortVerdict = PortVerdict.UNKNOWN,
     val lastReason: String = "Idle"
 )
