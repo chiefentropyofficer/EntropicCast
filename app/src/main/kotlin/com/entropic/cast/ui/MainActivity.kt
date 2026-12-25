@@ -1,13 +1,15 @@
 package com.entropic.cast.ui
 
-import android.Manifest
 import android.app.Activity
-import android.content.pm.PackageManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.graphics.Typeface
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -15,43 +17,39 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import com.entropic.cast.codec.BitrateSeesawEngine
 import com.entropic.cast.codec.CodecToolbox
-import com.entropic.cast.model.PortVerdict
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import com.entropic.cast.model.ReceiverVector
 import com.entropic.cast.model.WifiTarget
 import com.entropic.cast.net.WifiTargetManager
 import com.entropic.cast.probe.CastProbeEngine
-import com.entropic.cast.sandbox.SandboxTestFrameView
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * EntropicCast Phase 1 Probe Console.
+ * EntropicCast Real Probe Console (Step 0 + Step 1).
  *
- * Brings together:
- *  - Isolated ConduitCube-inspired Sandbox Test Frame visual
- *  - Hardware-first CodecToolbox + real-time BitrateSeesawEngine telemetry
- *  - Nearby Wi-Fi target list with beautified inline password prompt & local storage
- *  - Live Diagnostic Box showing door-knock probes (7236 / 7000 / 7100 / 60099)
+ * Zero simulated metrics, zero fake animations:
+ *  - Auto-detects active Wi-Fi link (phone IP, gateway IP, SSID, RSSI, link speed)
+ *  - Enforces ACCESS_FINE_LOCATION + Location Services check on Android 13-16
+ *  - Runs real SSDP M-SEARCH, mDNS AirPlay/RAOP query, bounded TCP port sweep,
+ *    raw HTTP probes, DLNA XML fetch, and inbound TCP 7236 listener
  */
 class MainActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val seesaw = BitrateSeesawEngine()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private lateinit var wifiManager: WifiTargetManager
     private lateinit var probeEngine: CastProbeEngine
-    private lateinit var sandboxView: SandboxTestFrameView
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
+    private lateinit var linkInfoText: TextView
     private lateinit var hostInput: EditText
-    private lateinit var seesawBadge: TextView
     private lateinit var encoderLabel: TextView
+    private lateinit var wifiStatusText: TextView
     private lateinit var wifiListContainer: LinearLayout
     private lateinit var diagText: TextView
     private lateinit var diagScroll: ScrollView
@@ -59,25 +57,33 @@ class MainActivity : Activity() {
     private val logLines = ArrayDeque<String>()
     private var targets: List<WifiTarget> = emptyList()
     private var expandedSsid: String? = null
-    private var latestActivity = 0.45f
-    private var vector = ReceiverVector()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         wifiManager = WifiTargetManager(this)
         probeEngine = CastProbeEngine(
+            wifiManager = wifiManager.wifiManager,
             onLog = { entry -> mainHandler.post { appendLog(entry) } },
             onVectorUpdate = { v -> mainHandler.post { updateVectorUi(v) } }
         )
 
         setContentView(buildRootLayout())
         inspectEncoders()
-        ensureWifiPermissionAndScan()
-        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "INIT", "EntropicCast Phase 1 Probe Console ready"))
+        refreshActiveLink()
+        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "INIT", "EntropicCast v0.2 Real Probe Console"))
+        if (!wifiManager.hasAllScanPermissions()) {
+            requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
+        } else {
+            runWifiScan()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshActiveLink()
     }
 
     override fun onDestroy() {
-        sandboxView.stopSignal()
         wifiManager.unregisterScanReceiver()
         probeEngine.stopAll()
         wifiManager.releaseBoundNetwork()
@@ -93,13 +99,11 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(16), dp(14), dp(24))
         }
-
         root.addView(buildHeader())
-        root.addView(buildSandboxCard())
+        root.addView(buildActiveLinkCard())
         root.addView(buildProbeControlCard())
-        root.addView(buildWifiCard())
         root.addView(buildDiagnosticCard())
-
+        root.addView(buildWifiCard())
         scroll.addView(root)
         return scroll
     }
@@ -130,116 +134,156 @@ class MainActivity : Activity() {
             paint.isFakeBoldText = true
         })
         statusLabel = TextView(this).apply {
-            text = "Probe Console • Pure Kotlin • Rootless"
+            text = "Real Network Probe • No Simulated Data"
             setTextColor(EntropicCastTheme.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         }
         titleCol.addView(statusLabel)
         row.addView(titleCol)
 
-        seesawBadge = EntropicCastTheme.makeBadge(this, "SEESAW", EntropicCastTheme.CYAN, EntropicCastTheme.SURFACE)
-        row.addView(seesawBadge)
+        row.addView(EntropicCastTheme.makeBadge(this, "v0.2", EntropicCastTheme.CYAN, EntropicCastTheme.SURFACE))
         return row
     }
 
-    private fun buildSandboxCard(): View {
-        val card = makeSectionCard("SANDBOX TEST FRAME & VBR SEESAW")
-        sandboxView = SandboxTestFrameView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(170)
-            ).apply { topMargin = dp(8) }
-            onActivitySample = { activity ->
-                latestActivity = activity
-                tickSeesawTelemetry()
-            }
-        }
-        card.addView(sandboxView)
-
-        encoderLabel = TextView(this).apply {
-            text = "Checking MediaCodec hardware encoders..."
-            setTextColor(EntropicCastTheme.TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+    private fun buildActiveLinkCard(): View {
+        val card = makeSectionCard("ACTIVE WI-FI LINK & HARDWARE CHECK")
+        linkInfoText = TextView(this).apply {
+            setTextColor(EntropicCastTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+            ).apply { topMargin = dp(6) }
+        }
+        card.addView(linkInfoText)
+
+        encoderLabel = TextView(this).apply {
+            setTextColor(EntropicCastTheme.TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
         }
         card.addView(encoderLabel)
-        return card
-    }
 
-    private fun buildProbeControlCard(): View {
-        val card = makeSectionCard("RECEIVER DOOR PROBE (7236 / 7000 / 7100 / 60099)")
-        val row = LinearLayout(this).apply {
+        val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.END
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
+        btnRow.addView(makeActionButton("LOC SETTINGS", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.AMBER) {
+            runCatching { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(8)
+        })
+        btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        btnRow.addView(makeActionButton("REFRESH LINK", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
+            refreshActiveLink()
+        })
+        card.addView(btnRow)
+        return card
+    }
+
+    private fun buildProbeControlCard(): View {
+        val card = makeSectionCard("REAL PROBE (SSDP + mDNS + PORT SWEEP + HTTP + 7236)")
         hostInput = EditText(this).apply {
-            hint = "Receiver IP (auto-fills on bind)"
+            hint = "Target IP (auto-filled from gateway)"
             setHintTextColor(EntropicCastTheme.TEXT_MUTED)
             setTextColor(EntropicCastTheme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setSingleLine(true)
             background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.BG, EntropicCastTheme.BORDER, 8f)
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
         }
-        row.addView(hostInput)
+        card.addView(hostInput)
 
-        row.addView(makeActionButton("PROBE", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
-            val host = hostInput.text.toString().ifBlank { wifiManager.currentGatewayIp().orEmpty() }
-            if (host.isNotBlank()) hostInput.setText(host)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        row.addView(makeActionButton("COPY REPORT", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
+            copyReportToClipboard()
+        })
+        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        row.addView(makeActionButton("STOP", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CRIMSON) {
+            probeEngine.stopAll()
+        })
+        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        row.addView(makeActionButton("RUN PROBE", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
+            refreshActiveLink()
+            val host = hostInput.text.toString().trim()
             probeEngine.runFullProbe(host)
         })
         card.addView(row)
         return card
     }
 
+    private fun buildDiagnosticCard(): View {
+        val card = makeSectionCard("RAW PROBE OUTPUT")
+        diagScroll = ScrollView(this).apply {
+            background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.SHELL_BG, EntropicCastTheme.BORDER, 8f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(260)
+            ).apply { topMargin = dp(8) }
+        }
+        diagText = TextView(this).apply {
+            setTextColor(EntropicCastTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        diagScroll.addView(diagText)
+        card.addView(diagScroll)
+        return card
+    }
+
     private fun buildWifiCard(): View {
-        val card = makeSectionCard("WI-FI TARGETS (TAP SECURED SSID FOR INLINE PASSKEY)")
+        val card = makeSectionCard("NEARBY WI-FI TARGETS (REQUIRES FINE LOCATION + LOC ON)")
+        wifiStatusText = TextView(this).apply {
+            text = "Idle"
+            setTextColor(EntropicCastTheme.TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+        card.addView(wifiStatusText)
+
         val scanRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(4); bottomMargin = dp(8) }
+            ).apply { topMargin = dp(6); bottomMargin = dp(8) }
         }
         scanRow.addView(makeActionButton("SCAN WIFI", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
-            ensureWifiPermissionAndScan()
+            if (!wifiManager.hasAllScanPermissions()) {
+                requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
+            } else {
+                runWifiScan()
+            }
         })
         card.addView(scanRow)
 
         wifiListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         card.addView(wifiListContainer)
-        return card
-    }
-
-    private fun buildDiagnosticCard(): View {
-        val card = makeSectionCard("LIVE PROBE DIAGNOSTICS")
-        diagScroll = ScrollView(this).apply {
-            background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.SHELL_BG, EntropicCastTheme.BORDER, 8f)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(210)
-            ).apply { topMargin = dp(8) }
-        }
-        diagText = TextView(this).apply {
-            setTextColor(EntropicCastTheme.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-        }
-        diagScroll.addView(diagText)
-        card.addView(diagScroll)
         return card
     }
 
@@ -263,60 +307,61 @@ class MainActivity : Activity() {
         TextView(this).apply {
             text = label
             setTextColor(fg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             paint.isFakeBoldText = true
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             background = EntropicCastTheme.cardDrawable(this@MainActivity, bg, EntropicCastTheme.BORDER, 8f)
             setOnClickListener { onClick() }
         }
 
-    private fun inspectEncoders() {
-        val best = CodecToolbox.discoverVideoEncoders(CodecToolbox.MIME_AVC, 1280, 720).firstOrNull()
-        encoderLabel.text = if (best != null) {
-            "Best H.264: ${best.name} (hw=${best.isHardware}, lowLat=${best.isLowLatency}, score=${best.score})"
-        } else {
-            "No H.264 encoder reported by MediaCodecList"
+    private fun refreshActiveLink() {
+        val link = wifiManager.inspectActiveWifiLink()
+        val locOn = wifiManager.isLocationServiceEnabled()
+        val fineOk = wifiManager.hasFineLocation()
+        val nearbyOk = wifiManager.hasNearbyWifi()
+        linkInfoText.text = buildString {
+            appendLine("Wi-Fi: ${if (link.connected) link.ssid else "NOT CONNECTED"} | Internet=${link.hasInternet}")
+            appendLine("Phone: ${link.phoneIp.ifBlank { "-" }} | Gateway: ${link.gatewayIp.ifBlank { "-" }}")
+            appendLine("Radio: ${link.linkSpeedMbps} Mbps | ${link.rssiDbm} dBm | ${link.frequencyMhz} MHz")
+            append("Perms: FINE=$fineOk NEARBY=$nearbyOk LOC_ON=$locOn")
+        }
+        if (link.gatewayIp.isNotBlank() && hostInput.text.isNullOrBlank()) {
+            hostInput.setText(link.gatewayIp)
         }
     }
 
-    private fun tickSeesawTelemetry() {
-        val snap = seesaw.step(
-            measuredLatencyMs = 42f, // Phase 1 sandbox baseline; replaced by measured RTT in Phase 2
-            linkSpeedMbps = wifiManager.currentLinkSpeedMbps(),
-            rssiDbm = wifiManager.currentRssiDbm(),
-            frameActivity = latestActivity
-        )
-        sandboxView.updateSeesaw(snap)
-        seesawBadge.text = "${String.format(Locale.US, "%.1f", snap.targetBitrateBps / 1_000_000f)}M • ${snap.phase.label}"
+    private fun inspectEncoders() {
+        val best = CodecToolbox.discoverVideoEncoders(CodecToolbox.MIME_AVC, 1280, 720).firstOrNull()
+        encoderLabel.text = if (best != null) {
+            "H.264 HW: ${best.name} (hw=${best.isHardware}, lowLat=${best.isLowLatency})"
+        } else {
+            "H.264: no encoder reported by MediaCodecList"
+        }
     }
 
-    private fun ensureWifiPermissionAndScan() {
-        if (wifiManager.hasScanPermission()) {
-            appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "WIFI", "Scanning nearby SSIDs..."))
-            wifiManager.startScan { found, live ->
-                mainHandler.post {
-                    targets = found
-                    renderWifiTargets()
-                    val note = if (live) "Found ${found.size} Wi-Fi targets" else "Showing ${found.size} cached targets (scan throttled)"
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "WIFI", note))
-                }
+    private fun runWifiScan() {
+        wifiStatusText.text = "Scanning..."
+        wifiManager.startScan { found, note ->
+            mainHandler.post {
+                targets = found
+                wifiStatusText.text = note
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), if (note.startsWith("BLOCKED")) ProbeLevel.FAIL else ProbeLevel.INFO, "WIFI", note))
+                renderWifiTargets()
             }
-        } else {
-            val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                Manifest.permission.NEARBY_WIFI_DEVICES
-            } else {
-                Manifest.permission.ACCESS_FINE_LOCATION
-            }
-            requestPermissions(arrayOf(perm), REQ_WIFI_PERM)
         }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_WIFI_PERM && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            ensureWifiPermissionAndScan()
-        } else {
-            appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "WIFI", "Wi-Fi scan permission denied"))
+        refreshActiveLink()
+        if (requestCode == REQ_WIFI_PERM) {
+            if (wifiManager.hasFineLocation()) {
+                runWifiScan()
+            } else {
+                val msg = "ACCESS_FINE_LOCATION denied — Android 13-16 blocks Wi-Fi scans without it"
+                wifiStatusText.text = msg
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.FAIL, "WIFI", msg))
+            }
         }
     }
 
@@ -324,57 +369,67 @@ class MainActivity : Activity() {
         wifiListContainer.removeAllViews()
         if (targets.isEmpty()) {
             wifiListContainer.addView(TextView(this).apply {
-                text = "No SSIDs visible yet. Tap SCAN WIFI."
+                text = "No SSIDs returned. Check FINE=true and LOC_ON=true above."
                 setTextColor(EntropicCastTheme.TEXT_MUTED)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 setPadding(dp(4), dp(6), dp(4), dp(6))
             })
             return
         }
         for (t in targets) {
-            val row = WifiTargetRowView.build(
-                context = this,
-                target = t,
-                expanded = (expandedSsid == t.ssid),
-                savedPassword = wifiManager.savedPasswordFor(t.ssid),
-                onToggleExpand = {
-                    expandedSsid = if (expandedSsid == t.ssid) null else t.ssid
-                    renderWifiTargets()
-                },
-                onConnect = { pw ->
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "LINK", "Requesting no-internet link to ${t.ssid}..."))
-                    wifiManager.connectAndBindWithoutInternet(t.ssid, pw) { ok, msg, gw ->
-                        mainHandler.post {
-                            appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "LINK", msg))
-                            if (ok && !gw.isNullOrBlank()) {
-                                hostInput.setText(gw)
-                                expandedSsid = null
+            wifiListContainer.addView(
+                WifiTargetRowView.build(
+                    context = this,
+                    target = t,
+                    expanded = (expandedSsid == t.ssid),
+                    savedPassword = wifiManager.savedPasswordFor(t.ssid),
+                    onToggleExpand = {
+                        expandedSsid = if (expandedSsid == t.ssid) null else t.ssid
+                        renderWifiTargets()
+                    },
+                    onConnect = { pw ->
+                        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "LINK", "Binding without internet to ${t.ssid}..."))
+                        wifiManager.connectAndBindWithoutInternet(t.ssid, pw) { ok, msg, gw ->
+                            mainHandler.post {
+                                appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "LINK", msg))
+                                if (ok && !gw.isNullOrBlank()) {
+                                    hostInput.setText(gw)
+                                    expandedSsid = null
+                                }
+                                refreshActiveLink()
+                                targets = wifiManager.readCachedTargets()
+                                renderWifiTargets()
                             }
-                            targets = wifiManager.readCachedTargets()
-                            renderWifiTargets()
                         }
+                    },
+                    onForget = {
+                        wifiManager.forgetPasswordFor(t.ssid)
+                        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "LINK", "Cleared saved passkey for ${t.ssid}"))
+                        targets = wifiManager.readCachedTargets()
+                        renderWifiTargets()
                     }
-                },
-                onForget = {
-                    wifiManager.forgetPasswordFor(t.ssid)
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "LINK", "Cleared saved passkey for ${t.ssid}"))
-                    targets = wifiManager.readCachedTargets()
-                    renderWifiTargets()
-                }
+                )
             )
-            wifiListContainer.addView(row)
         }
     }
 
     private fun updateVectorUi(v: ReceiverVector) {
-        vector = v
-        val openAny = v.wfdDialIn7236 == PortVerdict.OPEN_SERVICE ||
-            v.airPlay7000 == PortVerdict.OPEN_SERVICE ||
-            v.airPlay7100 == PortVerdict.OPEN_SERVICE ||
-            v.dlna60099 == PortVerdict.OPEN_SERVICE
-        val dotColor = if (openAny) EntropicCastTheme.EMERALD else EntropicCastTheme.AMBER
-        statusDot.background = EntropicCastTheme.dotDrawable(dotColor)
+        val hit = v.openPorts.isNotEmpty() || v.ssdpLocations.isNotEmpty() || v.mdnsReplies.isNotEmpty()
+        statusDot.background = EntropicCastTheme.dotDrawable(if (hit) EntropicCastTheme.EMERALD else EntropicCastTheme.AMBER)
         statusLabel.text = v.lastReason
+    }
+
+    private fun copyReportToClipboard() {
+        val report = buildString {
+            appendLine("=== EntropicCast Probe Report ===")
+            appendLine(linkInfoText.text)
+            appendLine(encoderLabel.text)
+            appendLine("--- Log ---")
+            for (l in logLines) appendLine(l)
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("EntropicCast Probe Report", report))
+        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "CLIP", "Copied report to clipboard"))
     }
 
     private fun appendLog(entry: ProbeLogEntry) {
@@ -388,6 +443,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_WIFI_PERM = 4101
-        private const val MAX_LOG_LINES = 120
+        private const val MAX_LOG_LINES = 200
     }
 }
