@@ -24,18 +24,18 @@ import com.entropic.cast.model.ReceiverVector
 import com.entropic.cast.model.WifiTarget
 import com.entropic.cast.net.WifiTargetManager
 import com.entropic.cast.probe.CastProbeEngine
+import com.entropic.cast.stream.TestStreamServer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * EntropicCast Real Probe Console (Step 0 + Step 1).
+ * EntropicCast Phase 2B Real Test Streamer Console.
  *
- * Zero simulated metrics, zero fake animations:
- *  - Auto-detects active Wi-Fi link (phone IP, gateway IP, SSID, RSSI, link speed)
- *  - Enforces ACCESS_FINE_LOCATION + Location Services check on Android 13-16
- *  - Runs real SSDP M-SEARCH, mDNS AirPlay/RAOP query, bounded TCP port sweep,
- *    raw HTTP probes, DLNA XML fetch, and inbound TCP 7236 listener
+ * Integrates:
+ *  - Real DLNA/UPnP test casting over embedded local HTTP media server
+ *  - Multicast SSDP/mDNS real probes & raw TCP port sweeping
+ *  - Timestamped diagnostics with 1-click export to /Downloads
  */
 class MainActivity : Activity() {
 
@@ -44,6 +44,8 @@ class MainActivity : Activity() {
 
     private lateinit var wifiManager: WifiTargetManager
     private lateinit var probeEngine: CastProbeEngine
+    private lateinit var testStreamServer: TestStreamServer
+
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
     private lateinit var linkInfoText: TextView
@@ -60,6 +62,9 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         wifiManager = WifiTargetManager(this)
+        testStreamServer = TestStreamServer(this) { entry ->
+            mainHandler.post { appendLog(entry) }
+        }
         probeEngine = CastProbeEngine(
             wifiManager = wifiManager.wifiManager,
             onLog = { entry -> mainHandler.post { appendLog(entry) } },
@@ -69,7 +74,7 @@ class MainActivity : Activity() {
         setContentView(buildRootLayout())
         inspectEncoders()
         refreshActiveLink()
-        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "INIT", "EntropicCast v0.2 Real Probe Console"))
+        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "INIT", "EntropicCast v0.3 Phase 2B Test Cast Console"))
         if (!wifiManager.hasAllScanPermissions()) {
             requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
         } else {
@@ -83,6 +88,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        testStreamServer.stopServer()
         wifiManager.unregisterScanReceiver()
         probeEngine.stopAll()
         wifiManager.releaseBoundNetwork()
@@ -133,14 +139,14 @@ class MainActivity : Activity() {
             paint.isFakeBoldText = true
         })
         statusLabel = TextView(this).apply {
-            text = "Real Network Probe • No Simulated Data"
+            text = "Phase 2B • Real DLNA/HTTP Test Streamer"
             setTextColor(EntropicCastTheme.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         }
         titleCol.addView(statusLabel)
         row.addView(titleCol)
 
-        row.addView(EntropicCastTheme.makeBadge(this, "v0.2", EntropicCastTheme.CYAN, EntropicCastTheme.SURFACE))
+        row.addView(EntropicCastTheme.makeBadge(this, "v0.3", EntropicCastTheme.CYAN, EntropicCastTheme.SURFACE))
         return row
     }
 
@@ -178,8 +184,6 @@ class MainActivity : Activity() {
         }
         btnRow.addView(makeActionButton("LOC SETTINGS", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.AMBER) {
             runCatching { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
-        }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(8)
         })
         btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
         btnRow.addView(makeActionButton("REFRESH LINK", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
@@ -190,7 +194,7 @@ class MainActivity : Activity() {
     }
 
     private fun buildProbeControlCard(): View {
-        val card = makeSectionCard("REAL PROBE (SSDP + mDNS + PORT SWEEP + HTTP + 7236)")
+        val card = makeSectionCard("PROBE & REAL TEST CAST CONTROLS")
         hostInput = EditText(this).apply {
             hint = "Target IP (auto-filled from gateway)"
             setHintTextColor(EntropicCastTheme.TEXT_MUTED)
@@ -206,7 +210,7 @@ class MainActivity : Activity() {
         }
         card.addView(hostInput)
 
-        val row = LinearLayout(this).apply {
+        val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
             layoutParams = LinearLayout.LayoutParams(
@@ -214,31 +218,58 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
-        row.addView(makeActionButton("HANDSHAKE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.EMERALD) {
+
+        row1.addView(makeActionButton("TEST CAST (DLNA)", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
+            refreshActiveLink()
+            val host = hostInput.text.toString().trim()
+            if (host.isBlank()) {
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required for Test Cast"))
+            } else {
+                testStreamServer.pushDlnaTestCast(host) { ok, msg ->
+                    mainHandler.post {
+                        appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
+                    }
+                }
+            }
+        })
+        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+        row1.addView(makeActionButton("HANDSHAKE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
             HandshakeConsoleDialog.show(this, host)
         })
-        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-        row.addView(makeActionButton("COPY", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
+        card.addView(row1)
+
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+
+        row2.addView(makeActionButton("COPY", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
             copyReportToClipboard()
         })
-        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-        row.addView(makeActionButton("STOP", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CRIMSON) {
+        row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+        row2.addView(makeActionButton("STOP", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CRIMSON) {
             probeEngine.stopAll()
+            testStreamServer.stopServer()
         })
-        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-        row.addView(makeActionButton("PROBE", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
+        row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+        row2.addView(makeActionButton("PROBE", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
             probeEngine.runFullProbe(host)
         })
-        card.addView(row)
+        card.addView(row2)
+
         return card
     }
 
     private fun buildDiagnosticCard(): View {
-        val card = makeSectionCard("RAW PROBE OUTPUT")
+        val card = makeSectionCard("REAL PROBE & STREAM OUTPUT")
         diagScroll = ScrollView(this).apply {
             background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.SHELL_BG, EntropicCastTheme.BORDER, 8f)
             layoutParams = LinearLayout.LayoutParams(
@@ -258,7 +289,7 @@ class MainActivity : Activity() {
     }
 
     private fun buildWifiCard(): View {
-        val card = makeSectionCard("NEARBY WI-FI TARGETS (REQUIRES FINE LOCATION + LOC ON)")
+        val card = makeSectionCard("NEARBY WI-FI TARGETS")
         wifiStatusText = TextView(this).apply {
             text = "Idle"
             setTextColor(EntropicCastTheme.TEXT_SECONDARY)
@@ -432,14 +463,14 @@ class MainActivity : Activity() {
 
     private fun copyReportToClipboard() {
         val report = buildString {
-            appendLine("=== EntropicCast Probe Report ===")
+            appendLine("=== EntropicCast Phase 2B Report ===")
             appendLine(linkInfoText.text)
             appendLine(encoderLabel.text)
             appendLine("--- Log ---")
             for (l in logLines) appendLine(l)
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("EntropicCast Probe Report", report))
+        cm.setPrimaryClip(ClipData.newPlainText("EntropicCast Report", report))
         appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "CLIP", "Copied report to clipboard"))
     }
 
@@ -454,6 +485,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_WIFI_PERM = 4101
-        private const val MAX_LOG_LINES = 200
+        private const val MAX_LOG_LINES = 250
     }
 }
