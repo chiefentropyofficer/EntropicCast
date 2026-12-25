@@ -1,12 +1,12 @@
-*.iml
-.gradle/
 build/
-.idea/
+.platform/
+.gradle/
 local.properties
 *.apk
 *.aab
-*.keystore
 *.jks
+*.keystore
+.DS_Store
 captures/
 *.log
 *.pcap
