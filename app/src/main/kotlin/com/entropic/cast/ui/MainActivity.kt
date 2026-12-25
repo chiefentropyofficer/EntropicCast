@@ -56,7 +56,6 @@ class MainActivity : Activity() {
 
     private val logLines = ArrayDeque<String>()
     private var targets: List<WifiTarget> = emptyList()
-    private var expandedSsid: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -381,35 +380,41 @@ class MainActivity : Activity() {
                 WifiTargetRowView.build(
                     context = this,
                     target = t,
-                    expanded = (expandedSsid == t.ssid),
-                    savedPassword = wifiManager.savedPasswordFor(t.ssid),
-                    onToggleExpand = {
-                        expandedSsid = if (expandedSsid == t.ssid) null else t.ssid
-                        renderWifiTargets()
-                    },
-                    onConnect = { pw ->
-                        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "LINK", "Binding without internet to ${t.ssid}..."))
-                        wifiManager.connectAndBindWithoutInternet(t.ssid, pw) { ok, msg, gw ->
-                            mainHandler.post {
-                                appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "LINK", msg))
-                                if (ok && !gw.isNullOrBlank()) {
-                                    hostInput.setText(gw)
-                                    expandedSsid = null
+                    onTap = {
+                        if (t.requiresPassword) {
+                            WifiTargetRowView.showPasswordDialog(
+                                context = this,
+                                target = t,
+                                savedPassword = wifiManager.savedPasswordFor(t.ssid),
+                                onConnect = { pw -> connectToTarget(t, pw) },
+                                onForget = {
+                                    wifiManager.forgetPasswordFor(t.ssid)
+                                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "LINK", "Cleared saved passkey for ${t.ssid}"))
+                                    targets = wifiManager.readCachedTargets()
+                                    renderWifiTargets()
                                 }
-                                refreshActiveLink()
-                                targets = wifiManager.readCachedTargets()
-                                renderWifiTargets()
-                            }
+                            )
+                        } else {
+                            connectToTarget(t, null)
                         }
-                    },
-                    onForget = {
-                        wifiManager.forgetPasswordFor(t.ssid)
-                        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "LINK", "Cleared saved passkey for ${t.ssid}"))
-                        targets = wifiManager.readCachedTargets()
-                        renderWifiTargets()
                     }
                 )
             )
+        }
+    }
+
+    private fun connectToTarget(t: WifiTarget, pw: String?) {
+        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "LINK", "Binding without internet to ${t.ssid}..."))
+        wifiManager.connectAndBindWithoutInternet(t.ssid, pw) { ok, msg, gw ->
+            mainHandler.post {
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "LINK", msg))
+                if (ok && !gw.isNullOrBlank()) {
+                    hostInput.setText(gw)
+                }
+                refreshActiveLink()
+                targets = wifiManager.readCachedTargets()
+                renderWifiTargets()
+            }
         }
     }
 
