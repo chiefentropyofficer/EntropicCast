@@ -214,15 +214,21 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
-        row.addView(makeActionButton("COPY REPORT", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
+        row.addView(makeActionButton("HANDSHAKE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.EMERALD) {
+            refreshActiveLink()
+            val host = hostInput.text.toString().trim()
+            HandshakeConsoleDialog.show(this, host)
+        })
+        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+        row.addView(makeActionButton("COPY", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
             copyReportToClipboard()
         })
-        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
         row.addView(makeActionButton("STOP", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CRIMSON) {
             probeEngine.stopAll()
         })
-        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-        row.addView(makeActionButton("RUN PROBE", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
+        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+        row.addView(makeActionButton("PROBE", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
             probeEngine.runFullProbe(host)
