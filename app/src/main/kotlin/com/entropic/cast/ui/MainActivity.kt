@@ -1,8 +1,6 @@
 package com.entropic.cast.ui
 
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
@@ -18,24 +16,26 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.entropic.cast.codec.CodecToolbox
+import com.entropic.cast.log.LogManager
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import com.entropic.cast.model.ReceiverVector
 import com.entropic.cast.model.WifiTarget
 import com.entropic.cast.net.WifiTargetManager
+import com.entropic.cast.probe.AirPlayRtspClient
 import com.entropic.cast.probe.CastProbeEngine
+import com.entropic.cast.sink.LoopbackSinkServer
 import com.entropic.cast.stream.TestStreamServer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * EntropicCast Phase 2B Real Test Streamer Console.
+ * EntropicCast Phase 2C Real Test & Protocol Console.
  *
- * Integrates:
- *  - Real DLNA/UPnP test casting over embedded local HTTP media server
- *  - Multicast SSDP/mDNS real probes & raw TCP port sweeping
- *  - Timestamped diagnostics with 1-click export to /Downloads
+ * Enforces rule: NO separate log files for each run.
+ * Appends all probes, handshakes, RTSP setups, and errors into ONE single file:
+ *   /Downloads/EntropicCast_Master_Log.txt
  */
 class MainActivity : Activity() {
 
@@ -45,6 +45,8 @@ class MainActivity : Activity() {
     private lateinit var wifiManager: WifiTargetManager
     private lateinit var probeEngine: CastProbeEngine
     private lateinit var testStreamServer: TestStreamServer
+    private lateinit var rtspClient: AirPlayRtspClient
+    private lateinit var sinkServer: LoopbackSinkServer
 
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
@@ -55,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var wifiListContainer: LinearLayout
     private lateinit var diagText: TextView
     private lateinit var diagScroll: ScrollView
+    private lateinit var masterLogBadge: TextView
 
     private val logLines = ArrayDeque<String>()
     private var targets: List<WifiTarget> = emptyList()
@@ -62,6 +65,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         wifiManager = WifiTargetManager(this)
+
         testStreamServer = TestStreamServer(this) { entry ->
             mainHandler.post { appendLog(entry) }
         }
@@ -70,11 +74,17 @@ class MainActivity : Activity() {
             onLog = { entry -> mainHandler.post { appendLog(entry) } },
             onVectorUpdate = { v -> mainHandler.post { updateVectorUi(v) } }
         )
+        rtspClient = AirPlayRtspClient { entry ->
+            mainHandler.post { appendLog(entry) }
+        }
+        sinkServer = LoopbackSinkServer(this) { entry ->
+            mainHandler.post { appendLog(entry) }
+        }
 
         setContentView(buildRootLayout())
         inspectEncoders()
         refreshActiveLink()
-        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "INIT", "EntropicCast v0.3 Phase 2B Test Cast Console"))
+        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "INIT", "EntropicCast v0.4 Phase 2C Console Ready"))
         if (!wifiManager.hasAllScanPermissions()) {
             requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
         } else {
@@ -89,9 +99,11 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         testStreamServer.stopServer()
+        sinkServer.stopReceiver()
         wifiManager.unregisterScanReceiver()
         probeEngine.stopAll()
         wifiManager.releaseBoundNetwork()
+        autoAppendToMasterLog("SESSION_END", "App closed cleanly.")
         super.onDestroy()
     }
 
@@ -139,14 +151,15 @@ class MainActivity : Activity() {
             paint.isFakeBoldText = true
         })
         statusLabel = TextView(this).apply {
-            text = "Phase 2B • Real DLNA/HTTP Test Streamer"
+            text = "Phase 2C • Real RTSP/UDP & Master Log"
             setTextColor(EntropicCastTheme.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         }
         titleCol.addView(statusLabel)
         row.addView(titleCol)
 
-        row.addView(EntropicCastTheme.makeBadge(this, "v0.3", EntropicCastTheme.CYAN, EntropicCastTheme.SURFACE))
+        masterLogBadge = EntropicCastTheme.makeBadge(this, "MASTER LOG", EntropicCastTheme.EMERALD, EntropicCastTheme.SURFACE)
+        row.addView(masterLogBadge)
         return row
     }
 
@@ -194,7 +207,7 @@ class MainActivity : Activity() {
     }
 
     private fun buildProbeControlCard(): View {
-        val card = makeSectionCard("PROBE & REAL TEST CAST CONTROLS")
+        val card = makeSectionCard("REAL PROTOCOL & TRANSMISSION CONTROLS")
         hostInput = EditText(this).apply {
             hint = "Target IP (auto-filled from gateway)"
             setHintTextColor(EntropicCastTheme.TEXT_MUTED)
@@ -210,6 +223,7 @@ class MainActivity : Activity() {
         }
         card.addView(hostInput)
 
+        // Row 1: Real Streaming & Handshakes
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
@@ -219,48 +233,28 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8) }
         }
 
-        row1.addView(makeActionButton("CAST (PHOTO)", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
+        row1.addView(makeActionButton("AIRPLAY RTSP", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
-            if (host.isBlank()) {
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required"))
-            } else {
-                testStreamServer.pushDlnaTestCast(host, mode = "photo") { ok, msg ->
-                    mainHandler.post {
-                        appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
-                    }
-                }
-            }
+            Thread {
+                val res = rtspClient.executeRtspHandshake(host, 7000)
+                autoAppendToMasterLog("AIRPLAY_RTSP", res.summary)
+            }.start()
         })
-        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(4), 1) })
-        row1.addView(makeActionButton("CAST (MPEG-TS)", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
+        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+
+        row1.addView(makeActionButton("MPEG-TS", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
-            if (host.isBlank()) {
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required"))
-            } else {
-                testStreamServer.pushDlnaTestCast(host, mode = "ts") { ok, msg ->
-                    mainHandler.post {
-                        appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
-                    }
-                }
-            }
-        })
-        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(4), 1) })
-        row1.addView(makeActionButton("SLIDESHOW", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
-            refreshActiveLink()
-            val host = hostInput.text.toString().trim()
-            if (host.isBlank()) {
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Target IP required"))
-            } else {
-                testStreamServer.pushDlnaTestCast(host, mode = "live_photo") { ok, msg ->
-                    mainHandler.post {
-                        appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
-                    }
+            testStreamServer.pushDlnaTestCast(host, mode = "ts") { ok, msg ->
+                mainHandler.post {
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
+                    autoAppendToMasterLog("DLNA_MPEGTS", msg)
                 }
             }
         })
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+
         row1.addView(makeActionButton("HANDSHAKE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
@@ -268,6 +262,7 @@ class MainActivity : Activity() {
         })
         card.addView(row1)
 
+        // Row 2: Diagnostics & Receiver Modes
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
@@ -277,16 +272,25 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(6) }
         }
 
-        row2.addView(makeActionButton("COPY", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
-            copyReportToClipboard()
+        val rxLabel = if (sinkServer.isRunning()) "SINK: ON" else "SINK: OFF"
+        row2.addView(makeActionButton(rxLabel, EntropicCastTheme.SURFACE_ELEVATED, if (sinkServer.isRunning()) EntropicCastTheme.EMERALD else EntropicCastTheme.TEXT_SECONDARY) {
+            if (sinkServer.isRunning()) {
+                sinkServer.stopReceiver()
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "SINK", "Receiver mode disabled"))
+            } else {
+                sinkServer.startReceiver(null, 5004)
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "SINK", "Receiver mode enabled on UDP 5004"))
+            }
+            buildProbeControlCard() // refresh button UI
         })
         row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-        row2.addView(makeActionButton("STOP", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CRIMSON) {
-            probeEngine.stopAll()
-            testStreamServer.stopServer()
+
+        row2.addView(makeActionButton("SAVE MASTER LOG", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.EMERALD) {
+            autoAppendToMasterLog("MANUAL_EXPORT", getFullLogText())
         })
         row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-        row2.addView(makeActionButton("PROBE", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
+
+        row2.addView(makeActionButton("PROBE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
             probeEngine.runFullProbe(host)
@@ -297,7 +301,7 @@ class MainActivity : Activity() {
     }
 
     private fun buildDiagnosticCard(): View {
-        val card = makeSectionCard("REAL PROBE & STREAM OUTPUT")
+        val card = makeSectionCard("REAL PROBE & TRANSMISSION LOG")
         diagScroll = ScrollView(this).apply {
             background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.SHELL_BG, EntropicCastTheme.BORDER, 8f)
             layoutParams = LinearLayout.LayoutParams(
@@ -489,17 +493,22 @@ class MainActivity : Activity() {
         statusLabel.text = v.lastReason
     }
 
-    private fun copyReportToClipboard() {
-        val report = buildString {
-            appendLine("=== EntropicCast Phase 2B Report ===")
-            appendLine(linkInfoText.text)
-            appendLine(encoderLabel.text)
-            appendLine("--- Log ---")
-            for (l in logLines) appendLine(l)
+    private fun autoAppendToMasterLog(tag: String, content: String) {
+        LogManager.appendToMasterLog(this, tag, content) { ok, msg ->
+            mainHandler.post {
+                masterLogBadge.text = if (ok) "MASTER LOG OK" else "LOG ERR"
+                masterLogBadge.setTextColor(if (ok) EntropicCastTheme.EMERALD else EntropicCastTheme.CRIMSON)
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.WARN, "LOG", msg))
+            }
         }
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("EntropicCast Report", report))
-        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "CLIP", "Copied report to clipboard"))
+    }
+
+    private fun getFullLogText(): String = buildString {
+        appendLine("=== EntropicCast Run Snapshot ===")
+        appendLine(linkInfoText.text)
+        appendLine(encoderLabel.text)
+        appendLine("--- Log Lines ---")
+        for (l in logLines) appendLine(l)
     }
 
     private fun appendLog(entry: ProbeLogEntry) {
@@ -513,6 +522,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_WIFI_PERM = 4101
-        private const val MAX_LOG_LINES = 250
+        private const val MAX_LOG_LINES = 300
     }
 }
