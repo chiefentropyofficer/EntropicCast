@@ -11,7 +11,6 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.view.Surface
-import com.entropic.cast.codec.CodecToolbox
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import java.io.ByteArrayOutputStream
@@ -21,7 +20,6 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
-import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -29,14 +27,15 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Universal Stream Server for EntropicCast:
+ * Universal Stream Server for EntropicCast.
  *
- * 1. Live Frame Broadcaster: Continuous JPEG push to DLNA (photo slideshow mode).
- * 2. Hardware H.264 Encoder + MPEG-TS Server:
- *    - Uses hardware encoder `c2.qti.avc.encoder` (720p @ 30 FPS, ~3.5 Mbps CBR/VBR).
- *    - Feeds live generated frames to an encoder input Surface.
- *    - Muxes Annex-B H.264 NALs into continuous standard 188-byte MPEG-TS packets via [MpegTsMuxer].
- *    - Streams over HTTP chunked transfer at `/stream.ts` (MIME: video/mp2t).
+ * 1. Live Frame Broadcaster: Continuous JPEG push to DLNA.
+ * 2. Hardware H.264 Encoder + MPEG-TS Live Streamer:
+ *    - Hardware encoder `c2.qti.avc.encoder` (720p @ 30 FPS, ~3.0 Mbps).
+ *    - Injects KEY_PREPEND_HEADER_TO_SYNC_FRAMES so every IDR has SPS/PPS.
+ *    - Muxes AUD-delimited video + synchronized silent AAC audio.
+ *    - DLNA profile: non-seekable live broadcast (`DLNA.ORG_OP=00`).
+ *    - Emits granular 1-second transmission metrics (FPS, bitrate, packets, bytes, socket health).
  */
 class TestStreamServer(
     private val context: Context,
@@ -91,14 +90,10 @@ class TestStreamServer(
         log(ProbeLevel.INFO, "HTTP_SRV", "Stream server stopped")
     }
 
-    /**
-     * Pushes DLNA test cast with full DIDL-Lite metadata and DLNA protocol flags.
-     * @param mode "photo" (JPEG), "ts" (MPEG-TS H.264), or "live_photo" (auto-refreshing JPEG)
-     */
     fun pushDlnaTestCast(
         targetHost: String,
         targetPort: Int = 60099,
-        mode: String = "photo",
+        mode: String = "ts",
         onDone: (Boolean, String) -> Unit
     ) {
         executor.execute {
@@ -114,25 +109,22 @@ class TestStreamServer(
                 Thread.sleep(200)
             }
 
-            val path = when (mode) {
-                "ts" -> "/stream.ts"
-                "live_photo" -> "/live_photo.jpg"
-                else -> "/photo.jpg"
-            }
-            val mime = when (mode) {
-                "ts" -> "video/mp2t"
-                else -> "image/jpeg"
-            }
+            val path = if (mode == "ts") "/stream.ts" else "/photo.jpg"
+            val mime = if (mode == "ts") "video/mp2t" else "image/jpeg"
             val itemClass = if (mode == "ts") "object.item.videoItem" else "object.item.imageItem.photo"
-            val dlnaProfile = if (mode == "ts") "AVC_TS_HD_60_AC3_ISO" else "JPEG_LARGE"
+            // Note: DLNA.ORG_OP=00 is critical for live streaming. OP=01 forces file buffer mode.
+            val dlnaProfile = if (mode == "ts") {
+                "http-get:*:$mime:DLNA.ORG_PN=AVC_TS_HD_60_AC3_ISO;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000"
+            } else {
+                "http-get:*:$mime:DLNA.ORG_PN=JPEG_LARGE;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+            }
             val streamUrl = "http://$phoneIp:$localPort$path"
             val ctrlUrl = "http://$targetHost:$targetPort/AVTransport/control"
 
-            log(ProbeLevel.STEP, "DLNA_CAST", "Initiating DLNA test cast (mode=$mode) -> $ctrlUrl (Media: $streamUrl)")
+            log(ProbeLevel.STEP, "DLNA_CAST", "Initiating DLNA test cast (mode=$mode, OP=00 live) -> $ctrlUrl")
 
-            val didlMetadata = """&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="entropic_test_1" parentID="0" restricted="1"&gt;&lt;dc:title&gt;EntropicCast Stream&lt;/dc:title&gt;&lt;upnp:class&gt;$itemClass&lt;/upnp:class&gt;&lt;res protocolInfo="http-get:*:$mime:DLNA.ORG_PN=$dlnaProfile;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"&gt;$streamUrl&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"""
+            val didlMetadata = """&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="entropic_1" parentID="0" restricted="1"&gt;&lt;dc:title&gt;EntropicCast Live&lt;/dc:title&gt;&lt;upnp:class&gt;$itemClass&lt;/upnp:class&gt;&lt;res protocolInfo="$dlnaProfile"&gt;$streamUrl&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"""
 
-            // Step A: SetAVTransportURI
             val setUriSoap = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
@@ -152,7 +144,6 @@ class TestStreamServer(
 
             Thread.sleep(300)
 
-            // Step B: Play
             val playSoap = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
@@ -164,53 +155,34 @@ class TestStreamServer(
 </s:Envelope>"""
 
             val okPlay = postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#Play", playSoap, "Play")
-            onDone(okPlay, if (okPlay) "DLNA Cast signal active ($mode)" else "Play command rejected")
-
-            // If in live_photo mode, spawn background slideshow loop that pushes next image every 1.5s
-            if (okPlay && mode == "live_photo") {
-                startLivePhotoLoop(targetHost, targetPort, phoneIp)
-            }
-        }
-    }
-
-    private fun startLivePhotoLoop(targetHost: String, targetPort: Int, phoneIp: String) {
-        liveStreamActive.set(true)
-        executor.execute {
-            var counter = 0
-            val ctrlUrl = "http://$targetHost:$targetPort/AVTransport/control"
-            while (running.get() && liveStreamActive.get() && counter < 60) {
-                Thread.sleep(1500)
-                counter++
-                val streamUrl = "http://$phoneIp:$localPort/photo.jpg?seq=$counter"
-                val didl = """&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="entropic_slide_$counter" parentID="0" restricted="1"&gt;&lt;dc:title&gt;Slide #$counter&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.imageItem.photo&lt;/upnp:class&gt;&lt;res protocolInfo="http-get:*:image/jpeg:DLNA.ORG_PN=JPEG_LARGE;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"&gt;$streamUrl&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"""
-                val soap = """<?xml version="1.0" encoding="utf-8"?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-  <s:Body>
-    <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-      <InstanceID>0</InstanceID>
-      <CurrentURI>$streamUrl</CurrentURI>
-      <CurrentURIMetaData>$didl</CurrentURIMetaData>
-    </u:SetAVTransportURI>
-  </s:Body>
-</s:Envelope>"""
-                postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI", soap, "SetAVTransportURI(Slide #$counter)")
-            }
+            onDone(okPlay, if (okPlay) "DLNA Cast active ($mode)" else "Play command rejected")
         }
     }
 
     private fun handleClient(client: Socket) {
         client.use { sock ->
-            sock.soTimeout = 8000
+            sock.soTimeout = 12000
+            sock.tcpNoDelay = true
             val reader = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
             val reqLine = reader.readLine() ?: return
             val remote = sock.inetAddress?.hostAddress ?: "unknown"
             val isHead = reqLine.startsWith("HEAD", ignoreCase = true)
-            log(ProbeLevel.OK, "HTTP_SRV", "Client $remote requested: $reqLine")
+
+            // Read client headers to inspect range / user-agent
+            val headers = StringBuilder()
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isBlank()) break
+                if (line.startsWith("User-Agent", ignoreCase = true) || line.startsWith("Range", ignoreCase = true)) {
+                    headers.append(" | ").append(line.trim())
+                }
+            }
+            log(ProbeLevel.OK, "HTTP_SRV", "Client $remote requested: $reqLine$headers")
 
             val out = sock.getOutputStream()
             when {
-                reqLine.contains("/stream.ts") -> serveMpegTsStream(out, isHead)
-                reqLine.contains("/photo.jpg") || reqLine.contains("/live_photo.jpg") -> serveJpegPhoto(out, isHead)
+                reqLine.contains("/stream.ts") -> serveMpegTsStream(sock, out, isHead, remote)
+                reqLine.contains("/photo.jpg") -> serveJpegPhoto(out, isHead)
                 else -> serveIndexPage(out)
             }
         }
@@ -234,15 +206,13 @@ class TestStreamServer(
         log(ProbeLevel.OK, "DLNA_PHOTO", "Served photo.jpg frame #$frameSeq (${jpegBytes.size}B)")
     }
 
-    /**
-     * Streams real hardware-encoded H.264 inside MPEG-TS packets over HTTP chunked transfer.
-     */
-    private fun serveMpegTsStream(out: OutputStream, isHeadOnly: Boolean) {
+    private fun serveMpegTsStream(sock: Socket, out: OutputStream, isHeadOnly: Boolean, remote: String) {
+        // Send DLNA Live Streaming HTTP Header (TransferMode Streaming, OP=00)
         val header = "HTTP/1.1 200 OK\r\n" +
                 "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
                 "Content-Type: video/mp2t\r\n" +
                 "TransferMode.dlna.org: Streaming\r\n" +
-                "contentFeatures.dlna.org: DLNA.ORG_PN=AVC_TS_HD_60_AC3_ISO;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n" +
+                "contentFeatures.dlna.org: DLNA.ORG_PN=AVC_TS_HD_60_AC3_ISO;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000\r\n" +
                 "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.flush()
@@ -254,7 +224,7 @@ class TestStreamServer(
         val width = 1280
         val height = 720
         val fps = 30
-        val bitrate = 3_000_000
+        val targetBitrate = 3_000_000
 
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
@@ -262,10 +232,12 @@ class TestStreamServer(
         try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1) // IDR every 1s
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1) // IDR keyframe every 1s
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                // Critical: Ensure SPS/PPS is prepended to every sync frame
+                setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
             }
 
             codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -280,19 +252,29 @@ class TestStreamServer(
             var localSeq = 0L
             val renderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-            log(ProbeLevel.OK, "MPEG_TS", "Hardware encoder active. Streaming live 720p30 TS packets...")
+            log(ProbeLevel.OK, "MPEG_TS", "Hardware encoder active (720p@30, SPS/PPS prepended, dual A/V)")
 
             var streaming = true
-            while (running.get() && streaming) {
+            var lastStatsTime = SystemClock.elapsedRealtime()
+            var lastBytes = 0L
+            var lastFrames = 0L
+
+            while (running.get() && streaming && !sock.isClosed) {
                 val tStart = SystemClock.elapsedRealtime()
                 localSeq++
 
-                // Render frame directly onto encoder Surface
+                // Render live frame onto encoder Surface
                 val canvas = inputSurface.lockCanvas(null)
                 drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
                 inputSurface.unlockCanvasAndPost(canvas)
 
-                // Drain output from codec
+                // Interleave 1-2 silent AAC audio frames per video frame for A/V clock sync
+                runCatching {
+                    muxer.writeSilentAudioFrame()
+                    if (localSeq % 2 == 0L) muxer.writeSilentAudioFrame()
+                }
+
+                // Drain output buffers from codec
                 var drained = false
                 while (!drained) {
                     val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
@@ -311,7 +293,8 @@ class TestStreamServer(
                             runCatching {
                                 muxer.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
                                 out.flush()
-                            }.onFailure {
+                            }.onFailure { err ->
+                                log(ProbeLevel.WARN, "MPEG_TS", "Socket write failed ($remote): ${err.message}")
                                 streaming = false
                                 drained = true
                             }
@@ -322,17 +305,38 @@ class TestStreamServer(
                     }
                 }
 
+                // Telemetry: Every 1 second, emit real transmission metrics
+                val now = SystemClock.elapsedRealtime()
+                val dt = now - lastStatsTime
+                if (dt >= 1000L) {
+                    val bytesDelta = muxer.totalBytesSent - lastBytes
+                    val framesDelta = muxer.videoFramesSent - lastFrames
+                    val currentFps = (framesDelta * 1000f) / dt
+                    val currentMbps = (bytesDelta * 8f) / (dt * 1000f)
+                    val totalKb = muxer.totalBytesSent / 1024
+
+                    log(
+                        ProbeLevel.OK,
+                        "TX_STATS",
+                        "MPEG-TS -> $remote | FPS: ${"%.1f".format(currentFps)} | Rate: ${"%.2f".format(currentMbps)} Mbps | " +
+                                "Total: ${totalKb}KB (${muxer.totalPacketsSent} pkts) | V-Frames: ${muxer.videoFramesSent} | A-Frames: ${muxer.audioFramesSent} | Keys: ${muxer.keyframesSent}"
+                    )
+                    lastStatsTime = now
+                    lastBytes = muxer.totalBytesSent
+                    lastFrames = muxer.videoFramesSent
+                }
+
                 val elapsed = SystemClock.elapsedRealtime() - tStart
                 val sleepTime = (33L - elapsed).coerceAtLeast(1L)
                 Thread.sleep(sleepTime)
             }
         } catch (t: Throwable) {
-            log(ProbeLevel.WARN, "MPEG_TS", "Stream ended: ${t.message}")
+            log(ProbeLevel.WARN, "MPEG_TS", "Stream ended ($remote): ${t.message}")
         } finally {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { inputSurface?.release() }
-            log(ProbeLevel.INFO, "MPEG_TS", "Encoder and stream closed cleanly")
+            log(ProbeLevel.INFO, "MPEG_TS", "Encoder stopped. Total sent: ${muxer?.totalBytesSent ?: 0}B")
         }
     }
 
@@ -366,7 +370,7 @@ class TestStreamServer(
         paint.typeface = Typeface.MONOSPACE
         paint.color = Color.parseColor("#F1F5F9")
         paint.textSize = 46f
-        canvas.drawText("ENTROPIC-CAST LIVE MPEG-TS", 70f, 240f, paint)
+        canvas.drawText("ENTROPIC-CAST LIVE STREAM", 70f, 240f, paint)
 
         paint.color = Color.parseColor("#00E5FF")
         paint.textSize = 34f
@@ -375,7 +379,7 @@ class TestStreamServer(
 
         paint.color = Color.parseColor("#10B981")
         paint.textSize = 28f
-        canvas.drawText("1280x720 @ 30 FPS | HW: c2.qti.avc.encoder | TS PID 0x100", 70f, 400f, paint)
+        canvas.drawText("1280x720 @ 30 FPS | HW: c2.qti.avc.encoder | TS PID 0x100+0x101", 70f, 400f, paint)
     }
 
     private fun generateTestFrameJpeg(seq: Long): ByteArray {

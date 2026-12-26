@@ -4,16 +4,14 @@ import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 
 /**
- * Pure Kotlin MPEG-2 Transport Stream (MPEG-TS) packager with H.264 Video AND AAC Audio.
+ * Pure Kotlin, zero-dependency MPEG-2 Transport Stream (MPEG-TS) packager.
  *
- * Grounded in receiver specs (Intel MicroStack UPnP / Actions Micro):
- *  - PID 0x0000: PAT (Program Association Table)
- *  - PID 0x1000: PMT (Program Map Table) specifying H.264 (0x1B) + AAC Audio (0x0F)
- *  - PID 0x0100: Video Stream (H.264 / AVC Annex-B NAL units)
- *  - PID 0x0101: Audio Stream (ADTS-framed AAC-LC silent frames)
- *
- * Providing a dual-track (Video + Audio) container satisfies the receiver's demuxer,
- * allowing it to lock PTS/DTS timestamps and transition from BUFFERING to PLAYING.
+ * Grounded in DLNA & TV hardware requirements:
+ * 1. Both Video (PID 0x100, H.264) and Audio (PID 0x101, AAC ADTS) in PMT for A/V clock sync.
+ * 2. Every video access unit begins with an Access Unit Delimiter (AUD: 0x00000001 0x09 0xF0)
+ *    so hardware demuxers know frame boundaries and don't stall in buffer mode.
+ * 3. Interleaved silent AAC audio frames to satisfy DLNA renderer PTS clock requirements.
+ * 4. Full telemetry tracking: bytes, TS packets, video frames, audio frames, and keyframes.
  */
 class MpegTsMuxer(private val outputStream: OutputStream) {
 
@@ -21,8 +19,20 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
     private var continuityCounterPmt = 0
     private var continuityCounterVideo = 0
     private var continuityCounterAudio = 0
-    private var ptsTickVideo = 0L // 90 kHz clock for video
-    private var ptsTickAudio = 0L // 90 kHz clock for audio
+
+    private var videoPtsTick = 0L // 90 kHz clock
+    private var audioPtsTick = 0L
+
+    var totalPacketsSent: Long = 0
+        private set
+    var totalBytesSent: Long = 0
+        private set
+    var videoFramesSent: Long = 0
+        private set
+    var audioFramesSent: Long = 0
+        private set
+    var keyframesSent: Long = 0
+        private set
 
     companion object {
         const val TS_PACKET_SIZE = 188
@@ -30,14 +40,18 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
         const val PID_PMT = 0x1000
         const val PID_VIDEO = 0x0100
         const val PID_AUDIO = 0x0101
-        const val STREAM_TYPE_H264 = 0x1B
-        const val STREAM_TYPE_AAC = 0x0F
 
-        // Minimal silent ADTS AAC-LC frame (44.1kHz, stereo, silent payload - 7 byte ADTS header + 3 byte payload)
-        val SILENT_AAC_ADTS_FRAME = byteArrayOf(
+        const val STREAM_TYPE_H264 = 0x1B
+        const val STREAM_TYPE_AAC = 0x0F // ISO/IEC 13818-7 AAC Audio with ADTS
+
+        // Access Unit Delimiter (AUD) NAL unit: type 9, primary_pic_type = 7 (any slice)
+        val NAL_AUD = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x09, 0xF0.toByte())
+
+        // 13-byte silent stereo 44.1kHz AAC-LC ADTS frame
+        val SILENT_AAC_ADTS = byteArrayOf(
             0xFF.toByte(), 0xF1.toByte(), 0x50.toByte(), 0x80.toByte(),
-            0x01.toByte(), 0x3F.toByte(), 0xFC.toByte(), 0x21.toByte(),
-            0x10.toByte(), 0x05.toByte()
+            0x01.toByte(), 0xBF.toByte(), 0xFC.toByte(),
+            0x21.toByte(), 0x10.toByte(), 0x04.toByte(), 0x60.toByte(), 0x8C.toByte(), 0x1C.toByte()
         )
     }
 
@@ -50,6 +64,7 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
         val payload = ByteArrayOutputStream()
         payload.write(0x00) // Pointer field
         // Table ID: 0x00 (PAT)
+        // section_syntax_indicator=1, '0', reserved=11, section_length=13 (0x00D)
         payload.write(0x00)
         payload.write(0xB0)
         payload.write(0x0D)
@@ -79,7 +94,7 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
         val payload = ByteArrayOutputStream()
         payload.write(0x00) // Pointer field
         // Table ID: 0x02 (PMT)
-        // section_length = 22 (0x016) -> includes H.264 video + AAC audio ES descriptors
+        // section_syntax_indicator=1, '0', reserved=11, section_length=23 (0x017)
         payload.write(0x02)
         payload.write(0xB0)
         payload.write(0x17)
@@ -101,7 +116,7 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
         payload.write(PID_VIDEO and 0xFF)
         payload.write(0xF0); payload.write(0x00) // ES info length = 0
 
-        // Stream 2: AAC ADTS Audio (PID 0x0101)
+        // Stream 2: AAC Audio (PID 0x0101)
         payload.write(STREAM_TYPE_AAC)
         payload.write(0xE0 or (PID_AUDIO shr 8))
         payload.write(PID_AUDIO and 0xFF)
@@ -120,37 +135,41 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
     }
 
     /**
-     * Packs an H.264 Access Unit (NAL units) into PES and chunks into TS packets.
-     * Also interleaves a silent AAC audio PES packet to satisfy dual-track demuxing.
+     * Packs an H.264 Access Unit into PES and chunks it into TS packets.
+     * Always prepends Access Unit Delimiter (AUD) so decoders cleanly recognize frame boundaries.
      */
     fun writeAccessUnit(nalData: ByteArray, isKeyframe: Boolean, fps: Int = 30) {
         val ptsIncrement = 90000L / fps
-        val pts = ptsTickVideo
-        ptsTickVideo += ptsIncrement
+        val pts = videoPtsTick
+        videoPtsTick += ptsIncrement
 
-        // Build PES for Video
+        val rawAu = ByteArrayOutputStream()
+        rawAu.write(NAL_AUD)
+        rawAu.write(nalData)
+        val auBytes = rawAu.toByteArray()
+
         val pesHeader = ByteArrayOutputStream()
         pesHeader.write(0x00); pesHeader.write(0x00); pesHeader.write(0x01)
-        pesHeader.write(0xE0) // Video Stream 0
-        pesHeader.write(0x00); pesHeader.write(0x00) // Unbounded length
-        pesHeader.write(0x84)
+        pesHeader.write(0xE0) // stream id: video 0
+        pesHeader.write(0x00); pesHeader.write(0x00) // length 0 = unbounded
+        pesHeader.write(0x84) // data alignment indicator
         pesHeader.write(0x80) // PTS only
-        pesHeader.write(0x05)
+        pesHeader.write(0x05) // PES header data length = 5
         writePts(pesHeader, 0x02, pts)
 
-        val pesBytes = ByteArrayOutputStream()
-        pesBytes.write(pesHeader.toByteArray())
-        pesBytes.write(nalData)
-        val fullPes = pesBytes.toByteArray()
+        val fullPes = ByteArrayOutputStream()
+        fullPes.write(pesHeader.toByteArray())
+        fullPes.write(auBytes)
+        val pesData = fullPes.toByteArray()
 
         var offset = 0
         var first = true
-        while (offset < fullPes.size) {
-            val remaining = fullPes.size - offset
+        while (offset < pesData.size) {
+            val remaining = pesData.size - offset
             val maxPayload = if (first && isKeyframe) TS_PACKET_SIZE - 4 - 8 else TS_PACKET_SIZE - 4
             val chunkSize = minOf(remaining, maxPayload)
             val chunk = ByteArray(chunkSize)
-            System.arraycopy(fullPes, offset, chunk, 0, chunkSize)
+            System.arraycopy(pesData, offset, chunk, 0, chunkSize)
             offset += chunkSize
 
             writeTsPacketVideo(
@@ -163,16 +182,22 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
             first = false
         }
 
-        // Interleave silent AAC Audio PES frame to keep demuxer audio buffer filled
-        writeSilentAudioFrame(pts)
+        videoFramesSent++
+        if (isKeyframe) keyframesSent++
     }
 
-    private fun writeSilentAudioFrame(pts: Long) {
-        val audioPayload = SILENT_AAC_ADTS_FRAME
+    /**
+     * Writes a silent AAC audio frame into MPEG-TS (PID 0x0101) with synchronized PTS.
+     */
+    fun writeSilentAudioFrame() {
+        val adts = SILENT_AAC_ADTS
+        val pts = audioPtsTick
+        audioPtsTick += 2090L // ~1024 samples @ 44.1kHz in 90kHz ticks
+
         val pesHeader = ByteArrayOutputStream()
         pesHeader.write(0x00); pesHeader.write(0x00); pesHeader.write(0x01)
-        pesHeader.write(0xC0) // Audio Stream 0
-        val pesLen = 3 + 5 + audioPayload.size
+        pesHeader.write(0xC0) // stream id: audio 0
+        val pesLen = 3 + 5 + adts.size
         pesHeader.write((pesLen shr 8) and 0xFF)
         pesHeader.write(pesLen and 0xFF)
         pesHeader.write(0x80)
@@ -180,12 +205,19 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
         pesHeader.write(0x05)
         writePts(pesHeader, 0x02, pts)
 
-        val pesBytes = ByteArrayOutputStream()
-        pesBytes.write(pesHeader.toByteArray())
-        pesBytes.write(audioPayload)
-        val fullPes = pesBytes.toByteArray()
+        val fullPes = ByteArrayOutputStream()
+        fullPes.write(pesHeader.toByteArray())
+        fullPes.write(adts)
+        val pesData = fullPes.toByteArray()
 
-        writeTsPacketAudio(isPayloadUnitStart = true, payload = fullPes)
+        writeTsPacket(
+            pid = PID_AUDIO,
+            isPayloadUnitStart = true,
+            payload = pesData,
+            cc = continuityCounterAudio
+        )
+        continuityCounterAudio = (continuityCounterAudio + 1) and 0x0F
+        audioFramesSent++
     }
 
     private fun writeTsPacketVideo(
@@ -200,7 +232,7 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
         val hasAdaptation = (pcrLen > 0) || (padLen > 0)
 
         val pkt = ByteArray(TS_PACKET_SIZE)
-        pkt[0] = 0x47
+        pkt[0] = 0x47 // Sync byte
         var b1 = (PID_VIDEO shr 8) and 0x1F
         if (isPayloadUnitStart) b1 = b1 or 0x40
         pkt[1] = b1.toByte()
@@ -237,38 +269,11 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
                 }
             }
         }
+
         System.arraycopy(payload, 0, pkt, TS_PACKET_SIZE - payload.size, payload.size)
         outputStream.write(pkt)
-    }
-
-    private fun writeTsPacketAudio(isPayloadUnitStart: Boolean, payload: ByteArray) {
-        val padLen = (TS_PACKET_SIZE - 4 - payload.size).coerceAtLeast(0)
-        val hasAdaptation = padLen > 0
-
-        val pkt = ByteArray(TS_PACKET_SIZE)
-        pkt[0] = 0x47
-        var b1 = (PID_AUDIO shr 8) and 0x1F
-        if (isPayloadUnitStart) b1 = b1 or 0x40
-        pkt[1] = b1.toByte()
-        pkt[2] = (PID_AUDIO and 0xFF).toByte()
-
-        val adaptationControl = if (hasAdaptation) 0x30 else 0x10
-        pkt[3] = (adaptationControl or (continuityCounterAudio and 0x0F)).toByte()
-        continuityCounterAudio = (continuityCounterAudio + 1) and 0x0F
-
-        var idx = 4
-        if (hasAdaptation) {
-            val adaptLen = padLen - 1
-            pkt[idx++] = adaptLen.toByte()
-            if (adaptLen > 0) {
-                pkt[idx++] = 0x00
-                for (s in 0 until (adaptLen - 1)) {
-                    pkt[idx++] = 0xFF.toByte()
-                }
-            }
-        }
-        System.arraycopy(payload, 0, pkt, TS_PACKET_SIZE - payload.size, payload.size)
-        outputStream.write(pkt)
+        totalPacketsSent++
+        totalBytesSent += TS_PACKET_SIZE
     }
 
     private fun writeTsPacket(pid: Int, isPayloadUnitStart: Boolean, payload: ByteArray, cc: Int) {
@@ -297,6 +302,8 @@ class MpegTsMuxer(private val outputStream: OutputStream) {
         }
         System.arraycopy(payload, 0, pkt, TS_PACKET_SIZE - payload.size, payload.size)
         outputStream.write(pkt)
+        totalPacketsSent++
+        totalBytesSent += TS_PACKET_SIZE
     }
 
     private fun writePts(out: OutputStream, prefix: Int, pts: Long) {
