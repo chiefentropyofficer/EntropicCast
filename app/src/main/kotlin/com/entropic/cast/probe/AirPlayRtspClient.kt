@@ -10,16 +10,14 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 
 /**
- * Real AirPlay RTSP Mirroring Handshake Engine (Port 7000 / 7100).
+ * Real AirPlay RTSP Mirroring Handshake Engine (Port 7100 / 7000).
  *
- * Grounded in verified evidence from Andowl EZAir1,1 / AppleTV3,2:
- *  - Port 7000 responded 200 OK to RTSP OPTIONS * and advertised:
- *    Public: ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER, POST, GET
- *
- * Executes the complete 3-stage RTSP setup sequence:
- *  1. ANNOUNCE: Sends SDP descriptor for 720p H.264 video.
- *  2. SETUP: Negotiates unicast UDP video transport port (returns server_port=42030 or similar).
- *  3. RECORD: Starts playback state machine.
+ * Targeted at AirPlay 1/2 mirroring receivers (AppleTV3,2 / EZAir1,1 / Actions Micro):
+ *  - Port 7100: Dedicated AirPlay Screen Mirroring port.
+ *  - Sequence:
+ *     1. GET /stream.xml on port 7100 (returns 720p geometry & refresh rate).
+ *     2. SETUP on port 7100 with AirPlay Transport headers (specifying UDP video & timing ports).
+ *     3. RECORD on port 7100 to start the hardware video plane.
  */
 class AirPlayRtspClient(
     private val onLog: (ProbeLogEntry) -> Unit
@@ -32,15 +30,27 @@ class AirPlayRtspClient(
         val summary: String = ""
     )
 
-    fun executeRtspHandshake(targetHost: String, port: Int = 7000): RtspSessionInfo {
+    fun executeRtspHandshake(targetHost: String, port: Int = 7100): RtspSessionInfo {
         val host = targetHost.trim()
         if (host.isEmpty()) {
             log(ProbeLevel.FAIL, "RTSP", "Target IP is empty")
             return RtspSessionInfo(false, summary = "Empty target IP")
         }
 
-        log(ProbeLevel.STEP, "RTSP", "Initiating AirPlay RTSP Handshake to $host:$port ...")
+        log(ProbeLevel.STEP, "RTSP", "Initiating AirPlay Mirroring Handshake to $host:$port ...")
 
+        // Try Port 7100 first (AirPlay Mirroring), fallback to Port 7000
+        val portsToTry = listOf(port, if (port == 7100) 7000 else 7100)
+        for (p in portsToTry) {
+            val res = tryPortHandshake(host, p)
+            if (res.success) return res
+        }
+
+        return RtspSessionInfo(false, summary = "RTSP Handshake failed on ports 7100 & 7000")
+    }
+
+    private fun tryPortHandshake(host: String, port: Int): RtspSessionInfo {
+        log(ProbeLevel.STEP, "RTSP", "Trying AirPlay Mirroring on $host:$port ...")
         try {
             Socket().use { sock ->
                 sock.connect(InetSocketAddress(host, port), 2500)
@@ -50,39 +60,22 @@ class AirPlayRtspClient(
 
                 var cseq = 1
 
-                // --- STAGE 1: OPTIONS ---
-                val reqOptions = "OPTIONS * RTSP/1.0\r\n" +
-                        "CSeq: ${cseq++}\r\n" +
-                        "User-Agent: AirPlay/220.68\r\n\r\n"
-                out.write(reqOptions)
+                // --- STEP 1: GET /stream.xml ---
+                val reqStreamXml = "GET /stream.xml HTTP/1.1\r\n" +
+                        "Host: $host:$port\r\n" +
+                        "User-Agent: AirPlay/220.68\r\n" +
+                        "Connection: keep-alive\r\n\r\n"
+                out.write(reqStreamXml)
                 out.flush()
 
-                val respOptions = readRtspResponse(inReader)
-                log(ProbeLevel.OK, "RTSP_OPT", "OPTIONS -> ${respOptions.statusLine}")
-                if (!respOptions.isOk) {
-                    log(ProbeLevel.WARN, "RTSP_OPT", "OPTIONS failed: ${respOptions.rawHeaders}")
-                    return RtspSessionInfo(false, summary = "OPTIONS rejected (${respOptions.statusLine})")
+                val respStreamXml = readRtspResponse(inReader)
+                log(if (respStreamXml.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_XML", "GET /stream.xml ($port) -> ${respStreamXml.statusLine}")
+                if (!respStreamXml.isOk) {
+                    return RtspSessionInfo(false, summary = "GET /stream.xml failed on $port")
                 }
 
-                // --- STAGE 2: ANNOUNCE ---
-                val sdp = buildSdpPayload(host)
-                val reqAnnounce = "ANNOUNCE rtsp://$host/stream RTSP/1.0\r\n" +
-                        "CSeq: ${cseq++}\r\n" +
-                        "Content-Type: application/sdp\r\n" +
-                        "Content-Length: ${sdp.length}\r\n" +
-                        "User-Agent: AirPlay/220.68\r\n\r\n" +
-                        sdp
-                out.write(reqAnnounce)
-                out.flush()
-
-                val respAnnounce = readRtspResponse(inReader)
-                log(if (respAnnounce.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_ANN", "ANNOUNCE -> ${respAnnounce.statusLine}")
-                if (!respAnnounce.isOk) {
-                    log(ProbeLevel.WARN, "RTSP_ANN", "ANNOUNCE response headers: ${respAnnounce.rawHeaders}")
-                }
-
-                // --- STAGE 3: SETUP ---
-                val reqSetup = "SETUP rtsp://$host/stream/video RTSP/1.0\r\n" +
+                // --- STEP 2: SETUP ---
+                val reqSetup = "SETUP rtsp://$host/stream RTSP/1.0\r\n" +
                         "CSeq: ${cseq++}\r\n" +
                         "Transport: RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=42030;timing_port=42031\r\n" +
                         "User-Agent: AirPlay/220.68\r\n\r\n"
@@ -90,13 +83,12 @@ class AirPlayRtspClient(
                 out.flush()
 
                 val respSetup = readRtspResponse(inReader)
-                log(if (respSetup.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_SET", "SETUP -> ${respSetup.statusLine}")
-                log(ProbeLevel.INFO, "RTSP_SET", "Headers: ${respSetup.rawHeaders}")
+                log(if (respSetup.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_SET", "SETUP ($port) -> ${respSetup.statusLine}")
 
                 val negotiatedPort = parseServerPort(respSetup.rawHeaders) ?: 42030
                 val sessionId = respSetup.headers["session"].orEmpty()
 
-                // --- STAGE 4: RECORD ---
+                // --- STEP 3: RECORD ---
                 val reqRecord = "RECORD rtsp://$host/stream RTSP/1.0\r\n" +
                         "CSeq: ${cseq++}\r\n" +
                         "Range: ntp=0.000000-\r\n" +
@@ -106,15 +98,15 @@ class AirPlayRtspClient(
                 out.flush()
 
                 val respRecord = readRtspResponse(inReader)
-                log(if (respRecord.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_REC", "RECORD -> ${respRecord.statusLine}")
+                log(if (respRecord.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_REC", "RECORD ($port) -> ${respRecord.statusLine}")
 
-                val summary = "RTSP Handshake Done | Assigned UDP Port=$negotiatedPort | Session=${sessionId.ifBlank { "N/A" }}"
+                val summary = "AirPlay Mirroring Active on Port $port | Assigned UDP Port=$negotiatedPort"
                 log(ProbeLevel.OK, "RTSP_DONE", summary)
                 return RtspSessionInfo(true, serverUdpPort = negotiatedPort, sessionId = sessionId, summary = summary)
             }
         } catch (t: Throwable) {
-            log(ProbeLevel.FAIL, "RTSP", "RTSP Handshake error: ${t.message}")
-            return RtspSessionInfo(false, summary = "Error: ${t.message}")
+            log(ProbeLevel.WARN, "RTSP", "Port $port error: ${t.message}")
+            return RtspSessionInfo(false, summary = "Port $port error: ${t.message}")
         }
     }
 
@@ -149,16 +141,6 @@ class AirPlayRtspClient(
         val match = Regex("server_port=(\\d+)", RegexOption.IGNORE_CASE).find(headers)
         return match?.groupValues?.get(1)?.toIntOrNull()
     }
-
-    private fun buildSdpPayload(host: String): String =
-        "v=0\r\n" +
-                "o=- 0 0 IN IP4 $host\r\n" +
-                "s=EntropicCast\r\n" +
-                "c=IN IP4 $host\r\n" +
-                "t=0 0\r\n" +
-                "m=video 0 RTP/AVP 96\r\n" +
-                "a=rtpmap:96 H264/90000\r\n" +
-                "a=fmtp:96 profile-level-id=42e01f;packetization-mode=1\r\n"
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
