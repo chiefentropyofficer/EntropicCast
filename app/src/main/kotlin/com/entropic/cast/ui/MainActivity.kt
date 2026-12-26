@@ -210,7 +210,20 @@ class MainActivity : Activity() {
         row1.addView(airPlayBtn)
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
-        val mpegTsBtn = makeActionButton("MPEG-TS (DLNA)", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
+        val hlsBtn = makeActionButton("HLS CAST", EntropicCastTheme.AMBER, EntropicCastTheme.BG) {
+            refreshActiveLink()
+            val host = hostInput.text.toString().trim()
+            testStreamServer.pushDlnaTestCast(host, mode = "hls") { ok, msg ->
+                mainHandler.post {
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
+                    autoAppendToMasterLog("DLNA_HLS", msg)
+                }
+            }
+        }
+        row1.addView(hlsBtn)
+        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+
+        val mpegTsBtn = makeActionButton("MPEG-TS", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
             testStreamServer.pushDlnaTestCast(host, mode = "ts") { ok, msg ->
