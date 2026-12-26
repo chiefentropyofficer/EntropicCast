@@ -1,7 +1,9 @@
 package com.entropic.cast.log
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -94,11 +96,11 @@ object LogManager {
         val selection = "${MediaStore.Downloads.DISPLAY_NAME} = ?"
         val selectionArgs = arrayOf(fileName)
 
-        var existingUri: android.net.Uri? = null
+        var existingUri: Uri? = null
         resolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID))
-                existingUri = android.net.ContentUris.withAppendedId(uri, id)
+                existingUri = ContentUris.withAppendedId(uri, id)
             }
         }
 
@@ -113,17 +115,27 @@ object LogManager {
 
         return runCatching {
             // "wa" mode = Write & Append
-            resolver.openOutputStream(targetUri, "wa")?.use { out ->
+            val streamed = resolver.openOutputStream(targetUri, "wa")?.use { out ->
                 out.write(text)
                 out.flush()
-            }
-            true
-        }.getOrElse {
-            // Fallback to plain write mode if "wa" mode fails on certain OEM ROMs
+                true
+            } ?: false
+            if (streamed) return@runCatching true
+
+            // Fallback to "a" mode if "wa" was not accepted
             resolver.openOutputStream(targetUri, "a")?.use { out ->
                 out.write(text)
                 out.flush()
+                true
             } ?: false
+        }.getOrElse {
+            runCatching {
+                resolver.openOutputStream(targetUri, "a")?.use { out ->
+                    out.write(text)
+                    out.flush()
+                    true
+                } ?: false
+            }.getOrDefault(false)
         }
     }
 
