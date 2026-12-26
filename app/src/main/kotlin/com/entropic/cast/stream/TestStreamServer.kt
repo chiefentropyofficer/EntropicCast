@@ -228,6 +228,7 @@ class TestStreamServer(
 
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
+        var muxer: MpegTsMuxer? = null
 
         try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -245,8 +246,9 @@ class TestStreamServer(
             inputSurface = codec.createInputSurface()
             codec.start()
 
-            val muxer = MpegTsMuxer(out)
-            muxer.writePatAndPmt()
+            val m = MpegTsMuxer(out)
+            muxer = m
+            m.writePatAndPmt()
 
             val bufferInfo = MediaCodec.BufferInfo()
             var localSeq = 0L
@@ -270,8 +272,8 @@ class TestStreamServer(
 
                 // Interleave 1-2 silent AAC audio frames per video frame for A/V clock sync
                 runCatching {
-                    muxer.writeSilentAudioFrame()
-                    if (localSeq % 2 == 0L) muxer.writeSilentAudioFrame()
+                    m.writeSilentAudioFrame()
+                    if (localSeq % 2 == 0L) m.writeSilentAudioFrame()
                 }
 
                 // Drain output buffers from codec
@@ -288,10 +290,10 @@ class TestStreamServer(
 
                             val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                             if (isKey) {
-                                muxer.writePatAndPmt()
+                                m.writePatAndPmt()
                             }
                             runCatching {
-                                muxer.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
+                                m.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
                                 out.flush()
                             }.onFailure { err ->
                                 log(ProbeLevel.WARN, "MPEG_TS", "Socket write failed ($remote): ${err.message}")
@@ -309,21 +311,21 @@ class TestStreamServer(
                 val now = SystemClock.elapsedRealtime()
                 val dt = now - lastStatsTime
                 if (dt >= 1000L) {
-                    val bytesDelta = muxer.totalBytesSent - lastBytes
-                    val framesDelta = muxer.videoFramesSent - lastFrames
+                    val bytesDelta = m.totalBytesSent - lastBytes
+                    val framesDelta = m.videoFramesSent - lastFrames
                     val currentFps = (framesDelta * 1000f) / dt
                     val currentMbps = (bytesDelta * 8f) / (dt * 1000f)
-                    val totalKb = muxer.totalBytesSent / 1024
+                    val totalKb = m.totalBytesSent / 1024
 
                     log(
                         ProbeLevel.OK,
                         "TX_STATS",
                         "MPEG-TS -> $remote | FPS: ${"%.1f".format(currentFps)} | Rate: ${"%.2f".format(currentMbps)} Mbps | " +
-                                "Total: ${totalKb}KB (${muxer.totalPacketsSent} pkts) | V-Frames: ${muxer.videoFramesSent} | A-Frames: ${muxer.audioFramesSent} | Keys: ${muxer.keyframesSent}"
+                                "Total: ${totalKb}KB (${m.totalPacketsSent} pkts) | V-Frames: ${m.videoFramesSent} | A-Frames: ${m.audioFramesSent} | Keys: ${m.keyframesSent}"
                     )
                     lastStatsTime = now
-                    lastBytes = muxer.totalBytesSent
-                    lastFrames = muxer.videoFramesSent
+                    lastBytes = m.totalBytesSent
+                    lastFrames = m.videoFramesSent
                 }
 
                 val elapsed = SystemClock.elapsedRealtime() - tStart
