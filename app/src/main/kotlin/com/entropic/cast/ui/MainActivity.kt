@@ -33,6 +33,11 @@ import java.util.Locale
 /**
  * EntropicCast Phase 2D Real Test & Protocol Console.
  * Real transmission pipelines for AirPlay UDP & DLNA A/V stream with live telemetry.
+ *
+ * Mode exclusivity (this revision): starting any cast mode (AIRPLAY / HLS CAST /
+ * MPEG-TS / RUN AUDIT) first stops every other stream, so one test equals one
+ * encoder at a time. A dead AirPlay control link now stops the whole session
+ * instead of streaming into the void.
  */
 class MainActivity : Activity() {
 
@@ -188,35 +193,40 @@ class MainActivity : Activity() {
 
         airPlayBtn = makeActionButton("AIRPLAY RTSP+UDP", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
             val host = hostInput.text.toString().trim()
-            if (airPlayStreamer.isRunning() || rtspClient.isConnected()) {
-                airPlayStreamer.stopStreaming()
-                rtspClient.disconnect()
-                airPlayBtn.text = "AIRPLAY RTSP+UDP"
-                airPlayBtn.setTextColor(EntropicCastTheme.BG)
-                airPlayBtn.background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.CYAN, EntropicCastTheme.BORDER, 8f)
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "AIRPLAY", "Stopped AirPlay UDP stream"))
-            } else {
-                refreshActiveLink()
-                Thread {
-                    val res = rtspClient.executeRtspHandshake(host, 7000)
-                    autoAppendToMasterLog("AIRPLAY_RTSP", res.summary)
-                    if (res.success && res.serverUdpPort > 0) {
-                        mainHandler.post {
-                            airPlayBtn.text = "AIRPLAY: STOP"
-                            airPlayBtn.setTextColor(EntropicCastTheme.TEXT_PRIMARY)
-                            airPlayBtn.background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.CRIMSON, EntropicCastTheme.BORDER, 8f)
-                        }
-                        airPlayStreamer.startStreaming(host, res.serverUdpPort)
-                        Thread {
-                            while (airPlayStreamer.isRunning() && rtspClient.isConnected()) {
-                                Thread.sleep(3000)
-                                if (airPlayStreamer.isRunning() && rtspClient.isConnected()) {
-                                    rtspClient.sendKeepAlive()
+            when {
+                audit.isBusy() -> appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "MODE", "Audit run in progress - AirPlay start refused (one mode at a time)"))
+                airPlayStreamer.isRunning() || rtspClient.isConnected() -> {
+                    stopAllCastStreams("AirPlay manual stop")
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "AIRPLAY", "Stopped AirPlay session"))
+                }
+                else -> {
+                    refreshActiveLink()
+                    Thread {
+                        stopAllCastStreams("AirPlay start")
+                        Thread.sleep(400) // let the previous mode's encoder finish releasing
+                        val res = rtspClient.executeRtspHandshake(host, 7000)
+                        autoAppendToMasterLog("AIRPLAY_RTSP", res.summary)
+                        if (res.success && res.serverUdpPort > 0) {
+                            mainHandler.post { setAirPlayButtonActive(true) }
+                            airPlayStreamer.startStreaming(host, res.serverUdpPort)
+                            Thread {
+                                while (airPlayStreamer.isRunning() && rtspClient.isConnected()) {
+                                    Thread.sleep(3000)
+                                    if (airPlayStreamer.isRunning() && rtspClient.isConnected()) {
+                                        if (!rtspClient.sendKeepAlive()) {
+                                            airPlayStreamer.stopStreaming()
+                                            rtspClient.disconnect()
+                                            mainHandler.post {
+                                                setAirPlayButtonActive(false)
+                                                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.FAIL, "AIRPLAY", "Control link lost - AirPlay session stopped (see RTSP_CLOSE for the reason)"))
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                        }.start()
-                    }
-                }.start()
+                            }.start()
+                        }
+                    }.start()
+                }
             }
         }
         row1.addView(airPlayBtn)
@@ -225,11 +235,19 @@ class MainActivity : Activity() {
         val hlsBtn = makeActionButton("HLS CAST", EntropicCastTheme.AMBER, EntropicCastTheme.BG) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
-            testStreamServer.pushDlnaTestCast(host, mode = "hls") { ok, msg ->
-                mainHandler.post {
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
-                    autoAppendToMasterLog("DLNA_HLS", msg)
-                }
+            if (audit.isBusy()) {
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "MODE", "Audit run in progress - HLS cast refused (one mode at a time)"))
+            } else {
+                Thread {
+                    stopAllCastStreams("HLS cast start")
+                    Thread.sleep(400) // let the previous mode's encoder finish releasing
+                    testStreamServer.pushDlnaTestCast(host, mode = "hls") { ok, msg ->
+                        mainHandler.post {
+                            appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
+                            autoAppendToMasterLog("DLNA_HLS", msg)
+                        }
+                    }
+                }.start()
             }
         }
         row1.addView(hlsBtn)
@@ -238,11 +256,19 @@ class MainActivity : Activity() {
         val mpegTsBtn = makeActionButton("MPEG-TS", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
             refreshActiveLink()
             val host = hostInput.text.toString().trim()
-            testStreamServer.pushDlnaTestCast(host, mode = "ts") { ok, msg ->
-                mainHandler.post {
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
-                    autoAppendToMasterLog("DLNA_MPEGTS", msg)
-                }
+            if (audit.isBusy()) {
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "MODE", "Audit run in progress - MPEG-TS cast refused (one mode at a time)"))
+            } else {
+                Thread {
+                    stopAllCastStreams("MPEG-TS cast start")
+                    Thread.sleep(400) // let the previous mode's encoder finish releasing
+                    testStreamServer.pushDlnaTestCast(host, mode = "ts") { ok, msg ->
+                        mainHandler.post {
+                            appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
+                            autoAppendToMasterLog("DLNA_MPEGTS", msg)
+                        }
+                    }
+                }.start()
             }
         }
         row1.addView(mpegTsBtn)
@@ -280,7 +306,17 @@ class MainActivity : Activity() {
         })
         card.addView(row2)
         card.addView(makeActionButton("RUN AUDIT", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
-                refreshActiveLink(); audit.run(hostInput.text.toString().trim(), linkInfoText.text.toString())
+                if (audit.isBusy()) {
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "MODE", "Audit already running - ignored"))
+                } else {
+                    val host = hostInput.text.toString().trim()
+                    val linkInfo = linkInfoText.text.toString()
+                    Thread {
+                        stopAllCastStreams("audit run")
+                        Thread.sleep(600) // let the previous mode's encoder finish releasing
+                        audit.run(host, linkInfo)
+                    }.start()
+                }
         })
         return card
     }
@@ -336,6 +372,39 @@ class MainActivity : Activity() {
         setPadding(dp(12), dp(8), dp(12), dp(8))
         background = EntropicCastTheme.cardDrawable(this@MainActivity, bg, EntropicCastTheme.BORDER, 8f)
         setOnClickListener { onClick() }
+    }
+
+    /**
+     * Single point of truth for mode exclusivity: starting any cast mode stops
+     * every other stream first, so tests measure one mode at a time.
+     * Safe to call from any thread; UI work is posted to the main looper.
+     */
+    private fun stopAllCastStreams(reason: String) {
+        if (airPlayStreamer.isRunning()) {
+            mainHandler.post { appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "MODE", "Stopping AirPlay UDP stream ($reason)")) }
+            airPlayStreamer.stopStreaming()
+        }
+        if (rtspClient.isConnected()) {
+            mainHandler.post { appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "MODE", "Tearing down AirPlay RTSP control link ($reason)")) }
+            rtspClient.disconnect()
+        }
+        if (testStreamServer.isRunning()) {
+            mainHandler.post { appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "MODE", "Stopping HTTP/HLS/DLNA stream server ($reason)")) }
+            testStreamServer.stopServer()
+        }
+        mainHandler.post { setAirPlayButtonActive(false) }
+    }
+
+    private fun setAirPlayButtonActive(active: Boolean) {
+        if (active) {
+            airPlayBtn.text = "AIRPLAY: STOP"
+            airPlayBtn.setTextColor(EntropicCastTheme.TEXT_PRIMARY)
+            airPlayBtn.background = EntropicCastTheme.cardDrawable(this, EntropicCastTheme.CRIMSON, EntropicCastTheme.BORDER, 8f)
+        } else {
+            airPlayBtn.text = "AIRPLAY RTSP+UDP"
+            airPlayBtn.setTextColor(EntropicCastTheme.BG)
+            airPlayBtn.background = EntropicCastTheme.cardDrawable(this, EntropicCastTheme.CYAN, EntropicCastTheme.BORDER, 8f)
+        }
     }
 
     private fun refreshActiveLink() {
