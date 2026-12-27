@@ -25,6 +25,8 @@ import com.entropic.cast.probe.AirPlayRtspClient
 import com.entropic.cast.probe.CastProbeEngine
 import com.entropic.cast.sink.LoopbackSinkServer
 import com.entropic.cast.stream.AirPlayUdpStreamer
+import com.entropic.cast.stream.CastLauncher
+import com.entropic.cast.stream.CastStreamHandler
 import com.entropic.cast.stream.TestStreamServer
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -34,10 +36,11 @@ import java.util.Locale
  * EntropicCast Phase 2D Real Test & Protocol Console.
  * Real transmission pipelines for AirPlay UDP & DLNA A/V stream with live telemetry.
  *
- * Mode exclusivity (this revision): starting any cast mode (AIRPLAY / HLS CAST /
- * MPEG-TS / RUN AUDIT) first stops every other stream, so one test equals one
- * encoder at a time. A dead AirPlay control link now stops the whole session
- * instead of streaming into the void.
+ * Mode exclusivity (this revision): every cast button routes through a central
+ * CastStreamHandler. Starting any cast kills all running casts first (a duplicate
+ * cast thread can never come to life), each button is the stop switch for its own
+ * stream, and a master kill switch cuts everything at once. A dead AirPlay control
+ * link stops the whole session instead of streaming into the void.
  */
 class MainActivity : Activity() {
 
@@ -45,6 +48,8 @@ class MainActivity : Activity() {
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private lateinit var wifiManager: WifiTargetManager
+    private lateinit var castHandler: CastStreamHandler
+    private lateinit var castLauncher: CastLauncher
     private lateinit var probeEngine: CastProbeEngine
     private lateinit var testStreamServer: TestStreamServer
     private lateinit var rtspClient: AirPlayRtspClient
@@ -61,23 +66,34 @@ class MainActivity : Activity() {
     private lateinit var diagText: TextView
     private lateinit var diagScroll: ScrollView
     private lateinit var masterLogBadge: TextView
-    private lateinit var airPlayBtn: TextView
     private lateinit var audit: com.entropic.cast.diag.AuditRunner
 
     private val logLines = ArrayDeque<String>()
     private var targets: List<WifiTarget> = emptyList()
 
+    /** One row per cast mode: the button plus its idle look, for stop indicators. */
+    private class CastButton(val view: TextView, val label: String, val accent: Int)
+
+    private val castButtons = HashMap<CastStreamHandler.Mode, CastButton>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         wifiManager = WifiTargetManager(this)
+        castHandler = CastStreamHandler { entry -> mainHandler.post { appendLog(entry) } }
         testStreamServer = TestStreamServer(this) { entry -> mainHandler.post { appendLog(entry) } }
-        audit = com.entropic.cast.diag.AuditRunner(testStreamServer, { e -> mainHandler.post { appendLog(e) } }, { t -> autoAppendToMasterLog("AUDIT", t) })
+        audit = com.entropic.cast.diag.AuditRunner(testStreamServer, { e -> mainHandler.post { appendLog(e) } }, { t ->
+            autoAppendToMasterLog("AUDIT", t)
+            castHandler.stopMode(CastStreamHandler.Mode.AUDIT, "audit finished")
+        })
         rtspClient = AirPlayRtspClient { entry -> mainHandler.post { appendLog(entry) } }
         airPlayStreamer = AirPlayUdpStreamer(this) { entry ->
             mainHandler.post {
                 appendLog(entry)
                 if (entry.tag == "AIRPLAY_UDP_STATS") autoAppendToMasterLog("AIRPLAY_UDP_STATS", entry.message)
             }
+        }
+        castLauncher = CastLauncher(castHandler, rtspClient, airPlayStreamer, testStreamServer, audit) { tag, msg ->
+            autoAppendToMasterLog(tag, msg)
         }
         probeEngine = CastProbeEngine(
             wifiManager = wifiManager.wifiManager,
@@ -87,6 +103,8 @@ class MainActivity : Activity() {
         sinkServer = LoopbackSinkServer(this) { entry -> mainHandler.post { appendLog(entry) } }
 
         setContentView(buildRootLayout())
+        castHandler.onActiveModeChanged = { mainHandler.post { refreshCastButtons() } }
+        refreshCastButtons()
         inspectEncoders()
         refreshActiveLink()
         appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "INIT", "EntropicCast v0.4 Phase 2D Console Ready"))
@@ -100,9 +118,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        airPlayStreamer.stopStreaming()
-        rtspClient.disconnect()
-        testStreamServer.stopServer()
+        castHandler.stopAll("app closing") // single kill path: every stream, encoder and socket
         sinkServer.stopReceiver()
         wifiManager.unregisterScanReceiver()
         probeEngine.stopAll()
@@ -186,92 +202,23 @@ class MainActivity : Activity() {
         }
         card.addView(hostInput)
 
+        // Master kill switch: cuts every cast the handler knows about, any mode, live or pending.
+        card.addView(makeActionButton("STOP ALL CASTS", EntropicCastTheme.CRIMSON, EntropicCastTheme.TEXT_PRIMARY) {
+            castHandler.stopAll("master kill switch")
+        })
+
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
         }
 
-        airPlayBtn = makeActionButton("AIRPLAY RTSP+UDP", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
-            val host = hostInput.text.toString().trim()
-            when {
-                audit.isBusy() -> appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "MODE", "Audit run in progress - AirPlay start refused (one mode at a time)"))
-                airPlayStreamer.isRunning() || rtspClient.isConnected() -> {
-                    stopAllCastStreams("AirPlay manual stop")
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "AIRPLAY", "Stopped AirPlay session"))
-                }
-                else -> {
-                    refreshActiveLink()
-                    Thread {
-                        stopAllCastStreams("AirPlay start")
-                        Thread.sleep(400) // let the previous mode's encoder finish releasing
-                        val res = rtspClient.executeRtspHandshake(host, 7000)
-                        autoAppendToMasterLog("AIRPLAY_RTSP", res.summary)
-                        if (res.success && res.serverUdpPort > 0) {
-                            mainHandler.post { setAirPlayButtonActive(true) }
-                            airPlayStreamer.startStreaming(host, res.serverUdpPort)
-                            Thread {
-                                while (airPlayStreamer.isRunning() && rtspClient.isConnected()) {
-                                    Thread.sleep(3000)
-                                    if (airPlayStreamer.isRunning() && rtspClient.isConnected()) {
-                                        if (!rtspClient.sendKeepAlive()) {
-                                            airPlayStreamer.stopStreaming()
-                                            rtspClient.disconnect()
-                                            mainHandler.post {
-                                                setAirPlayButtonActive(false)
-                                                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.FAIL, "AIRPLAY", "Control link lost - AirPlay session stopped (see RTSP_CLOSE for the reason)"))
-                                            }
-                                        }
-                                    }
-                                }
-                            }.start()
-                        }
-                    }.start()
-                }
-            }
-        }
-        row1.addView(airPlayBtn)
+        row1.addView(buildCastButton(CastStreamHandler.Mode.AIRPLAY, "AIRPLAY RTSP+UDP", EntropicCastTheme.CYAN))
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
-        val hlsBtn = makeActionButton("HLS CAST", EntropicCastTheme.AMBER, EntropicCastTheme.BG) {
-            refreshActiveLink()
-            val host = hostInput.text.toString().trim()
-            if (audit.isBusy()) {
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "MODE", "Audit run in progress - HLS cast refused (one mode at a time)"))
-            } else {
-                Thread {
-                    stopAllCastStreams("HLS cast start")
-                    Thread.sleep(400) // let the previous mode's encoder finish releasing
-                    testStreamServer.pushDlnaTestCast(host, mode = "hls") { ok, msg ->
-                        mainHandler.post {
-                            appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
-                            autoAppendToMasterLog("DLNA_HLS", msg)
-                        }
-                    }
-                }.start()
-            }
-        }
-        row1.addView(hlsBtn)
+        row1.addView(buildCastButton(CastStreamHandler.Mode.HLS, "HLS CAST", EntropicCastTheme.AMBER))
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
-        val mpegTsBtn = makeActionButton("MPEG-TS", EntropicCastTheme.EMERALD, EntropicCastTheme.BG) {
-            refreshActiveLink()
-            val host = hostInput.text.toString().trim()
-            if (audit.isBusy()) {
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "MODE", "Audit run in progress - MPEG-TS cast refused (one mode at a time)"))
-            } else {
-                Thread {
-                    stopAllCastStreams("MPEG-TS cast start")
-                    Thread.sleep(400) // let the previous mode's encoder finish releasing
-                    testStreamServer.pushDlnaTestCast(host, mode = "ts") { ok, msg ->
-                        mainHandler.post {
-                            appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg))
-                            autoAppendToMasterLog("DLNA_MPEGTS", msg)
-                        }
-                    }
-                }.start()
-            }
-        }
-        row1.addView(mpegTsBtn)
+        row1.addView(buildCastButton(CastStreamHandler.Mode.MPEGTS, "MPEG-TS", EntropicCastTheme.EMERALD))
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
         row1.addView(makeActionButton("HANDSHAKE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
@@ -305,19 +252,7 @@ class MainActivity : Activity() {
                 refreshActiveLink(); probeEngine.runFullProbe(hostInput.text.toString().trim())
         })
         card.addView(row2)
-        card.addView(makeActionButton("RUN AUDIT", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
-                if (audit.isBusy()) {
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "MODE", "Audit already running - ignored"))
-                } else {
-                    val host = hostInput.text.toString().trim()
-                    val linkInfo = linkInfoText.text.toString()
-                    Thread {
-                        stopAllCastStreams("audit run")
-                        Thread.sleep(600) // let the previous mode's encoder finish releasing
-                        audit.run(host, linkInfo)
-                    }.start()
-                }
-        })
+        card.addView(buildCastButton(CastStreamHandler.Mode.AUDIT, "RUN AUDIT", EntropicCastTheme.CYAN))
         return card
     }
 
@@ -375,35 +310,41 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Single point of truth for mode exclusivity: starting any cast mode stops
-     * every other stream first, so tests measure one mode at a time.
-     * Safe to call from any thread; UI work is posted to the main looper.
+     * Builds a cast button and registers it for the stop-indicator refresh.
+     * Every mode button gets the same contract: tap = start if idle, stop if running.
      */
-    private fun stopAllCastStreams(reason: String) {
-        if (airPlayStreamer.isRunning()) {
-            mainHandler.post { appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "MODE", "Stopping AirPlay UDP stream ($reason)")) }
-            airPlayStreamer.stopStreaming()
-        }
-        if (rtspClient.isConnected()) {
-            mainHandler.post { appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "MODE", "Tearing down AirPlay RTSP control link ($reason)")) }
-            rtspClient.disconnect()
-        }
-        if (testStreamServer.isRunning()) {
-            mainHandler.post { appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "MODE", "Stopping HTTP/HLS/DLNA stream server ($reason)")) }
-            testStreamServer.stopServer()
-        }
-        mainHandler.post { setAirPlayButtonActive(false) }
+    private fun buildCastButton(mode: CastStreamHandler.Mode, label: String, accent: Int): TextView {
+        val btn = makeActionButton(label, accent, EntropicCastTheme.BG) { onCastButtonClicked(mode) }
+        castButtons[mode] = CastButton(btn, label, accent)
+        return btn
     }
 
-    private fun setAirPlayButtonActive(active: Boolean) {
-        if (active) {
-            airPlayBtn.text = "AIRPLAY: STOP"
-            airPlayBtn.setTextColor(EntropicCastTheme.TEXT_PRIMARY)
-            airPlayBtn.background = EntropicCastTheme.cardDrawable(this, EntropicCastTheme.CRIMSON, EntropicCastTheme.BORDER, 8f)
-        } else {
-            airPlayBtn.text = "AIRPLAY RTSP+UDP"
-            airPlayBtn.setTextColor(EntropicCastTheme.BG)
-            airPlayBtn.background = EntropicCastTheme.cardDrawable(this, EntropicCastTheme.CYAN, EntropicCastTheme.BORDER, 8f)
+    /**
+     * One cast button, one cast thread: tapping the running mode stops that mode
+     * only; tapping an idle mode starts it through the handler, which kills every
+     * other cast first. Duplicate taps of a pending start are refused by the handler.
+     */
+    private fun onCastButtonClicked(mode: CastStreamHandler.Mode) {
+        refreshActiveLink()
+        if (castHandler.isRunning(mode)) {
+            castHandler.stopMode(mode, "${mode.label} manual stop")
+            return
+        }
+        castLauncher.startCast(mode, hostInput.text.toString().trim(), linkInfoText.text.toString())
+    }
+
+    /** Stop indicator for every cast mode: crimson "<LABEL>: STOP" while running, normal look when idle. */
+    private fun refreshCastButtons() {
+        for ((mode, cb) in castButtons) {
+            if (castHandler.isRunning(mode)) {
+                cb.view.text = "${cb.label}: STOP"
+                cb.view.setTextColor(EntropicCastTheme.TEXT_PRIMARY)
+                cb.view.background = EntropicCastTheme.cardDrawable(this, EntropicCastTheme.CRIMSON, EntropicCastTheme.BORDER, 8f)
+            } else {
+                cb.view.text = cb.label
+                cb.view.setTextColor(EntropicCastTheme.BG)
+                cb.view.background = EntropicCastTheme.cardDrawable(this, cb.accent, EntropicCastTheme.BORDER, 8f)
+            }
         }
     }
 
