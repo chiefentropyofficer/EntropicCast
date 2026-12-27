@@ -86,8 +86,8 @@ class TestStreamServer(
                 onDone(false, "No local IP"); return@execute
             }
             if (!running.get()) { startServer(localPort); Thread.sleep(200) }
-            var waited = 0; while (mode == "hls" && hlsSeq == 0 && waited++ < 80) Thread.sleep(100)            
-            
+            if (mode == "hls" && !hlsActive.get()) startHlsEncoder()
+            var waited = 0; while (mode == "hls" && hlsSeq == 0 && waited++ < 80) Thread.sleep(100)
             val path = when (mode) { "hls" -> "/live.m3u8"; "ts" -> "/stream.ts"; else -> "/photo.jpg" }
             val mime = when (mode) { "hls" -> "application/vnd.apple.mpegurl"; "ts" -> "video/mp2t"; else -> "image/jpeg" }
             val itemClass = if (mode == "photo") "object.item.imageItem.photo" else "object.item.videoItem"
@@ -212,6 +212,7 @@ class TestStreamServer(
             val remote = sock.inetAddress?.hostAddress ?: "unknown"
             val isHead = reqLine.startsWith("HEAD", ignoreCase = true)
             log(ProbeLevel.OK, "HTTP_SRV", "Client $remote requested: $reqLine")
+            while (true) { val x = reader.readLine() ?: break; if (x.isEmpty()) break; log(ProbeLevel.INFO, "HTTP_HDR", x) }
             val out = sock.getOutputStream()
             when {
                 reqLine.contains("/live.m3u8") -> serveHlsPlaylist(out)

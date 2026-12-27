@@ -57,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var diagScroll: ScrollView
     private lateinit var masterLogBadge: TextView
     private lateinit var airPlayBtn: TextView
+    private lateinit var audit: com.entropic.cast.diag.AuditRunner
 
     private val logLines = ArrayDeque<String>()
     private var targets: List<WifiTarget> = emptyList()
@@ -65,6 +66,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         wifiManager = WifiTargetManager(this)
         testStreamServer = TestStreamServer(this) { entry -> mainHandler.post { appendLog(entry) } }
+        audit = com.entropic.cast.diag.AuditRunner(testStreamServer, { e -> mainHandler.post { appendLog(e) } }, { t -> autoAppendToMasterLog("AUDIT", t) })
         rtspClient = AirPlayRtspClient { entry -> mainHandler.post { appendLog(entry) } }
         airPlayStreamer = AirPlayUdpStreamer(this) { entry ->
             mainHandler.post {
@@ -135,7 +137,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
-            text = "EntropicCast"; setTextColor(EntropicCastTheme.TEXT_PRIMARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f); paint.isFakeBoldText = true
+                text = "EntropicCast"; setTextColor(EntropicCastTheme.TEXT_PRIMARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f); paint.isFakeBoldText = true
         })
         statusLabel = TextView(this).apply {
             text = "Phase 2D • Live AirPlay UDP & DLNA A/V"; setTextColor(EntropicCastTheme.TEXT_SECONDARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -247,7 +249,7 @@ class MainActivity : Activity() {
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
         row1.addView(makeActionButton("HANDSHAKE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
-            refreshActiveLink(); HandshakeConsoleDialog.show(this, hostInput.text.toString().trim())
+                refreshActiveLink(); HandshakeConsoleDialog.show(this, hostInput.text.toString().trim())
         })
         card.addView(row1)
 
@@ -258,25 +260,28 @@ class MainActivity : Activity() {
 
         val rxLabel = if (sinkServer.isRunning()) "SINK: ON" else "SINK: OFF"
         row2.addView(makeActionButton(rxLabel, EntropicCastTheme.SURFACE_ELEVATED, if (sinkServer.isRunning()) EntropicCastTheme.EMERALD else EntropicCastTheme.TEXT_SECONDARY) {
-            if (sinkServer.isRunning()) {
-                sinkServer.stopReceiver()
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "SINK", "Receiver mode disabled"))
-            } else {
-                sinkServer.startReceiver(null, 5004)
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "SINK", "Receiver mode enabled on UDP 5004"))
-            }
+                if (sinkServer.isRunning()) {
+                    sinkServer.stopReceiver()
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "SINK", "Receiver mode disabled"))
+                } else {
+                    sinkServer.startReceiver(null, 5004)
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "SINK", "Receiver mode enabled on UDP 5004"))
+                }
         })
         row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
         row2.addView(makeActionButton("SAVE MASTER LOG", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.EMERALD) {
-            autoAppendToMasterLog("MANUAL_EXPORT", getFullLogText())
+                autoAppendToMasterLog("MANUAL_EXPORT", getFullLogText())
         })
         row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
         row2.addView(makeActionButton("PROBE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
-            refreshActiveLink(); probeEngine.runFullProbe(hostInput.text.toString().trim())
+                refreshActiveLink(); probeEngine.runFullProbe(hostInput.text.toString().trim())
         })
         card.addView(row2)
+        card.addView(makeActionButton("RUN AUDIT", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
+                refreshActiveLink(); audit.run(hostInput.text.toString().trim(), linkInfoText.text.toString())
+        })
         return card
     }
 
@@ -307,8 +312,8 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6); bottomMargin = dp(8) }
         }
         scanRow.addView(makeActionButton("SCAN WIFI", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
-            if (!wifiManager.hasAllScanPermissions()) requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
-            else runWifiScan()
+                if (!wifiManager.hasAllScanPermissions()) requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
+                else runWifiScan()
         })
         card.addView(scanRow)
 
@@ -326,12 +331,12 @@ class MainActivity : Activity() {
     }
 
     private fun makeActionButton(label: String, bg: Int, fg: Int, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            text = label; setTextColor(fg); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); paint.isFakeBoldText = true
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = EntropicCastTheme.cardDrawable(this@MainActivity, bg, EntropicCastTheme.BORDER, 8f)
-            setOnClickListener { onClick() }
-        }
+    TextView(this).apply {
+        text = label; setTextColor(fg); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); paint.isFakeBoldText = true
+        setPadding(dp(12), dp(8), dp(12), dp(8))
+        background = EntropicCastTheme.cardDrawable(this@MainActivity, bg, EntropicCastTheme.BORDER, 8f)
+        setOnClickListener { onClick() }
+    }
 
     private fun refreshActiveLink() {
         val link = wifiManager.inspectActiveWifiLink()
@@ -375,11 +380,11 @@ class MainActivity : Activity() {
         }
         for (t in targets) {
             wifiListContainer.addView(WifiTargetRowView.build(this, t) {
-                if (t.requiresPassword) {
-                    WifiTargetRowView.showPasswordDialog(this, t, wifiManager.savedPasswordFor(t.ssid),
-                        onConnect = { pw -> connectToTarget(t, pw) },
-                        onForget = { wifiManager.forgetPasswordFor(t.ssid); targets = wifiManager.readCachedTargets(); renderWifiTargets() })
-                } else connectToTarget(t, null)
+                    if (t.requiresPassword) {
+                        WifiTargetRowView.showPasswordDialog(this, t, wifiManager.savedPasswordFor(t.ssid),
+                            onConnect = { pw -> connectToTarget(t, pw) },
+                            onForget = { wifiManager.forgetPasswordFor(t.ssid); targets = wifiManager.readCachedTargets(); renderWifiTargets() })
+                    } else connectToTarget(t, null)
             })
         }
     }
@@ -421,6 +426,7 @@ class MainActivity : Activity() {
         val ts = timeFmt.format(Date(entry.timestampMs))
         val line = "[$ts] [${entry.level.name}] ${entry.tag}: ${entry.message}"
         logLines.addLast(line)
+        audit.record(line)
         while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()
         diagText.text = logLines.joinToString("\n")
         diagScroll.post { diagScroll.fullScroll(View.FOCUS_DOWN) }
