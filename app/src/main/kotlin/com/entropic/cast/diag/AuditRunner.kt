@@ -31,19 +31,20 @@ class AuditRunner(
 ) {
     private val trace = StringBuilder()
     @Volatile private var busy = false
+    @Volatile private var stopRequested = false
 
     @Synchronized fun record(line: String) { if (busy) trace.appendLine(line) }
 
     fun run(host: String, linkInfo: String) {
         if (busy || host.isBlank()) return
-        synchronized(this) { trace.setLength(0); busy = true }
+        synchronized(this) { trace.setLength(0); stopRequested = false; busy = true }
         thread {
             step("ENV") { log("ENV", "${Build.MODEL} API ${Build.VERSION.SDK_INT} audit=1 target=$host\n$linkInfo") }
             step("SERVER") { selfTest() }
             step("DLNA_TS") { dlna(host, "ts") }
             step("DLNA_HLS") { dlna(host, "hls") }
             step("MIRROR") { mirror(host) }
-            log("AUDIT", "END. Note what the TV showed during each step.")
+            log("AUDIT", if (stopRequested) "END (stopped early on request)." else "END. Note what the TV showed during each step.")
             Thread.sleep(1500)
             // onLog posts to the main thread; posting the flush the same way keeps order.
             android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -56,7 +57,16 @@ class AuditRunner(
     /** True while an audit run is in flight; cast buttons check this for mode exclusivity. */
     fun isBusy(): Boolean = busy
 
+    /** Cooperative stop for the cast handler: a running audit skips its remaining steps. */
+    fun requestStop() {
+        if (busy) {
+            stopRequested = true
+            log("AUDIT", "stop requested - remaining steps will be skipped")
+        }
+    }
+
     private fun step(name: String, block: () -> Unit) {
+        if (stopRequested) { log(name, "---- SKIPPED (stop requested) ----"); return }
         log(name, "---- BEGIN ${SystemClock.elapsedRealtime()} ----")
         runCatching(block).onFailure { log(name, "EXCEPTION ${it.stackTraceToString().take(900)}", ProbeLevel.FAIL) }
         log(name, "---- END ----")
@@ -79,6 +89,7 @@ class AuditRunner(
         server.pushDlnaTestCast(host, mode = mode) { ok, msg -> log("DLNA", "ok=$ok $msg") }
         Thread.sleep(if (mode == "hls") 9000 else 2000)
         repeat(15) { i ->
+            if (stopRequested) { log("DLNA", "poll loop aborted - stop requested"); return }
             val t = soap(host, "GetTransportInfo")
             val p = soap(host, "GetPositionInfo")
             log("DLNA", "t=$i state=${tag(t, "CurrentTransportState")} status=${tag(t, "CurrentTransportStatus")} " +
