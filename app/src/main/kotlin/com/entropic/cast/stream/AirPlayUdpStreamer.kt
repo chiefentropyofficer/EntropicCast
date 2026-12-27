@@ -12,6 +12,7 @@ import android.os.SystemClock
 import android.view.Surface
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
+import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -22,13 +23,20 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Real-time AirPlay UDP / RTP Streamer (RFC 6184 H.264 over RTP).
+ * Real-time AirPlay UDP Video Streamer (AirPlay mirroring packet format).
  *
- * Grounded in AirPlay Mirroring protocol specification:
- * - Direct transmission to negotiated server UDP video port (e.g., 59718).
- * - RTP Payload Type: 96 (dynamic H.264 / 90000 Hz clock).
- * - Handles Single NAL Units and Fragmentation Units (FU-A) for keyframes.
- * - Hardware acceleration via `c2.qti.avc.encoder` (720p @ 30 FPS).
+ * Grounded in the AirPlay screen-mirroring spec (openairplay) and the
+ * RPiPlay/UxPlay receiver implementations:
+ * - Every packet = 128-byte header (fields little-endian) + payload:
+ *     0-3 payload size, 4-5 payload type, 6-7 option (0x1e for heartbeat),
+ *     8-15 64-bit microsecond-since-boot timestamp (presentation time).
+ * - Type 0 = video bitstream: payload is one H.264 access unit in
+ *   length-prefixed (AVCC) NAL form - NOT Annex-B start codes.
+ * - Type 1 = codec data (avcC record with SPS/PPS), sent before any video.
+ * - Type 2 = heartbeat, sent every second; receivers reset the session
+ *   after ~15 s without one.
+ * - Direct transmission to the negotiated server UDP video port.
+ * - Hardware acceleration via MediaCodec (720p @ 30 FPS).
  * - Emits detailed 1-second transmission telemetry (FPS, bitrate, packet loss, drops).
  */
 class AirPlayUdpStreamer(
@@ -40,6 +48,13 @@ class AirPlayUdpStreamer(
 
     @Volatile private var targetHost: String = ""
     @Volatile private var targetPort: Int = 0
+
+    // Transmission telemetry (fields so the packet sender can account for them)
+    private var totalPacketsSent = 0L
+    private var totalBytesSent = 0L
+    private var videoFramesSent = 0L
+    private var keyframesSent = 0L
+    private var droppedPackets = 0L
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
@@ -67,6 +82,12 @@ class AirPlayUdpStreamer(
     private fun runStreamingLoop(host: String, port: Int) {
         log(ProbeLevel.STEP, "AIRPLAY_UDP", "Starting AirPlay RTP/UDP live stream to $host:$port ...")
 
+        totalPacketsSent = 0
+        totalBytesSent = 0
+        videoFramesSent = 0
+        keyframesSent = 0
+        droppedPackets = 0
+
         val width = 1280
         val height = 720
         val fps = 30
@@ -76,15 +97,8 @@ class AirPlayUdpStreamer(
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
 
-        var rtpSeq = (Math.random() * 0xFFFF).toInt()
-        var rtpTimestamp = (Math.random() * 0xFFFFFFFFL).toLong()
-        val ssrc = 0x11223344
-
-        var totalPacketsSent = 0L
-        var totalBytesSent = 0L
-        var videoFramesSent = 0L
-        var keyframesSent = 0L
-        var droppedPackets = 0L
+        var avcCSent = false
+        var lastHeartbeatMs = 0L
 
         try {
             socket = DatagramSocket()
@@ -105,7 +119,7 @@ class AirPlayUdpStreamer(
             inputSurface = codec.createInputSurface()
             codec.start()
 
-            log(ProbeLevel.OK, "AIRPLAY_UDP", "Hardware encoder active. Streaming RFC 6184 RTP -> $host:$port")
+            log(ProbeLevel.OK, "AIRPLAY_UDP", "Hardware encoder active. Streaming AirPlay mirroring packets -> $host:$port")
 
             val bufferInfo = MediaCodec.BufferInfo()
             var localSeq = 0L
@@ -139,36 +153,40 @@ class AirPlayUdpStreamer(
                             val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                             if (isKey) keyframesSent++
 
-                            // Advance 90 kHz RTP timestamp
-                            val ptsIncrement = 90000L / fps
-                            rtpTimestamp += ptsIncrement
-
-                            // Packetize Access Unit into RFC 6184 NALs
+                            // AirPlay stream clock: microseconds since boot - what the
+                            // mirroring receivers convert as presentation time.
+                            val frameTsUs = SystemClock.elapsedRealtime() * 1000
                             val nals = splitAnnexBNals(accessUnit)
-                            for (nIdx in nals.indices) {
-                                val nal = nals[nIdx]
-                                if (nal.isEmpty()) continue
-                                val isLastNal = (nIdx == nals.size - 1)
 
-                                val packets = packetizeRtp(nal, rtpTimestamp, ssrc, rtpSeq, isLastNal)
-                                for (pktData in packets) {
-                                    rtpSeq = (rtpSeq + 1) and 0xFFFF
-                                    try {
-                                        val dPkt = DatagramPacket(pktData, pktData.size, targetAddr, port)
-                                        socket.send(dPkt)
-                                        totalPacketsSent++
-                                        totalBytesSent += pktData.size
-                                    } catch (e: Throwable) {
-                                        droppedPackets++
-                                    }
+                            // Codec data (type 1, avcC record with SPS/PPS) precedes any
+                            // video, or a receiver has no parameters to decode with.
+                            if (!avcCSent && isKey) {
+                                val sps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
+                                val pps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }
+                                if (sps != null && pps != null && sendAirPlayPacket(socket, targetAddr, port, buildAvcC(sps, pps), PAYLOAD_TYPE_CODEC_DATA, frameTsUs)) {
+                                    avcCSent = true
+                                    log(ProbeLevel.OK, "AIRPLAY_UDP", "Sent codec data packet (type 1, avcC: ${sps.size}B SPS + ${pps.size}B PPS)")
                                 }
                             }
-                            videoFramesSent++
+
+                            // Video (type 0): one packet per access unit; payload is the
+                            // access unit in length-prefixed (AVCC) NAL form, not Annex-B.
+                            if (lengthPrefixNals(nals).let { it.isNotEmpty() && sendAirPlayPacket(socket, targetAddr, port, it, PAYLOAD_TYPE_VIDEO, frameTsUs) }) {
+                                videoFramesSent++
+                            }
                         }
                         codec.releaseOutputBuffer(outIndex, false)
                     } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         drained = true
                     }
+                }
+
+                // Heartbeat (type 2, no payload): receivers reset a mirror session after
+                // roughly 15 s without these, so send one every second, frames or not.
+                val beatNowMs = SystemClock.elapsedRealtime()
+                if (beatNowMs - lastHeartbeatMs >= 1000) {
+                    lastHeartbeatMs = beatNowMs
+                    sendAirPlayPacket(socket, targetAddr, port, ByteArray(0), PAYLOAD_TYPE_HEARTBEAT, beatNowMs * 1000)
                 }
 
                 // Telemetry: Every 1 second
@@ -209,15 +227,83 @@ class AirPlayUdpStreamer(
     }
 
     /**
-     * Splits an Annex-B byte stream into individual raw NAL units (without start code).
+     * Sends one AirPlay mirroring packet: a 128-byte header (fields little-endian
+     * per the AirPlay spec and RPiPlay/UxPlay receivers) followed by the payload.
      */
+    private fun sendAirPlayPacket(socket: DatagramSocket, addr: InetAddress, port: Int, payload: ByteArray, type: Int, tsUs: Long): Boolean {
+        val pkt = ByteArray(HEADER_SIZE + payload.size)
+        if (pkt.size > MAX_DATAGRAM_BYTES) {
+            droppedPackets++
+            log(ProbeLevel.WARN, "AIRPLAY_UDP", "Access unit of ${payload.size}B exceeds the ${MAX_DATAGRAM_BYTES}B UDP limit - packet dropped (lower the bitrate or shorten the GOP)")
+            return false
+        }
+        writeLeInt(pkt, 0, payload.size)   // bytes 0-3: payload size
+        writeLeShort(pkt, 4, type)          // bytes 4-5: payload type
+        writeLeShort(pkt, 6, if (type == PAYLOAD_TYPE_HEARTBEAT) 0x1e else 6) // bytes 6-7: option
+        for (i in 0 until 7) pkt[8 + i] = ((tsUs shr (8 * i)) and 0xFF).toByte() // bytes 8-15: 64-bit LE timestamp
+        if (payload.isNotEmpty()) System.arraycopy(payload, 0, pkt, HEADER_SIZE, payload.size)
+        return try {
+            socket.send(DatagramPacket(pkt, pkt.size, addr, port))
+            totalPacketsSent++
+            totalBytesSent += pkt.size
+            true
+        } catch (e: Throwable) {
+            droppedPackets++
+            false
+        }
+    }
+
+    private fun writeLeInt(b: ByteArray, off: Int, v: Int) {
+        for (i in 0 until 4) b[off + i] = ((v shr (8 * i)) and 0xFF).toByte()
+    }
+
+    private fun writeLeShort(b: ByteArray, off: Int, v: Int) {
+        for (i in 0 until 2) b[off + i] = ((v shr (8 * i)) and 0xFF).toByte()
+    }
+
+    /**
+     * Converts an Annex-B access unit into length-prefixed (AVCC) NAL form:
+     * each NAL preceded by its 4-byte big-endian size, as AirPlay expects.
+     */
+    private fun lengthPrefixNals(nals: List<ByteArray>): ByteArray {
+        if (nals.isEmpty()) return ByteArray(0)
+        val out = ByteArrayOutputStream()
+        for (nal in nals) {
+            if (nal.isEmpty()) continue
+            out.write((nal.size shr 24) and 0xFF)
+            out.write((nal.size shr 16) and 0xFF)
+            out.write((nal.size shr 8) and 0xFF)
+            out.write(nal.size and 0xFF)
+            out.write(nal)
+        }
+        return out.toByteArray()
+    }
+
+    /** Builds the avcC (NALUnitLength-size-4) record from raw SPS and PPS NALs. */
+    private fun buildAvcC(sps: ByteArray, pps: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(1)                               // version
+        out.write(sps[1].toInt() and 0xFF)         // profile
+        out.write(sps[2].toInt() and 0xFF)         // compatibility
+        out.write(sps[3].toInt() and 0xFF)         // level
+        out.write(0xFF)                            // 6 reserved bits + NAL length size - 1 (=3)
+        out.write(0xE1)                            // 3 reserved bits + SPS count (=1)
+        out.write((sps.size shr 8) and 0xFF); out.write(sps.size and 0xFF)
+        out.write(sps)
+        out.write(0x01)                            // PPS count
+        out.write((pps.size shr 8) and 0xFF); out.write(pps.size and 0xFF)
+        out.write(pps)
+        return out.toByteArray()
+    }
+
+    /** Splits an Annex-B byte stream into individual raw NAL units (without start code). */
     private fun splitAnnexBNals(data: ByteArray): List<ByteArray> {
         val nals = mutableListOf<ByteArray>()
         var i = 0
         var start = -1
         while (i < data.size - 3) {
             val is4 = data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()
-            val is3 = data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte()
+            val is3 = data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i2(i)] == 1.toByte()
             if (is4 || is3) {
                 if (start != -1) {
                     val nal = ByteArray(i - start)
@@ -236,64 +322,6 @@ class AirPlayUdpStreamer(
             nals.add(nal)
         }
         return nals
-    }
-
-    /**
-     * Packetizes a single NAL unit into RFC 6184 RTP packets.
-     * Uses Single NAL Unit packet if <= 1400 bytes, or FU-A fragmentation if > 1400 bytes.
-     */
-    private fun packetizeRtp(nal: ByteArray, timestamp: Long, ssrc: Int, seqStart: Int, isLastNal: Boolean): List<ByteArray> {
-        val maxPayload = 1400
-        val packets = mutableListOf<ByteArray>()
-        var seq = seqStart
-
-        if (nal.size <= maxPayload) {
-            // Single NAL unit packet
-            val pkt = ByteArray(12 + nal.size)
-            writeRtpHeader(pkt, marker = isLastNal, payloadType = 96, seq = seq, ts = timestamp, ssrc = ssrc)
-            System.arraycopy(nal, 0, pkt, 12, nal.size)
-            packets.add(pkt)
-        } else {
-            // FU-A fragmentation
-            val nalHeader = nal[0]
-            val nalType = (nalHeader.toInt() and 0x1F)
-            val nalRefIdc = (nalHeader.toInt() and 0x60)
-            val fuIndicator = (nalRefIdc or 28).toByte()
-
-            var offset = 1
-            var first = true
-            while (offset < nal.size) {
-                val chunkSize = minOf(maxPayload, nal.size - offset)
-                val isEnd = (offset + chunkSize >= nal.size)
-
-                val fuHeader = ((if (first) 0x80 else 0) or (if (isEnd) 0x40 else 0) or nalType).toByte()
-                val pkt = ByteArray(12 + 2 + chunkSize)
-                writeRtpHeader(pkt, marker = isLastNal && isEnd, payloadType = 96, seq = seq++, ts = timestamp, ssrc = ssrc)
-                pkt[12] = fuIndicator
-                pkt[13] = fuHeader
-                System.arraycopy(nal, offset, pkt, 14, chunkSize)
-                packets.add(pkt)
-
-                offset += chunkSize
-                first = false
-            }
-        }
-        return packets
-    }
-
-    private fun writeRtpHeader(pkt: ByteArray, marker: Boolean, payloadType: Int, seq: Int, ts: Long, ssrc: Int) {
-        pkt[0] = 0x80.toByte() // V=2, P=0, X=0, CC=0
-        pkt[1] = ((if (marker) 0x80 else 0x00) or (payloadType and 0x7F)).toByte()
-        pkt[2] = ((seq shr 8) and 0xFF).toByte()
-        pkt[3] = (seq and 0xFF).toByte()
-        pkt[4] = ((ts shr 24) and 0xFF).toByte()
-        pkt[5] = ((ts shr 16) and 0xFF).toByte()
-        pkt[6] = ((ts shr 8) and 0xFF).toByte()
-        pkt[7] = (ts and 0xFF).toByte()
-        pkt[8] = ((ssrc shr 24) and 0xFF).toByte()
-        pkt[9] = ((ssrc shr 16) and 0xFF).toByte()
-        pkt[10] = ((ssrc shr 8) and 0xFF).toByte()
-        pkt[11] = (ssrc and 0xFF).toByte()
     }
 
     private fun drawLiveTestPattern(canvas: Canvas, w: Int, h: Int, seq: Long, paint: Paint) {
@@ -340,5 +368,15 @@ class AirPlayUdpStreamer(
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
+    }
+
+    companion object {
+        private const val HEADER_SIZE = 128
+        private const val MAX_DATAGRAM_BYTES = 65507
+
+        /** AirPlay mirroring payload types (see class docs). */
+        private const val PAYLOAD_TYPE_VIDEO = 0
+        private const val PAYLOAD_TYPE_CODEC_DATA = 1
+        private const val PAYLOAD_TYPE_HEARTBEAT = 2
     }
 }
