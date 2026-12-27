@@ -2,6 +2,7 @@ package com.entropic.cast.probe
 
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
+import com.entropic.cast.stream.AirPlayPorts
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -102,7 +103,7 @@ class AirPlayRtspClient(
             // --- STAGE 3: SETUP ---
             wire.send("SETUP rtsp://$host/stream/video RTSP/1.0\r\n" +
                     "CSeq: ${cseq++}\r\n" +
-                    "Transport: RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=$CONTROL_PORT;timing_port=$TIMING_PORT\r\n" +
+                    "Transport: RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=${AirPlayPorts.CONTROL};timing_port=${AirPlayPorts.TIMING}\r\n" +
                     "User-Agent: AirPlay/220.68\r\n\r\n")
             val respSetup = readResponse(wire, "SETUP") ?: return failSession(sock, "SETUP: no response")
             log(if (respSetup.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_SET", "SETUP -> ${respSetup.statusLine}")
@@ -125,10 +126,10 @@ class AirPlayRtspClient(
             activeWire = wire
             connected.set(true)
 
-            log(ProbeLevel.WARN, "RTSP_WIRE",
-                "NOTE: SETUP advertises control_port=$CONTROL_PORT and timing_port=$TIMING_PORT but this app binds neither yet. " +
-                "If the link still dies ~6s in, unanswered receiver PINGs to those ports are the next suspect " +
-                "(binding deliberately deferred one round for clean attribution).")
+            log(ProbeLevel.INFO, "RTSP_WIRE",
+                "SETUP advertises control_port=${AirPlayPorts.CONTROL} and timing_port=${AirPlayPorts.TIMING}. " +
+                "AirPlayTimingResponder (started before this handshake) binds both and answers the receiver's " +
+                "NTP-style polls; every inbound datagram is logged under AIRTIMING.")
 
             val summary = "AirPlay Mirroring Active on Port $port | Assigned UDP Port=$negotiatedPort | Session=${sessionId.ifBlank { "N/A" }}"
             log(ProbeLevel.OK, "RTSP_DONE", summary)
@@ -339,8 +340,6 @@ class AirPlayRtspClient(
 
     companion object {
         private const val SO_TIMEOUT_MS = 3000
-        private const val CONTROL_PORT = 42030
-        private const val TIMING_PORT = 42031
         private const val MAX_SANE_BODY_BYTES = 1_000_000
     }
 }
