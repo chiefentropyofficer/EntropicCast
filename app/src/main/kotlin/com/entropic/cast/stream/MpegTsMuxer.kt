@@ -11,12 +11,16 @@ import java.io.OutputStream
  * 2. Every video access unit begins with an Access Unit Delimiter (AUD: 0x00000001 0x09 0xF0)
  *    so hardware demuxers know frame boundaries and don't stall in buffer mode.
  * 3. Interleaved silent AAC audio frames to satisfy DLNA renderer PTS clock requirements.
+ *    The audio PTS advances on an exact rational accumulator - 1024 samples per frame
+ *    at 44.1 kHz is 92,160,000 accumulator units per frame (PTS = accumulator / 44,100),
+ *    so the 90 kHz timeline runs at precisely 100 percent of wall rate, not 69.7 percent.
  * 4. Full telemetry tracking: bytes, TS packets, video frames, audio frames, and keyframes.
  */
 class MpegTsMuxer(
     private val outputStream: OutputStream,
     initialVideoPts: Long = 0L,
-    initialAudioPts: Long = 0L,
+    /** Exact audio PTS accumulator in 90 kHz ticks x 44100; carry [currentAudioPtsF] across segments. */
+    initialAudioPtsF: Long = 0L,
     initialCcVideo: Int = 0,
     initialCcAudio: Int = 0
 ) {
@@ -27,10 +31,14 @@ class MpegTsMuxer(
     private var continuityCounterAudio = initialCcAudio
 
     private var videoPtsTick = initialVideoPts // 90 kHz clock
-    private var audioPtsTick = initialAudioPts
+
+    /** Exact rational accumulator: += [AUDIO_PTS_STEP_F] per frame; ticks = F / 44100. */
+    private var audioPtsF = initialAudioPtsF
 
     val currentVideoPts: Long get() = videoPtsTick
-    val currentAudioPts: Long get() = audioPtsTick
+    val currentAudioPts: Long get() = audioPtsF / AUDIO_PTS_DEN
+    /** Exact accumulator (sub-tick), for carrying across segments without boundary drift. */
+    val currentAudioPtsF: Long get() = audioPtsF
     val currentCcVideo: Int get() = continuityCounterVideo
     val currentCcAudio: Int get() = continuityCounterAudio
 
@@ -64,6 +72,24 @@ class MpegTsMuxer(
             0x01.toByte(), 0xBF.toByte(), 0xFC.toByte(),
             0x21.toByte(), 0x10.toByte(), 0x04.toByte(), 0x60.toByte(), 0x8C.toByte(), 0x1C.toByte()
         )
+
+        // Audio pacing arithmetic (44.1 kHz, 1024-sample AAC-LC frames):
+        const val AUDIO_SAMPLES_PER_FRAME = 1024L
+        private const val AUDIO_RATE_HZ = 44100L
+
+        /** Exact per-frame 90 kHz PTS increment, scaled by the sample rate: 1024 * 90000. */
+        const val AUDIO_PTS_STEP_F = AUDIO_SAMPLES_PER_FRAME * 90000L
+
+        /** Divider turning the exact accumulator into 90 kHz ticks: the sample rate. */
+        const val AUDIO_PTS_DEN = AUDIO_RATE_HZ
+
+        /**
+         * Absolute wall-clock due time (ms) of audio frame [frameIndex], anchored at
+         * the session start [t0Ms]: frame period is 1024/44.1 ms = 23.220 ms, i.e.
+         * 43.0664 frames per second - decoupled from the 30 fps video frame count.
+         */
+        fun audioFrameDueMs(t0Ms: Long, frameIndex: Long): Long =
+            t0Ms + (frameIndex * AUDIO_SAMPLES_PER_FRAME * 1000L) / AUDIO_RATE_HZ
     }
 
     fun writePatAndPmt() {
@@ -202,8 +228,8 @@ class MpegTsMuxer(
      */
     fun writeSilentAudioFrame() {
         val adts = SILENT_AAC_ADTS
-        val pts = audioPtsTick
-        audioPtsTick += 2090L // ~1024 samples @ 44.1kHz in 90kHz ticks
+        val pts = audioPtsF / AUDIO_PTS_DEN
+        audioPtsF += AUDIO_PTS_STEP_F // 1024 samples * 90000 ticks/s - exact rational step
 
         val pesHeader = ByteArrayOutputStream()
         pesHeader.write(0x00); pesHeader.write(0x00); pesHeader.write(0x01)

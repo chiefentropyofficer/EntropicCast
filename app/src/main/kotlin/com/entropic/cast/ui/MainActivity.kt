@@ -92,9 +92,9 @@ class MainActivity : Activity() {
                 if (entry.tag == "AIRPLAY_UDP_STATS") autoAppendToMasterLog("AIRPLAY_UDP_STATS", entry.message)
             }
         }
-        castLauncher = CastLauncher(castHandler, rtspClient, airPlayStreamer, testStreamServer, audit) { tag, msg ->
-            autoAppendToMasterLog(tag, msg)
-        }
+        castLauncher = CastLauncher(castHandler, rtspClient, airPlayStreamer, testStreamServer, audit,
+            onMasterLog = { tag, msg -> autoAppendToMasterLog(tag, msg) },
+            onProbeLog = { entry -> mainHandler.post { appendLog(entry) } })
         probeEngine = CastProbeEngine(
             wifiManager = wifiManager.wifiManager,
             onLog = { entry -> mainHandler.post { appendLog(entry) } },

@@ -160,7 +160,7 @@ class TestStreamServer(
                 val bufferInfo = MediaCodec.BufferInfo()
                 var localSeq = 0L
                 var globalVideoPts = 0L
-                var globalAudioPts = 0L
+                var globalAudioPtsF = 0L // exact accumulator, carried across segments sub-tick exact
                 var globalCcVideo = 0
                 var globalCcAudio = 0
                 val renderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -171,13 +171,16 @@ class TestStreamServer(
                 val frameDueMs = 1000L / fps
                 val t0 = SystemClock.elapsedRealtime()
                 var frameIndex = 0L
+                // Audio is paced on the same wall-clock anchor, decoupled from the
+                // 30 fps video count: 43.0664 frames/s (1024 samples @ 44.1 kHz).
+                var audioIndex = 0L
 
                 while (running.get() && hlsActive.get()) {
                     val segStream = ByteArrayOutputStream()
                     val muxer = MpegTsMuxer(
                         segStream,
                         initialVideoPts = globalVideoPts,
-                        initialAudioPts = globalAudioPts,
+                        initialAudioPtsF = globalAudioPtsF,
                         initialCcVideo = globalCcVideo,
                         initialCcAudio = globalCcAudio
                     ).apply { writePatAndPmt() }
@@ -187,11 +190,19 @@ class TestStreamServer(
                         val waitMs = dueAt - SystemClock.elapsedRealtime()
                         if (waitMs > 0) Thread.sleep(waitMs)
                         frameIndex++
+                        // Emit every silent audio frame whose absolute due time has
+                        // passed: 1.4355 audio frames per video frame on average,
+                        // automatic catch-up after an encoder stall, never ahead of
+                        // real time (due times come from the frame index, not sleeps).
+                        val audioNowMs = SystemClock.elapsedRealtime()
+                        while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
+                            muxer.writeSilentAudioFrame()
+                            audioIndex++
+                        }
                         localSeq++
                         val canvas = inputSurface.lockHardwareCanvas()
                         drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
                         inputSurface.unlockCanvasAndPost(canvas)
-                        muxer.writeSilentAudioFrame()
 
                         var drained = false
                         while (!drained) {
@@ -213,7 +224,7 @@ class TestStreamServer(
                     }
 
                     globalVideoPts = muxer.currentVideoPts
-                    globalAudioPts = muxer.currentAudioPts
+                    globalAudioPtsF = muxer.currentAudioPtsF
                     globalCcVideo = muxer.currentCcVideo
                     globalCcAudio = muxer.currentCcAudio
 
@@ -365,13 +376,29 @@ class TestStreamServer(
             var localSeq = 0L
             val renderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
+            // Absolute wall-clock pacing for BOTH tracks, replacing Thread.sleep(30)
+            // (which drifted long by the encode time every frame): video frame N is
+            // due at t0 + N*frameDueMs; audio frame K at t0 + K*1024/44.1 ms.
+            val t0 = SystemClock.elapsedRealtime()
+            val frameDueMs = 1000L / fps
+            var frameIndex = 0L
+            var audioIndex = 0L
+
             var streaming = true
             while (running.get() && streaming && !sock.isClosed) {
+                val dueAt = t0 + frameIndex * frameDueMs
+                val waitMs = dueAt - SystemClock.elapsedRealtime()
+                if (waitMs > 0) Thread.sleep(waitMs)
+                frameIndex++
+                val audioNowMs = SystemClock.elapsedRealtime()
+                while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
+                    m.writeSilentAudioFrame()
+                    audioIndex++
+                }
                 localSeq++
                 val canvas = inputSurface.lockHardwareCanvas()
                 drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
                 inputSurface.unlockCanvasAndPost(canvas)
-                m.writeSilentAudioFrame()
 
                 var drained = false
                 while (!drained) {
@@ -393,7 +420,6 @@ class TestStreamServer(
                         codec.releaseOutputBuffer(outIndex, false)
                     } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) { drained = true }
                 }
-                Thread.sleep(30)
             }
         } catch (t: Throwable) {
             log(ProbeLevel.WARN, "MPEG_TS", "Stream ended ($remote): ${t.message}")
