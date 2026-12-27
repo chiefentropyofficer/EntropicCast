@@ -2,6 +2,7 @@ package com.entropic.cast.stream
 
 import com.entropic.cast.diag.AuditRunner
 import com.entropic.cast.model.ProbeLevel
+import com.entropic.cast.model.ProbeLogEntry
 import com.entropic.cast.probe.AirPlayRtspClient
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -22,7 +23,8 @@ class CastLauncher(
     private val udpStreamer: AirPlayUdpStreamer,
     private val streamServer: TestStreamServer,
     private val audit: AuditRunner,
-    private val onMasterLog: (tag: String, message: String) -> Unit
+    private val onMasterLog: (tag: String, message: String) -> Unit,
+    private val onProbeLog: (ProbeLogEntry) -> Unit
 ) {
 
     fun startCast(mode: CastStreamHandler.Mode, host: String, linkInfo: String = "") {
@@ -37,19 +39,30 @@ class CastLauncher(
     private fun startAirPlay(host: String) {
         val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return
         Thread {
+            var responder: AirPlayTimingResponder? = null
             try {
                 Thread.sleep(400) // let the previous mode's encoder finish releasing
                 if (!ticket.stillValid) return@Thread
+                // Bind the advertised timing/control ports BEFORE the SETUP goes out:
+                // the receiver's timing burst starts immediately after SETUP/RECORD.
+                val r = AirPlayTimingResponder(onLog = onProbeLog)
+                responder = r
+                if (!r.start()) {
+                    handler.abandon(ticket, "timing/control ports unavailable")
+                    return@Thread
+                }
                 val res = rtspClient.executeRtspHandshake(host, 7000)
                 onMasterLog("AIRPLAY_RTSP", res.summary)
                 if (!(res.success && res.serverUdpPort > 0)) {
+                    r.stop() // handshake failed: never leave advertised ports bound
                     handler.abandon(ticket, "RTSP handshake failed")
                     return@Thread
                 }
-                val session = AirPlaySession(handler, rtspClient, udpStreamer)
-                if (!handler.activate(ticket, session)) return@Thread // superseded: start nothing
+                val session = AirPlaySession(handler, rtspClient, udpStreamer, r)
+                if (!handler.activate(ticket, session)) { r.stop(); return@Thread } // superseded: start nothing
                 session.start(host, res.serverUdpPort)
             } catch (t: Throwable) {
+                responder?.stop()
                 handler.abandon(ticket, "AirPlay start error: ${t.message}")
             }
         }.start()
@@ -99,7 +112,8 @@ class CastLauncher(
 private class AirPlaySession(
     private val handler: CastStreamHandler,
     private val rtsp: AirPlayRtspClient,
-    private val udp: AirPlayUdpStreamer
+    private val udp: AirPlayUdpStreamer,
+    private val responder: AirPlayTimingResponder
 ) : CastStreamHandler.ManagedStream {
     override val mode = CastStreamHandler.Mode.AIRPLAY
     private val killed = AtomicBoolean(false)
@@ -123,6 +137,7 @@ private class AirPlaySession(
         killed.set(true)
         udp.stopStreaming()
         rtsp.disconnect()
+        responder.stop() // release the advertised timing/control ports with the session
     }
 
     override fun isAlive() = udp.isRunning() || rtsp.isConnected()

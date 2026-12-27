@@ -92,9 +92,9 @@ class MainActivity : Activity() {
                 if (entry.tag == "AIRPLAY_UDP_STATS") autoAppendToMasterLog("AIRPLAY_UDP_STATS", entry.message)
             }
         }
-        castLauncher = CastLauncher(castHandler, rtspClient, airPlayStreamer, testStreamServer, audit) { tag, msg ->
-            autoAppendToMasterLog(tag, msg)
-        }
+        castLauncher = CastLauncher(castHandler, rtspClient, airPlayStreamer, testStreamServer, audit,
+            onMasterLog = { tag, msg -> autoAppendToMasterLog(tag, msg) },
+            onProbeLog = { entry -> mainHandler.post { appendLog(entry) } })
         probeEngine = CastProbeEngine(
             wifiManager = wifiManager.wifiManager,
             onLog = { entry -> mainHandler.post { appendLog(entry) } },
@@ -196,7 +196,7 @@ class MainActivity : Activity() {
         val card = makeSectionCard("REAL PROTOCOL & TRANSMISSION CONTROLS")
         hostInput = EditText(this).apply {
             hint = "Target IP (auto-filled from gateway)"
-            setHintTextColor(EntropicCastTheme.TEXT_MUTED); setTextColor(EntropicCastTheme.TEXT_PRIMARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f); setSingleLine(true)
+            setHintTextColor(EntropicCastTheme.MUTED); setTextColor(EntropicCastTheme.TEXT_PRIMARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f); setSingleLine(true)
             background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.BG, EntropicCastTheme.BORDER, 8f); setPadding(dp(10), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
         }
