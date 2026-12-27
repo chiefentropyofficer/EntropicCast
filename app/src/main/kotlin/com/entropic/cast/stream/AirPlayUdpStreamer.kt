@@ -303,7 +303,7 @@ class AirPlayUdpStreamer(
         var start = -1
         while (i < data.size - 3) {
             val is4 = data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()
-            val is3 = data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i2(i)] == 1.toByte()
+            val is3 = data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte()
             if (is4 || is3) {
                 if (start != -1) {
                     val nal = ByteArray(i - start)
