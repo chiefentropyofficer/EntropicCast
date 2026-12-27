@@ -53,6 +53,9 @@ class AuditRunner(
         }
     }
 
+    /** True while an audit run is in flight; cast buttons check this for mode exclusivity. */
+    fun isBusy(): Boolean = busy
+
     private fun step(name: String, block: () -> Unit) {
         log(name, "---- BEGIN ${SystemClock.elapsedRealtime()} ----")
         runCatching(block).onFailure { log(name, "EXCEPTION ${it.stackTraceToString().take(900)}", ProbeLevel.FAIL) }
