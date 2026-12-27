@@ -156,12 +156,6 @@ class TestStreamServer(
                     for (f in 0 until framesPerSegment) {
                         val frameStart = SystemClock.elapsedRealtime()
                         localSeq++
-                        if (f == 0) {
-                            val syncBundle = android.os.Bundle().apply {
-                                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                            }
-                            runCatching { codec.setParameters(syncBundle) }
-                        }
                         val canvas = inputSurface.lockCanvas(null)
                         drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
                         inputSurface.unlockCanvasAndPost(canvas)
