@@ -9,12 +9,11 @@ import android.os.Build
 import android.os.SystemClock
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
+import com.entropic.cast.stream.AirPlayTimingResponder
 import com.entropic.cast.stream.TestStreamServer
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.OutputStream
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -123,25 +122,19 @@ class AuditRunner(
         return ((ms / 1000 + 2208988800L) shl 32) or (((ms % 1000) shl 32) / 1000)
     }
 
-    /** Answers the receiver's timing requests and logs that they arrived. */
-    private fun timeServer(sock: DatagramSocket) = thread {
-        val buf = ByteArray(128); var n = 0
-        while (!sock.isClosed) runCatching {
-            val p = DatagramPacket(buf, buf.size); sock.receive(p)
-            if (++n <= 3) log("NTP", "request #$n ${p.length}B from ${p.address.hostAddress}:${p.port}")
-            val r = ByteBuffer.allocate(48)
-            r.put(0, 0x1C); r.put(1, 2)
-            if (p.length >= 48) r.putLong(24, ByteBuffer.wrap(buf).getLong(40))
-            val now = ntp(); r.putLong(32, now); r.putLong(40, now)
-            sock.send(DatagramPacket(r.array(), 48, p.socketAddress))
-        }
-    }
-
     private fun mirror(host: String) {
-        val timing = DatagramSocket(7010)
+        // Classic-route timing now runs through the shared AirPlayTimingResponder
+        // (NTP v4 server frame, 32/48/64-byte coverage, structured inbound log)
+        // instead of this file's old private 48-byte NTP v3 reply builder.
+        val responder = AirPlayTimingResponder(
+            timingPort = 7010, controlPort = null,
+            onLog = { e -> log(e.tag, e.message, e.level) }
+        )
         var reader: Thread? = null
         try {
-            timeServer(timing)
+            if (!responder.start()) {
+                log("MIRROR", "timing responder did not start - classic NTP polls will go unanswered", ProbeLevel.WARN)
+            }
             Socket().use { s ->
                 s.connect(InetSocketAddress(host, 7100), 2500)
                 s.tcpNoDelay = true; s.soTimeout = 2000
@@ -170,7 +163,7 @@ class AuditRunner(
                 sendVideo(out)
             }
         } finally {
-            timing.close(); reader?.join(1500)
+            responder.stop(); reader?.join(1500)
         }
     }
 
@@ -180,7 +173,7 @@ class AuditRunner(
         s.soTimeout = 400
         while (SystemClock.elapsedRealtime() < end) {
             val n = try { s.getInputStream().read(b) } catch (e: java.net.SocketTimeoutException) {
-                if (all.size() > 0) break else continue
+                if (all.size > 0) break else continue
             }
             if (n < 0) break
             all.write(b, 0, n)

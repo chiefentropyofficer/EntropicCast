@@ -196,7 +196,7 @@ class MainActivity : Activity() {
         val card = makeSectionCard("REAL PROTOCOL & TRANSMISSION CONTROLS")
         hostInput = EditText(this).apply {
             hint = "Target IP (auto-filled from gateway)"
-            setHintTextColor(EntropicCastTheme.MUTED); setTextColor(EntropicCastTheme.TEXT_PRIMARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f); setSingleLine(true)
+            setHintTextColor(EntropicCastTheme.TEXT_MUTED); setTextColor(EntropicCastTheme.TEXT_PRIMARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f); setSingleLine(true)
             background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.BG, EntropicCastTheme.BORDER, 8f); setPadding(dp(10), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
         }
