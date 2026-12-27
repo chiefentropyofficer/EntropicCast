@@ -120,7 +120,7 @@ class AirPlayUdpStreamer(
                 localSeq++
 
                 // Render live frame directly to Surface
-                val canvas = inputSurface.lockCanvas(null)
+                val canvas = inputSurface.lockHardwareCanvas()
                 drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
                 inputSurface.unlockCanvasAndPost(canvas)
 
@@ -185,7 +185,7 @@ class AirPlayUdpStreamer(
                         ProbeLevel.OK,
                         "AIRPLAY_UDP_STATS",
                         "-> $host:$port | FPS: ${"%.1f".format(currentFps)} | Rate: ${"%.2f".format(currentMbps)} Mbps | " +
-                                "Total: ${totalKb}KB ($totalPacketsSent pkts) | Frames: $videoFramesSent (Keys: $keyframesSent) | Drops: $droppedPackets"
+                        "Total: ${totalKb}KB ($totalPacketsSent pkts) | Frames: $videoFramesSent (Keys: $keyframesSent) | Drops: $droppedPackets"
                     )
                     lastStatsTime = now
                     lastBytes = totalBytesSent

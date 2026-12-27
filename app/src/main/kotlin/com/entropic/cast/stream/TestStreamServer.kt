@@ -42,7 +42,7 @@ class TestStreamServer(
 
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile var localPort: Int = 8088
-        private set
+    private set
 
     @Volatile private var frameSeq = 0L
     @Volatile private var hlsSeq = 0
@@ -56,7 +56,7 @@ class TestStreamServer(
         localPort = port
         executor.execute {
             try {
-                val ss = ServerSocket().apply { reuseAddress = true; bind(java.net.InetSocketAddress(localPort)) }
+                val ss = ServerSocket().apply { reuseAddress = true; bind(java.net.InetSocketAddress(port)) }
                 serverSocket = ss
                 log(ProbeLevel.OK, "HTTP_SRV", "Stream server listening on port $localPort")
                 while (running.get()) {
@@ -86,8 +86,8 @@ class TestStreamServer(
                 onDone(false, "No local IP"); return@execute
             }
             if (!running.get()) { startServer(localPort); Thread.sleep(200) }
-            if (mode == "hls" && !hlsActive.get()) startHlsEncoder()
-
+            var waited = 0; while (mode == "hls" && hlsSeq == 0 && waited++ < 80) Thread.sleep(100)            
+            
             val path = when (mode) { "hls" -> "/live.m3u8"; "ts" -> "/stream.ts"; else -> "/photo.jpg" }
             val mime = when (mode) { "hls" -> "application/vnd.apple.mpegurl"; "ts" -> "video/mp2t"; else -> "image/jpeg" }
             val itemClass = if (mode == "photo") "object.item.imageItem.photo" else "object.item.videoItem"
@@ -156,7 +156,7 @@ class TestStreamServer(
                     for (f in 0 until framesPerSegment) {
                         val frameStart = SystemClock.elapsedRealtime()
                         localSeq++
-                        val canvas = inputSurface.lockCanvas(null)
+                        val canvas = inputSurface.lockHardwareCanvas()
                         drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
                         inputSurface.unlockCanvasAndPost(canvas)
                         muxer.writeSilentAudioFrame()
@@ -239,12 +239,12 @@ class TestStreamServer(
         }
         val bytes = playlist.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: application/vnd.apple.mpegurl\r\n" +
-            "Content-Length: ${bytes.size}\r\n" +
-            "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
-            "Pragma: no-cache\r\n" +
-            "Expires: 0\r\n" +
-            "Connection: close\r\n\r\n"
+        "Content-Type: application/vnd.apple.mpegurl\r\n" +
+        "Content-Length: ${bytes.size}\r\n" +
+        "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
+        "Pragma: no-cache\r\n" +
+        "Expires: 0\r\n" +
+        "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.write(bytes)
         out.flush()
@@ -256,10 +256,10 @@ class TestStreamServer(
         val num = match?.groupValues?.get(1)?.toIntOrNull() ?: hlsSeq
         val bytes = hlsSegments[num] ?: ByteArray(0)
         val header = "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: video/mp2t\r\n" +
-            "Content-Length: ${bytes.size}\r\n" +
-            "Cache-Control: public, max-age=10\r\n" +
-            "Connection: close\r\n\r\n"
+        "Content-Type: video/mp2t\r\n" +
+        "Content-Length: ${bytes.size}\r\n" +
+        "Cache-Control: public, max-age=10\r\n" +
+        "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
         if (!isHeadOnly && bytes.isNotEmpty()) out.write(bytes)
         out.flush()
@@ -277,11 +277,11 @@ class TestStreamServer(
 
     private fun serveMpegTsStream(sock: Socket, out: OutputStream, isHeadOnly: Boolean, remote: String) {
         val header = "HTTP/1.1 200 OK\r\n" +
-            "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
-            "Content-Type: video/mp2t\r\n" +
-            "TransferMode.dlna.org: Streaming\r\n" +
-            "contentFeatures.dlna.org: DLNA.ORG_PN=AVC_TS_HD_60_AC3_ISO;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n" +
-            "Connection: close\r\n\r\n"
+        "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
+        "Content-Type: video/mp2t\r\n" +
+        "TransferMode.dlna.org: Streaming\r\n" +
+        "contentFeatures.dlna.org: DLNA.ORG_PN=AVC_TS_HD_60_AC3_ISO;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n" +
+        "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.flush()
         if (isHeadOnly) return
@@ -315,7 +315,7 @@ class TestStreamServer(
             var streaming = true
             while (running.get() && streaming && !sock.isClosed) {
                 localSeq++
-                val canvas = inputSurface.lockCanvas(null)
+                val canvas = inputSurface.lockHardwareCanvas()
                 drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
                 inputSurface.unlockCanvasAndPost(canvas)
                 m.writeSilentAudioFrame()

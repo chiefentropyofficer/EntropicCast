@@ -31,7 +31,7 @@ class LoopbackSinkServer(
     private val running = AtomicBoolean(false)
     @Volatile private var datagramSocket: DatagramSocket? = null
     @Volatile var localPort: Int = 5004
-        private set
+    private set
 
     @Volatile private var receivedFrames = 0L
     @Volatile private var lastLatencyMs = 0L
@@ -50,7 +50,7 @@ class LoopbackSinkServer(
             try {
                 val sock = DatagramSocket(null).apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(localPort))
+                    bind(InetSocketAddress(port))
                     soTimeout = 3000
                 }
                 datagramSocket = sock
