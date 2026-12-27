@@ -13,15 +13,26 @@ import java.io.OutputStream
  * 3. Interleaved silent AAC audio frames to satisfy DLNA renderer PTS clock requirements.
  * 4. Full telemetry tracking: bytes, TS packets, video frames, audio frames, and keyframes.
  */
-class MpegTsMuxer(private val outputStream: OutputStream) {
+class MpegTsMuxer(
+    private val outputStream: OutputStream,
+    initialVideoPts: Long = 0L,
+    initialAudioPts: Long = 0L,
+    initialCcVideo: Int = 0,
+    initialCcAudio: Int = 0
+) {
 
     private var continuityCounterPat = 0
     private var continuityCounterPmt = 0
-    private var continuityCounterVideo = 0
-    private var continuityCounterAudio = 0
+    private var continuityCounterVideo = initialCcVideo
+    private var continuityCounterAudio = initialCcAudio
 
-    private var videoPtsTick = 0L // 90 kHz clock
-    private var audioPtsTick = 0L
+    private var videoPtsTick = initialVideoPts // 90 kHz clock
+    private var audioPtsTick = initialAudioPts
+
+    val currentVideoPts: Long get() = videoPtsTick
+    val currentAudioPts: Long get() = audioPtsTick
+    val currentCcVideo: Int get() = continuityCounterVideo
+    val currentCcAudio: Int get() = continuityCounterAudio
 
     var totalPacketsSent: Long = 0
         private set
