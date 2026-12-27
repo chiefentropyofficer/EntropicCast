@@ -1,0 +1,158 @@
+package com.entropic.cast.stream
+
+import com.entropic.cast.diag.AuditRunner
+import com.entropic.cast.model.ProbeLevel
+import com.entropic.cast.probe.AirPlayRtspClient
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Launches every cast mode through [CastStreamHandler], so the app has a
+ * single race-free path from button to running stream.
+ *
+ * Each start: beginStart() (kills all casts, refuses duplicates) -> grace wait
+ * for the previous mode's encoder to release -> mode-specific setup ->
+ * activate() -> session.start(). Every path ends in activate() or abandon();
+ * a session whose activate() was refused never starts a thread, encoder or
+ * socket. Every session latches "killed" in stop(), so a stop that lands
+ * BEFORE start() still prevents the cast from ever coming alive.
+ */
+class CastLauncher(
+    private val handler: CastStreamHandler,
+    private val rtspClient: AirPlayRtspClient,
+    private val udpStreamer: AirPlayUdpStreamer,
+    private val streamServer: TestStreamServer,
+    private val audit: AuditRunner,
+    private val onMasterLog: (tag: String, message: String) -> Unit
+) {
+
+    fun startCast(mode: CastStreamHandler.Mode, host: String, linkInfo: String = "") {
+        when (mode) {
+            CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host)
+            CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS)
+            CastStreamHandler.Mode.MPEGTS -> startDlna(host, "ts", CastStreamHandler.Mode.MPEGTS)
+            CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo)
+        }
+    }
+
+    private fun startAirPlay(host: String) {
+        val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return
+        Thread {
+            try {
+                Thread.sleep(400) // let the previous mode's encoder finish releasing
+                if (!ticket.stillValid) return@Thread
+                val res = rtspClient.executeRtspHandshake(host, 7000)
+                onMasterLog("AIRPLAY_RTSP", res.summary)
+                if (!(res.success && res.serverUdpPort > 0)) {
+                    handler.abandon(ticket, "RTSP handshake failed")
+                    return@Thread
+                }
+                val session = AirPlaySession(handler, rtspClient, udpStreamer)
+                if (!handler.activate(ticket, session)) return@Thread // superseded: start nothing
+                session.start(host, res.serverUdpPort)
+            } catch (t: Throwable) {
+                handler.abandon(ticket, "AirPlay start error: ${t.message}")
+            }
+        }.start()
+    }
+
+    private fun startDlna(host: String, modeKey: String, mode: CastStreamHandler.Mode) {
+        val ticket = handler.beginStart(mode, "${mode.label} start") ?: return
+        Thread {
+            try {
+                Thread.sleep(400) // let the previous mode's encoder finish releasing
+                if (!ticket.stillValid) return@Thread
+                val session = DlnaSession(mode, streamServer, host)
+                if (!handler.activate(ticket, session)) return@Thread // superseded: start nothing
+                session.start(modeKey) { ok, msg ->
+                    handler.emit(if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg)
+                    onMasterLog(if (modeKey == "hls") "DLNA_HLS" else "DLNA_MPEGTS", msg)
+                    if (!ok) handler.stopMode(mode, "cast start failed")
+                }
+            } catch (t: Throwable) {
+                handler.abandon(ticket, "${mode.label} start error: ${t.message}")
+            }
+        }.start()
+    }
+
+    private fun startAudit(host: String, linkInfo: String) {
+        val ticket = handler.beginStart(CastStreamHandler.Mode.AUDIT, "audit run") ?: return
+        Thread {
+            try {
+                Thread.sleep(600) // let the previous mode's encoder finish releasing
+                if (!ticket.stillValid) return@Thread
+                val session = AuditSession(audit)
+                if (!handler.activate(ticket, session)) return@Thread // superseded: start nothing
+                audit.run(host, linkInfo)
+                if (!audit.isBusy()) handler.stopMode(CastStreamHandler.Mode.AUDIT, "audit refused to start (busy or empty target)")
+            } catch (t: Throwable) {
+                handler.abandon(ticket, "audit start error: ${t.message}")
+            }
+        }.start()
+    }
+}
+
+/**
+ * AirPlay cast: RTSP control link + UDP video stream + keep-alive watchdog.
+ * The watchdog runs inside the session, so killing the session kills the whole
+ * tree; a dead control link tears the session down through the handler.
+ */
+private class AirPlaySession(
+    private val handler: CastStreamHandler,
+    private val rtsp: AirPlayRtspClient,
+    private val udp: AirPlayUdpStreamer
+) : CastStreamHandler.ManagedStream {
+    override val mode = CastStreamHandler.Mode.AIRPLAY
+    private val killed = AtomicBoolean(false)
+
+    fun start(host: String, port: Int) {
+        if (killed.get()) return // stop() already ran before start(): never come alive
+        udp.startStreaming(host, port)
+        Thread {
+            while (udp.isRunning() && rtsp.isConnected() && !killed.get()) {
+                Thread.sleep(3000)
+                if (udp.isRunning() && rtsp.isConnected() && !killed.get() && !rtsp.sendKeepAlive()) {
+                    handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Control link lost - AirPlay session stopped (see RTSP_CLOSE for the reason)")
+                    handler.stopMode(mode, "AirPlay control link lost")
+                    return@Thread
+                }
+            }
+        }.start()
+    }
+
+    override fun stop() {
+        killed.set(true)
+        udp.stopStreaming()
+        rtsp.disconnect()
+    }
+
+    override fun isAlive() = udp.isRunning() || rtsp.isConnected()
+}
+
+/** DLNA cast (HLS / MPEG-TS): local HTTP server. Stop also stops the receiver side. */
+private class DlnaSession(
+    override val mode: CastStreamHandler.Mode,
+    private val server: TestStreamServer,
+    private val targetHost: String
+) : CastStreamHandler.ManagedStream {
+    private val killed = AtomicBoolean(false)
+
+    fun start(modeKey: String, onDone: (Boolean, String) -> Unit) {
+        if (killed.get()) return // stop() already ran before start(): never come alive
+        server.pushDlnaTestCast(targetHost, mode = modeKey, onDone = onDone)
+    }
+
+    override fun stop() {
+        killed.set(true)
+        server.stopServer()
+        server.sendDlnaStop(targetHost) // cut the receiver side too, not just our HTTP server
+    }
+
+    override fun isAlive() = server.isRunning()
+}
+
+/** Audit run: occupies the same exclusivity domain because its steps cast too. */
+private class AuditSession(private val audit: AuditRunner) : CastStreamHandler.ManagedStream {
+    override val mode = CastStreamHandler.Mode.AUDIT
+    override fun stop() = audit.requestStop()
+    override fun isAlive() = audit.isBusy()
+}
