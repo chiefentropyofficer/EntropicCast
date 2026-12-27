@@ -94,6 +94,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         airPlayStreamer.stopStreaming()
+        rtspClient.disconnect()
         testStreamServer.stopServer()
         sinkServer.stopReceiver()
         wifiManager.unregisterScanReceiver()
@@ -185,8 +186,9 @@ class MainActivity : Activity() {
 
         airPlayBtn = makeActionButton("AIRPLAY RTSP+UDP", EntropicCastTheme.CYAN, EntropicCastTheme.BG) {
             val host = hostInput.text.toString().trim()
-            if (airPlayStreamer.isRunning()) {
+            if (airPlayStreamer.isRunning() || rtspClient.isConnected()) {
                 airPlayStreamer.stopStreaming()
+                rtspClient.disconnect()
                 airPlayBtn.text = "AIRPLAY RTSP+UDP"
                 airPlayBtn.setTextColor(EntropicCastTheme.BG)
                 airPlayBtn.background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.CYAN, EntropicCastTheme.BORDER, 8f)
@@ -203,6 +205,14 @@ class MainActivity : Activity() {
                             airPlayBtn.background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.CRIMSON, EntropicCastTheme.BORDER, 8f)
                         }
                         airPlayStreamer.startStreaming(host, res.serverUdpPort)
+                        Thread {
+                            while (airPlayStreamer.isRunning() && rtspClient.isConnected()) {
+                                Thread.sleep(3000)
+                                if (airPlayStreamer.isRunning() && rtspClient.isConnected()) {
+                                    rtspClient.sendKeepAlive()
+                                }
+                            }
+                        }.start()
                     }
                 }.start()
             }
