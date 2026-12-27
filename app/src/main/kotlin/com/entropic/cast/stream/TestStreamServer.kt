@@ -40,6 +40,9 @@ class TestStreamServer(
     private val running = AtomicBoolean(false)
     private val hlsActive = AtomicBoolean(false)
 
+    /** True while an HLS encoder thread owns a MediaCodec instance (release grace guard). */
+    @Volatile private var hlsEncoderAlive = false
+
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile var localPort: Int = 8088
     private set
@@ -121,6 +124,13 @@ class TestStreamServer(
             var inputSurface: Surface? = null
 
             try {
+                // Mode-switch grace: wait out a previous encoder thread that is still
+                // releasing its MediaCodec, so two encoder instances never overlap.
+                var waitedMs = 0
+                while (hlsEncoderAlive && waitedMs < 3000) { Thread.sleep(100); waitedMs += 100 }
+                if (hlsEncoderAlive) log(ProbeLevel.WARN, "HLS", "Previous encoder still releasing after 3s - starting anyway")
+                hlsEncoderAlive = true
+
                 val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
@@ -200,6 +210,7 @@ class TestStreamServer(
             } finally {
                 runCatching { codec?.stop() }; runCatching { codec?.release() }; runCatching { inputSurface?.release() }
                 hlsActive.set(false)
+                hlsEncoderAlive = false
             }
         }
     }
