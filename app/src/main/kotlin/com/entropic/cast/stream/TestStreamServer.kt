@@ -57,6 +57,8 @@ class TestStreamServer(
     fun startServer(port: Int = 8088): String {
         if (running.getAndSet(true)) return getLocalIpAddress()
         localPort = port
+        hlsSeq = 0          // fresh session: a restarting receiver must never be
+        hlsSegments.clear() // served stale segments from a previous session
         executor.execute {
             try {
                 val ss = ServerSocket().apply { reuseAddress = true; bind(java.net.InetSocketAddress(port)) }
@@ -76,9 +78,16 @@ class TestStreamServer(
     }
 
     fun stopServer() {
-        running.set(false); hlsActive.set(false)
+        hlsActive.set(false)
+        if (!running.getAndSet(false)) return // already stopped - nothing to log or close
         runCatching { serverSocket?.close() }; serverSocket = null
         log(ProbeLevel.INFO, "HTTP_SRV", "Stream server stopped")
+    }
+
+    /** Cuts the receiver side of a DLNA cast: AVTransport Stop on the target renderer. */
+    fun sendDlnaStop(targetHost: String, targetPort: Int = 60099) {
+        val stopSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:Stop></s:Body></s:Envelope>"""
+        postSoap("http://$targetHost:$targetPort/AVTransport/control", "urn:schemas-upnp-org:service:AVTransport:1#Stop", stopSoap, "Stop")
     }
 
     fun pushDlnaTestCast(targetHost: String, targetPort: Int = 60099, mode: String = "hls", onDone: (Boolean, String) -> Unit) {
@@ -90,7 +99,10 @@ class TestStreamServer(
             }
             if (!running.get()) { startServer(localPort); Thread.sleep(200) }
             if (mode == "hls" && !hlsActive.get()) startHlsEncoder()
-            var waited = 0; while (mode == "hls" && hlsSeq == 0 && waited++ < 80) Thread.sleep(100)
+            // Wait for the live-start window before pointing the renderer at us:
+            // a playlist that lists only segment_1 makes players join at the very
+            // live edge and starve ("casts ~50 frames then buffers").
+            var waited = 0; while (mode == "hls" && hlsSeq < LIVE_START_SEGMENTS && waited++ < 100) Thread.sleep(100)
             val path = when (mode) { "hls" -> "/live.m3u8"; "ts" -> "/stream.ts"; else -> "/photo.jpg" }
             val mime = when (mode) { "hls" -> "application/vnd.apple.mpegurl"; "ts" -> "video/mp2t"; else -> "image/jpeg" }
             val itemClass = if (mode == "photo") "object.item.imageItem.photo" else "object.item.videoItem"
@@ -152,6 +164,13 @@ class TestStreamServer(
                 var globalCcVideo = 0
                 var globalCcAudio = 0
                 val renderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+                // Absolute wall-clock pacing: frame N is due at t0 + N*(1000/fps).
+                // Relative per-frame sleeps drift long whenever encode+drain exceed
+                // 33ms, so segments take >2.0s while the playlist says 2.0 - the
+                // receiver catches the live edge and buffers forever.
+                val frameDueMs = 1000L / fps
+                val t0 = SystemClock.elapsedRealtime()
+                var frameIndex = 0L
 
                 while (running.get() && hlsActive.get()) {
                     val segStream = ByteArrayOutputStream()
@@ -164,7 +183,10 @@ class TestStreamServer(
                     ).apply { writePatAndPmt() }
 
                     for (f in 0 until framesPerSegment) {
-                        val frameStart = SystemClock.elapsedRealtime()
+                        val dueAt = t0 + frameIndex * frameDueMs
+                        val waitMs = dueAt - SystemClock.elapsedRealtime()
+                        if (waitMs > 0) Thread.sleep(waitMs)
+                        frameIndex++
                         localSeq++
                         val canvas = inputSurface.lockHardwareCanvas()
                         drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
@@ -188,10 +210,6 @@ class TestStreamServer(
                                 codec.releaseOutputBuffer(outIndex, false)
                             } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) { drained = true }
                         }
-
-                        val elapsed = SystemClock.elapsedRealtime() - frameStart
-                        val sleepTime = (33L - elapsed).coerceAtLeast(0L)
-                        if (sleepTime > 0) Thread.sleep(sleepTime)
                     }
 
                     globalVideoPts = muxer.currentVideoPts
@@ -237,6 +255,19 @@ class TestStreamServer(
 
     private fun serveHlsPlaylist(out: OutputStream) {
         val cur = hlsSeq
+        // Live-start guard: withhold the playlist until a few segments exist, so
+        // players join with a buffer instead of at the very live edge.
+        if (cur < LIVE_START_SEGMENTS) {
+            val header = "HTTP/1.1 503 Service Unavailable\r\n" +
+                "Content-Type: application/vnd.apple.mpegurl\r\n" +
+                "Content-Length: 0\r\n" +
+                "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
+                "Retry-After: 1\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(header.toByteArray(Charsets.US_ASCII)); out.flush()
+            log(ProbeLevel.INFO, "HLS", "Live-start: only $cur segment(s) ready - playlist withheld, receiver retries")
+            return
+        }
         val windowSize = 5
         val startSeq = (cur - windowSize + 1).coerceAtLeast(1)
         val playlist = buildString {
@@ -266,7 +297,17 @@ class TestStreamServer(
     private fun serveHlsSegment(reqLine: String, out: OutputStream, isHeadOnly: Boolean) {
         val match = Regex("segment_(\\d+)\\.ts").find(reqLine)
         val num = match?.groupValues?.get(1)?.toIntOrNull() ?: hlsSeq
-        val bytes = hlsSegments[num] ?: ByteArray(0)
+        // A listed segment can lag a few ms behind the playlist write. Wait for
+        // it briefly instead of answering 200 with 0 bytes, which stalls renderers.
+        var waited = 0
+        var bytes = hlsSegments[num]
+        while (bytes == null && waited++ < 30) { Thread.sleep(100); bytes = hlsSegments[num] }
+        if (bytes == null) {
+            val header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            out.write(header.toByteArray(Charsets.US_ASCII)); out.flush()
+            log(ProbeLevel.WARN, "HLS", "segment_$num.ts requested but never appeared - 404")
+            return
+        }
         val header = "HTTP/1.1 200 OK\r\n" +
         "Content-Type: video/mp2t\r\n" +
         "Content-Length: ${bytes.size}\r\n" +
@@ -437,5 +478,10 @@ class TestStreamServer(
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
+    }
+
+    companion object {
+        /** Segments that must exist before the live playlist is advertised to a receiver. */
+        private const val LIVE_START_SEGMENTS = 3
     }
 }
