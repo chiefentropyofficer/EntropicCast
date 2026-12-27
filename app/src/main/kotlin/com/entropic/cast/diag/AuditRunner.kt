@@ -173,7 +173,7 @@ class AuditRunner(
         s.soTimeout = 400
         while (SystemClock.elapsedRealtime() < end) {
             val n = try { s.getInputStream().read(b) } catch (e: java.net.SocketTimeoutException) {
-                if (all.size > 0) break else continue
+                if (all.size() > 0) break else continue
             }
             if (n < 0) break
             all.write(b, 0, n)
