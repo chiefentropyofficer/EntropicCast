@@ -113,8 +113,10 @@ class TestStreamServer(
     private fun startHlsEncoder() {
         if (hlsActive.getAndSet(true)) return
         executor.execute {
-            log(ProbeLevel.STEP, "HLS", "Starting live HLS 1-second segment generator with 30fps pacing...")
+            log(ProbeLevel.STEP, "HLS", "Starting live HLS 2-second segment generator with 30fps pacing & monotonic PTS...")
             val width = 1280; val height = 720; val fps = 30
+            val segmentDurationSec = 2
+            val framesPerSegment = fps * segmentDurationSec
             var codec: MediaCodec? = null
             var inputSurface: Surface? = null
 
@@ -123,7 +125,7 @@ class TestStreamServer(
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, segmentDurationSec)
                     setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                     setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
                 }
@@ -135,15 +137,31 @@ class TestStreamServer(
 
                 val bufferInfo = MediaCodec.BufferInfo()
                 var localSeq = 0L
+                var globalVideoPts = 0L
+                var globalAudioPts = 0L
+                var globalCcVideo = 0
+                var globalCcAudio = 0
                 val renderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
                 while (running.get() && hlsActive.get()) {
                     val segStream = ByteArrayOutputStream()
-                    val muxer = MpegTsMuxer(segStream).apply { writePatAndPmt() }
+                    val muxer = MpegTsMuxer(
+                        segStream,
+                        initialVideoPts = globalVideoPts,
+                        initialAudioPts = globalAudioPts,
+                        initialCcVideo = globalCcVideo,
+                        initialCcAudio = globalCcAudio
+                    ).apply { writePatAndPmt() }
 
-                    for (f in 0 until fps) {
+                    for (f in 0 until framesPerSegment) {
                         val frameStart = SystemClock.elapsedRealtime()
                         localSeq++
+                        if (f == 0) {
+                            val syncBundle = android.os.Bundle().apply {
+                                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                            }
+                            runCatching { codec.setParameters(syncBundle) }
+                        }
                         val canvas = inputSurface.lockCanvas(null)
                         drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
                         inputSurface.unlockCanvasAndPost(canvas)
@@ -172,11 +190,16 @@ class TestStreamServer(
                         if (sleepTime > 0) Thread.sleep(sleepTime)
                     }
 
+                    globalVideoPts = muxer.currentVideoPts
+                    globalAudioPts = muxer.currentAudioPts
+                    globalCcVideo = muxer.currentCcVideo
+                    globalCcAudio = muxer.currentCcAudio
+
                     val segBytes = segStream.toByteArray()
                     val curSeq = ++hlsSeq
                     hlsSegments[curSeq] = segBytes
                     if (hlsSegments.size > 30) hlsSegments.remove(curSeq - 30)
-                    log(ProbeLevel.OK, "HLS", "Generated segment_$curSeq.ts (${segBytes.size}B)")
+                    log(ProbeLevel.OK, "HLS", "Generated segment_$curSeq.ts (${segBytes.size}B, PTS: $globalVideoPts)")
                 }
             } catch (t: Throwable) {
                 log(ProbeLevel.FAIL, "HLS", "HLS Generator error: ${t.message}")
@@ -208,22 +231,26 @@ class TestStreamServer(
 
     private fun serveHlsPlaylist(out: OutputStream) {
         val cur = hlsSeq
-        val startSeq = (cur - 4).coerceAtLeast(1)
+        val windowSize = 5
+        val startSeq = (cur - windowSize + 1).coerceAtLeast(1)
         val playlist = buildString {
             appendLine("#EXTM3U")
             appendLine("#EXT-X-VERSION:3")
-            appendLine("#EXT-X-TARGETDURATION:2")
+            appendLine("#EXT-X-TARGETDURATION:3")
             appendLine("#EXT-X-MEDIA-SEQUENCE:$startSeq")
-            for (i in 0 until 4) {
-                val s = startSeq + i
-                if (s <= cur) {
-                    appendLine("#EXTINF:1.0,")
-                    appendLine("segment_$s.ts")
-                }
+            for (s in startSeq..cur) {
+                appendLine("#EXTINF:2.0,")
+                appendLine("segment_$s.ts")
             }
         }
         val bytes = playlist.toByteArray(Charsets.UTF_8)
-        val header = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: application/vnd.apple.mpegurl\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
+            "Pragma: no-cache\r\n" +
+            "Expires: 0\r\n" +
+            "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.write(bytes)
         out.flush()
@@ -234,7 +261,11 @@ class TestStreamServer(
         val match = Regex("segment_(\\d+)\\.ts").find(reqLine)
         val num = match?.groupValues?.get(1)?.toIntOrNull() ?: hlsSeq
         val bytes = hlsSegments[num] ?: ByteArray(0)
-        val header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: video/mp2t\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Cache-Control: public, max-age=10\r\n" +
+            "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
         if (!isHeadOnly && bytes.isNotEmpty()) out.write(bytes)
         out.flush()
@@ -251,7 +282,12 @@ class TestStreamServer(
     }
 
     private fun serveMpegTsStream(sock: Socket, out: OutputStream, isHeadOnly: Boolean, remote: String) {
-        val header = "HTTP/1.1 200 OK\r\nServer: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\nContent-Type: video/mp2t\r\nTransferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: DLNA.ORG_PN=AVC_TS_HD_60_AC3_ISO;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000\r\nConnection: close\r\n\r\n"
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
+            "Content-Type: video/mp2t\r\n" +
+            "TransferMode.dlna.org: Streaming\r\n" +
+            "contentFeatures.dlna.org: DLNA.ORG_PN=AVC_TS_HD_60_AC3_ISO;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n" +
+            "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.flush()
         if (isHeadOnly) return
@@ -342,7 +378,7 @@ class TestStreamServer(
         val timeStr = timeFmt.format(Date())
         canvas.drawText("FRAME #$seq | CLOCK: $timeStr", 70f, 320f, paint)
         paint.color = Color.parseColor("#10B981"); paint.textSize = 28f
-        canvas.drawText("1280x720 @ 30 FPS | HW: c2.qti.avc.encoder | HLS .m3u8", 70f, 400f, paint)
+        canvas.drawText("1280x720 @ 30 FPS | 2.0s Segments | Monotonic PTS", 70f, 400f, paint)
     }
 
     private fun generateTestFrameJpeg(seq: Long): ByteArray {
