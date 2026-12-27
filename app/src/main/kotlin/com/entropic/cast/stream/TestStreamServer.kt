@@ -95,7 +95,7 @@ class TestStreamServer(
             val mime = when (mode) { "hls" -> "application/vnd.apple.mpegurl"; "ts" -> "video/mp2t"; else -> "image/jpeg" }
             val itemClass = if (mode == "photo") "object.item.imageItem.photo" else "object.item.videoItem"
             val dlnaProfile = if (mode == "photo") "http-get:*:$mime:DLNA.ORG_PN=JPEG_LARGE;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
-            else "http-get:*:$mime:DLNA.ORG_PN=AVC_TS_HD_60_AC3_ISO;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000"
+            else "http-get:*:$mime:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000"
             val streamUrl = "http://$phoneIp:$localPort$path"
             val ctrlUrl = "http://$targetHost:$targetPort/AVTransport/control"
 
@@ -292,7 +292,7 @@ class TestStreamServer(
         "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
         "Content-Type: video/mp2t\r\n" +
         "TransferMode.dlna.org: Streaming\r\n" +
-        "contentFeatures.dlna.org: DLNA.ORG_PN=AVC_TS_HD_60_AC3_ISO;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n" +
+        "contentFeatures.dlna.org: DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n" +
         "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.flush()
