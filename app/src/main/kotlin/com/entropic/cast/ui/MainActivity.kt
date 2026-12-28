@@ -16,7 +16,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.entropic.cast.codec.CodecToolbox
-import com.entropic.cast.log.LogManager
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import com.entropic.cast.model.ReceiverVector
@@ -29,9 +28,6 @@ import com.entropic.cast.stream.AirPlayUdpStreamer
 import com.entropic.cast.stream.CastLauncher
 import com.entropic.cast.stream.CastStreamHandler
 import com.entropic.cast.stream.TestStreamServer
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * EntropicCast Phase 2D Real Test & Protocol Console.
@@ -46,8 +42,8 @@ import java.util.Locale
 class MainActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
+    private lateinit var consoleLog: ConsoleLogController
     private lateinit var wifiManager: WifiTargetManager
     private lateinit var castHandler: CastStreamHandler
     private lateinit var castLauncher: CastLauncher
@@ -69,7 +65,6 @@ class MainActivity : Activity() {
     private lateinit var masterLogBadge: TextView
     private lateinit var audit: com.entropic.cast.diag.AuditRunner
 
-    private val logLines = ArrayDeque<String>()
     private var targets: List<WifiTarget> = emptyList()
 
     /** One row per cast mode: the button plus its idle look, for stop indicators. */
@@ -80,6 +75,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         com.entropic.cast.log.SessionTimeline.init(this)
+        consoleLog = ConsoleLogController(this, mainHandler)
         wifiManager = WifiTargetManager(this)
         castHandler = CastStreamHandler { entry -> mainHandler.post { appendLog(entry) } }
         testStreamServer = TestStreamServer(this) { entry -> mainHandler.post { appendLog(entry) } }
@@ -438,44 +434,14 @@ class MainActivity : Activity() {
     }
 
     private fun autoAppendToMasterLog(tag: String, content: String) {
-        LogManager.appendToMasterLog(this, tag, content) { ok, msg ->
-            mainHandler.post {
-                masterLogBadge.text = if (ok) "MASTER LOG OK" else "LOG ERR"
-                masterLogBadge.setTextColor(if (ok) EntropicCastTheme.EMERALD else EntropicCastTheme.CRIMSON)
-                if (tag == "MANUAL_EXPORT") {
-                    // WS6 quirk: the badge never reset, so every save after the
-                    // first looked like a no-op and got hammered (three identical
-                    // MANUAL_EXPORT entries in one session). Toast the result and
-                    // reset the badge so the next save is visibly a new event.
-                    Toast.makeText(this, if (ok) "Master log saved to Downloads" else "Log save failed", Toast.LENGTH_SHORT).show()
-                    mainHandler.postDelayed({
-                        masterLogBadge.text = "MASTER LOG"
-                        masterLogBadge.setTextColor(EntropicCastTheme.EMERALD)
-                    }, 2500)
-                }
-            }
-        }
+        consoleLog.appendToMasterLog(tag, content, masterLogBadge)
     }
 
-    private fun getFullLogText(): String = buildString {
-        appendLine("=== EntropicCast Run Snapshot ===")
-        appendLine(linkInfoText.text); appendLine(encoderLabel.text)
-        appendLine("--- Log Lines ---")
-        for (l in logLines) appendLine(l)
-    }
+    private fun getFullLogText(): String =
+        consoleLog.buildSnapshot(linkInfoText.text, encoderLabel.text)
 
     private fun appendLog(entry: ProbeLogEntry) {
-        val ts = timeFmt.format(Date(entry.timestampMs))
-        val line = "[$ts] [${entry.level.name}] ${entry.tag}: ${entry.message}"
-        logLines.addLast(line)
-        audit.record(line)
-        when (entry.level) {
-            ProbeLevel.FAIL -> com.entropic.cast.log.SessionTimeline.err(entry.tag, entry.message)
-            else -> com.entropic.cast.log.SessionTimeline.state(entry.tag, "[${entry.level.name}] ${entry.message}")
-        }
-        while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()
-        diagText.text = logLines.joinToString("\n")
-        diagScroll.post { diagScroll.fullScroll(View.FOCUS_DOWN) }
+        consoleLog.append(entry, audit, diagText, diagScroll)
     }
 
     @Suppress("DEPRECATION")
@@ -504,6 +470,5 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_WIFI_PERM = 4101
         private const val REQ_MEDIA_PROJECTION = 4102
-        private const val MAX_LOG_LINES = 300
     }
 }
