@@ -61,46 +61,48 @@ object TvScreenMarkerBar {
         headerRow.addView(kbInput)
         root.addView(headerRow)
 
-        val btnRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-        }
-
         val markers = listOf(
             "PICTURE" to EntropicCastTheme.EMERALD,
+            "SMEARED" to EntropicCastTheme.AMBER,
             "BUFFER" to EntropicCastTheme.AMBER,
             "FROZEN" to EntropicCastTheme.CYAN,
             "BLACK" to EntropicCastTheme.TEXT_SECONDARY,
             "ERROR" to EntropicCastTheme.CRIMSON
         )
-        for ((index, pair) in markers.withIndex()) {
-            val (label, color) = pair
-            val btn = TextView(context).apply {
-                text = label
-                gravity = Gravity.CENTER
-                setTextColor(color)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                setPadding(dp(4), dp(8), dp(4), dp(8))
-                background = EntropicCastTheme.cardDrawable(context, EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.BORDER, 6f)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (index > 0) leftMargin = dp(4)
-                }
-                setOnClickListener {
-                    val kb = kbInput.text.toString().trim()
-                    val kbPart = if (kb.isNotEmpty()) " kb=$kb" else ""
-                    val stateName = if (label == "BUFFER") "BUFFERING" else label
-                    val detail = "state=$stateName$kbPart button=${SessionTimeline.activeButton}"
-                    SessionTimeline.user("TV_SCREEN", detail)
-                    onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "TV_SCREEN", detail))
-                    Toast.makeText(context, "Marked: $stateName$kbPart", Toast.LENGTH_SHORT).show()
-                }
+        for (rowMarkers in markers.chunked(3)) {
+            val btnRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
             }
-            btnRow.addView(btn)
+            for ((index, pair) in rowMarkers.withIndex()) {
+                val (label, color) = pair
+                val btn = TextView(context).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    setTextColor(color)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                    background = EntropicCastTheme.cardDrawable(context, EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.BORDER, 6f)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (index > 0) leftMargin = dp(4)
+                    }
+                    setOnClickListener {
+                        val kb = kbInput.text.toString().trim()
+                        val kbPart = if (kb.isNotEmpty()) " kb=$kb" else ""
+                        val stateName = if (label == "BUFFER") "BUFFERING" else label
+                        val detail = "state=$stateName$kbPart button=${SessionTimeline.activeButton}"
+                        SessionTimeline.user("TV_SCREEN", detail)
+                        onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "TV_SCREEN", detail))
+                        Toast.makeText(context, "Marked: $stateName$kbPart", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                btnRow.addView(btn)
+            }
+            root.addView(btnRow)
         }
-        root.addView(btnRow)
         return root
     }
 }
