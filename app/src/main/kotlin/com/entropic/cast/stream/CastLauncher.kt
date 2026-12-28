@@ -27,17 +27,16 @@ class CastLauncher(
     private val onProbeLog: (ProbeLogEntry) -> Unit
 ) {
 
-    fun startCast(mode: CastStreamHandler.Mode, host: String, linkInfo: String = "") {
-        when (mode) {
-            CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host)
-            CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS)
-            CastStreamHandler.Mode.MPEGTS -> startDlna(host, "ts", CastStreamHandler.Mode.MPEGTS)
-            CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo)
-        }
+    /** True when a start was authorized; false = the handler refused (same-mode start already pending). */
+    fun startCast(mode: CastStreamHandler.Mode, host: String, linkInfo: String = ""): Boolean = when (mode) {
+        CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host)
+        CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS)
+        CastStreamHandler.Mode.MPEGTS -> startDlna(host, "ts", CastStreamHandler.Mode.MPEGTS)
+        CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo)
     }
 
-    private fun startAirPlay(host: String) {
-        val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return
+    private fun startAirPlay(host: String): Boolean {
+        val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return false
         val mirrorClient = ClassicMirrorClient(onProbeLog)
         Thread {
             var responder: AirPlayTimingResponder? = null      // 42031/42030 (SETUP-advertised)
@@ -66,11 +65,23 @@ class CastLauncher(
                     handler.abandon(ticket, "mirror NTP port ${AirPlayPorts.MIRROR_TIMING} unavailable")
                     return@Thread
                 }
-                val res = rtspClient.executeRtspHandshake(host, 7000)
+                // WS6: after a long mirror session the dongle's 7000 listener can
+                // refuse connections for a while (12:29-12:31: ECONNREFUSED burst).
+                // Bounded retry turns a first refused touch into a self-heal and
+                // logs every attempt; the ticket dies if anything else intervenes.
+                var res = rtspClient.executeRtspHandshake(host, 7000)
+                var rtspAttempt = 1
+                while (!(res.success && res.serverUdpPort > 0) && rtspAttempt < 3 && ticket.stillValid) {
+                    handler.emit(ProbeLevel.WARN, "AIRPLAY", "RTSP handshake attempt $rtspAttempt refused - retry ${rtspAttempt + 1}/3 in 5s")
+                    Thread.sleep(5000)
+                    if (!ticket.stillValid) { r.stop(); mn.stop(); return@Thread }
+                    res = rtspClient.executeRtspHandshake(host, 7000)
+                    rtspAttempt++
+                }
                 onMasterLog("AIRPLAY_RTSP", res.summary)
                 if (!(res.success && res.serverUdpPort > 0)) {
                     r.stop(); mn.stop() // handshake failed: never leave advertised ports bound
-                    handler.abandon(ticket, "RTSP handshake failed")
+                    handler.abandon(ticket, "RTSP handshake failed after $rtspAttempt attempt(s) - receiver may still be tearing down; wait a minute")
                     return@Thread
                 }
                 // Classic mirroring video link (openairplay spec 8.1): TCP 7100,
@@ -96,10 +107,11 @@ class CastLauncher(
                 handler.abandon(ticket, "AirPlay start error: ${t.message}")
             }
         }.start()
+        return true
     }
 
-    private fun startDlna(host: String, modeKey: String, mode: CastStreamHandler.Mode) {
-        val ticket = handler.beginStart(mode, "${mode.label} start") ?: return
+    private fun startDlna(host: String, modeKey: String, mode: CastStreamHandler.Mode): Boolean {
+        val ticket = handler.beginStart(mode, "${mode.label} start") ?: return false
         Thread {
             try {
                 Thread.sleep(400) // let the previous mode's encoder finish releasing
@@ -107,6 +119,9 @@ class CastLauncher(
                 val session = DlnaSession(mode, streamServer, host)
                 if (!handler.activate(ticket, session)) return@Thread // superseded: start nothing
                 session.start(modeKey) { ok, msg ->
+                    // A killed session's late onDone (retry aborted by a stop or a
+                    // newer cast) is moot - and must never stopMode the NEW live cast.
+                    if (session.wasKilled()) return@start
                     handler.emit(if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg)
                     onMasterLog(if (modeKey == "hls") "DLNA_HLS" else "DLNA_MPEGTS", msg)
                     if (!ok) handler.stopMode(mode, "cast start failed")
@@ -115,10 +130,11 @@ class CastLauncher(
                 handler.abandon(ticket, "${mode.label} start error: ${t.message}")
             }
         }.start()
+        return true
     }
 
-    private fun startAudit(host: String, linkInfo: String) {
-        val ticket = handler.beginStart(CastStreamHandler.Mode.AUDIT, "audit run") ?: return
+    private fun startAudit(host: String, linkInfo: String): Boolean {
+        val ticket = handler.beginStart(CastStreamHandler.Mode.AUDIT, "audit run") ?: return false
         Thread {
             try {
                 Thread.sleep(600) // let the previous mode's encoder finish releasing
@@ -131,6 +147,7 @@ class CastLauncher(
                 handler.abandon(ticket, "audit start error: ${t.message}")
             }
         }.start()
+        return true
     }
 }
 
@@ -195,6 +212,9 @@ private class DlnaSession(
      * deadline unless explicitly killed.
      */
     private val startDeadlineMs = System.currentTimeMillis() + START_GRACE_MS
+
+    /** True once stop() latched; a start callback arriving after that is moot (superseded). */
+    fun wasKilled(): Boolean = killed.get()
 
     fun start(modeKey: String, onDone: (Boolean, String) -> Unit) {
         if (killed.get()) return // stop() already ran before start(): never come alive
