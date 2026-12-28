@@ -79,6 +79,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.entropic.cast.log.SessionTimeline.init(this)
         wifiManager = WifiTargetManager(this)
         castHandler = CastStreamHandler { entry -> mainHandler.post { appendLog(entry) } }
         testStreamServer = TestStreamServer(this) { entry -> mainHandler.post { appendLog(entry) } }
@@ -221,13 +222,17 @@ class MainActivity : Activity() {
         row1.addView(buildCastButton(CastStreamHandler.Mode.HLS, "HLS CAST", EntropicCastTheme.AMBER))
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
-        row1.addView(buildCastButton(CastStreamHandler.Mode.MPEGTS, "MPEG-TS", EntropicCastTheme.EMERALD))
+        row1.addView(buildCastButton(CastStreamHandler.Mode.MPEGTS_SIZED, "TS-SIZED", EntropicCastTheme.EMERALD))
+        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+
+        row1.addView(buildCastButton(CastStreamHandler.Mode.MPEGTS_TIMED, "TS-TIMED", EntropicCastTheme.EMERALD))
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
         row1.addView(makeActionButton("HANDSHAKE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
                 refreshActiveLink(); HandshakeConsoleDialog.show(this, hostInput.text.toString().trim())
         })
         card.addView(row1)
+        card.addView(TvScreenMarkerBar.build(this) { entry -> appendLog(entry) })
 
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
@@ -331,10 +336,12 @@ class MainActivity : Activity() {
     private fun onCastButtonClicked(mode: CastStreamHandler.Mode) {
         refreshActiveLink()
         if (castHandler.isRunning(mode)) {
+            com.entropic.cast.log.SessionTimeline.setButton("${mode.label}:STOP")
             castHandler.stopMode(mode, "${mode.label} manual stop")
             Toast.makeText(this, "Stopping ${mode.label}...", Toast.LENGTH_SHORT).show()
             return
         }
+        com.entropic.cast.log.SessionTimeline.setButton(mode.label)
         val accepted = castLauncher.startCast(mode, hostInput.text.toString().trim(), linkInfoText.text.toString())
         Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start already pending", Toast.LENGTH_SHORT).show()
     }

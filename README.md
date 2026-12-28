@@ -28,7 +28,7 @@ EntropicCast is part of the Entropic suite:
 
 ## Targets
 
-1. A moving picture on the **Andowl Q-173**, if it offers any lawful open route — or a clear recorded reason if it does not.
+1. A moving picture on the **Andowl Q-713**, if it offers any lawful open route — or a clear recorded reason if it does not.
 2. A reference lane where we control both ends: **laptop first**, then the **JVC television**.
 3. Delay under **~125 ms** in typical use (measured with method, typical + worst 5%).
 4. **Ten steady minutes** on every receiver we call working.

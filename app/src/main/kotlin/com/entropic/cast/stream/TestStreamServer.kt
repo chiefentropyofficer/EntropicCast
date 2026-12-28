@@ -11,6 +11,8 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.view.Surface
+import com.entropic.cast.diag.DlnaMonitor
+import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import java.io.ByteArrayOutputStream
@@ -30,7 +32,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Universal Stream Server for EntropicCast:
  * HLS Live Streaming Server (/live.m3u8 + /segment_X.ts) with strict 30 FPS wall-clock frame pacing
- * and 30-segment buffer retention for Stagefright / Andowl Q-173.
+ * and 30-segment buffer retention for Stagefright / Andowl Q-713.
  */
 class TestStreamServer(
     private val context: Context,
@@ -39,6 +41,7 @@ class TestStreamServer(
     private val executor = Executors.newCachedThreadPool()
     private val running = AtomicBoolean(false)
     private val hlsActive = AtomicBoolean(false)
+    private val dlnaMonitor = DlnaMonitor(onLog)
 
     /** True while an HLS encoder thread owns a MediaCodec instance (release grace guard). */
     @Volatile private var hlsEncoderAlive = false
@@ -69,7 +72,10 @@ class TestStreamServer(
                     executor.execute { handleClient(client) }
                 }
             } catch (t: Throwable) {
-                if (running.get()) log(ProbeLevel.FAIL, "HTTP_SRV", "Server error: ${t.message}")
+                if (running.get()) {
+                    com.entropic.cast.log.SessionTimeline.err("HTTP_SRV", "Server error", t)
+                    log(ProbeLevel.FAIL, "HTTP_SRV", "Server error: ${t.message}")
+                }
             } finally {
                 running.set(false); runCatching { serverSocket?.close() }; serverSocket = null
             }
@@ -79,6 +85,7 @@ class TestStreamServer(
 
     fun stopServer() {
         hlsActive.set(false)
+        dlnaMonitor.stopMonitoring()
         if (!running.getAndSet(false)) return // already stopped - nothing to log or close
         runCatching { serverSocket?.close() }; serverSocket = null
         log(ProbeLevel.INFO, "HTTP_SRV", "Stream server stopped")
@@ -92,6 +99,7 @@ class TestStreamServer(
      * (HLS kept playing, MPEG-TS stayed on its buffer screen).
      */
     fun sendDlnaStop(targetHost: String, targetPort: Int = 60099) {
+        dlnaMonitor.stopMonitoring()
         executor.execute {
             postSoap("http://$targetHost:$targetPort/AVTransport/control", "urn:schemas-upnp-org:service:AVTransport:1#Stop", STOP_SOAP, "Stop")
         }
@@ -99,6 +107,7 @@ class TestStreamServer(
 
     fun pushDlnaTestCast(targetHost: String, targetPort: Int = 60099, mode: String = "hls", onDone: (Boolean, String) -> Unit) {
         executor.execute {
+            val connId = com.entropic.cast.log.SessionTimeline.nextConnId()
             val phoneIp = getLocalIpAddressForTarget(targetHost)
             if (phoneIp.isBlank()) {
                 log(ProbeLevel.FAIL, "DLNA_CAST", "Could not determine local phone IP on Wi-Fi link")
@@ -107,33 +116,44 @@ class TestStreamServer(
             log(ProbeLevel.INFO, "DLNA_CAST", "URL host $phoneIp picked for target subnet $targetHost")
             if (!running.get()) { startServer(localPort); Thread.sleep(200) }
             if (mode == "hls" && !hlsActive.get()) startHlsEncoder()
-            // Wait for the live-start window before pointing the renderer at us:
-            // a playlist that lists only segment_1 makes players join at the very
-            // live edge and starve ("casts ~50 frames then buffers").
             var waited = 0; while (mode == "hls" && hlsSeq < LIVE_START_SEGMENTS && waited++ < WAIT_STEPS_BUDGET) Thread.sleep(100)
-            val path = when (mode) { "hls" -> "/live.m3u8"; "ts" -> "/stream.ts"; else -> "/photo.jpg" }
-            val mime = when (mode) { "hls" -> "application/vnd.apple.mpegurl"; "ts" -> "video/mp2t"; else -> "image/jpeg" }
+
+            val tsProfile = when (mode) {
+                MuxProfile.TS_SIZED.modeKey -> MuxProfile.TS_SIZED
+                MuxProfile.TS_TIMED.modeKey, "ts" -> MuxProfile.TS_TIMED
+                else -> null
+            }
+            val path = when {
+                mode == "hls" -> "/live.m3u8"
+                tsProfile != null -> tsProfile.streamPath
+                else -> "/photo.jpg"
+            }
+            val mime = when {
+                mode == "hls" -> "application/vnd.apple.mpegurl"
+                tsProfile != null -> "video/mp2t"
+                else -> "image/jpeg"
+            }
             val itemClass = if (mode == "photo") "object.item.imageItem.photo" else "object.item.videoItem"
-            val dlnaProfile = if (mode == "photo") "http-get:*:$mime:DLNA.ORG_PN=JPEG_LARGE;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
-            else "http-get:*:$mime:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000"
+            val dlnaProfile = when {
+                tsProfile != null -> tsProfile.didlProtocolInfo()
+                mode == "photo" -> "http-get:*:$mime:DLNA.ORG_PN=JPEG_LARGE;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+                else -> "http-get:*:$mime:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000"
+            }
+            val resExtraAttrs = tsProfile?.didlResSizeAndDurationAttrs().orEmpty()
             val streamUrl = "http://$phoneIp:$localPort$path"
             val ctrlUrl = "http://$targetHost:$targetPort/AVTransport/control"
 
             log(ProbeLevel.STEP, "DLNA_CAST", "Initiating DLNA test cast (mode=$mode) -> $ctrlUrl ($streamUrl)")
-            val didl = """&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="entropic_1" parentID="0" restricted="1"&gt;&lt;dc:title&gt;EntropicCast Live&lt;/dc:title&gt;&lt;upnp:class&gt;$itemClass&lt;/upnp:class&gt;&lt;res protocolInfo="$dlnaProfile"&gt;$streamUrl&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"""
+            val didl = """&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="entropic_1" parentID="0" restricted="1"&gt;&lt;dc:title&gt;EntropicCast Live&lt;/dc:title&gt;&lt;upnp:class&gt;$itemClass&lt;/upnp:class&gt;&lt;res protocolInfo="$dlnaProfile"$resExtraAttrs&gt;$streamUrl&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"""
 
             val setUriSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>$streamUrl</CurrentURI><CurrentURIMetaData>$didl</CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>"""
-            // WS6: right after a long mirror session the dongle can refuse new
-            // DLNA sessions for a while (12:29-12:31: four SetAVTransportURI
-            // failures in a row). Bounded retry self-heals transient refusals and
-            // logs every attempt; abort if this cast was stopped while waiting.
-            var uriOk = postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI", setUriSoap, "SetAVTransportURI")
+            var uriOk = postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI", setUriSoap, "SetAVTransportURI", connId)
             var uriAttempt = 1
             while (!uriOk && uriAttempt < 3) {
                 log(ProbeLevel.WARN, "SOAP", "SetAVTransportURI attempt $uriAttempt failed - receiver busy? retry ${uriAttempt + 1}/3 in 5s")
                 Thread.sleep(5000)
                 if (!running.get()) { onDone(false, "SetAVTransportURI aborted - cast stopped while retrying"); return@execute }
-                uriOk = postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI", setUriSoap, "SetAVTransportURI")
+                uriOk = postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI", setUriSoap, "SetAVTransportURI", connId)
                 uriAttempt++
             }
             if (!uriOk) {
@@ -142,7 +162,8 @@ class TestStreamServer(
             }
             Thread.sleep(300)
             val playSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><Speed>1</Speed></u:Play></s:Body></s:Envelope>"""
-            val okPlay = postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#Play", playSoap, "Play")
+            val okPlay = postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#Play", playSoap, "Play", connId)
+            if (okPlay) dlnaMonitor.startMonitoring(targetHost, targetPort, phoneIp, connId)
             onDone(okPlay, if (okPlay) "DLNA Cast active ($mode)" else "Play command rejected")
         }
     }
@@ -267,26 +288,52 @@ class TestStreamServer(
     }
 
     private fun handleClient(client: Socket) {
-        client.use { sock ->
-            sock.soTimeout = 8000; sock.tcpNoDelay = true
-            val reader = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
-            val reqLine = reader.readLine() ?: return
-            val remote = sock.inetAddress?.hostAddress ?: "unknown"
-            val isHead = reqLine.startsWith("HEAD", ignoreCase = true)
-            log(ProbeLevel.OK, "HTTP_SRV", "Client $remote requested: $reqLine")
-            while (true) { val x = reader.readLine() ?: break; if (x.isEmpty()) break; log(ProbeLevel.INFO, "HTTP_HDR", x) }
-            val out = sock.getOutputStream()
-            when {
-                reqLine.contains("/live.m3u8") -> serveHlsPlaylist(out)
-                reqLine.contains("/segment_") -> serveHlsSegment(reqLine, out, isHead)
-                reqLine.contains("/stream.ts") -> serveMpegTsStream(sock, out, isHead, remote)
-                reqLine.contains("/photo.jpg") -> serveJpegPhoto(out, isHead)
-                else -> serveIndexPage(out)
+        val connId = SessionTimeline.nextConnId()
+        val remote = client.inetAddress?.hostAddress ?: "unknown"
+        val srcPort = client.port
+        SessionTimeline.state("HTTP_CONN", "OPEN remote=$remote srcPort=$srcPort", connId)
+        try {
+            client.use { sock ->
+                sock.soTimeout = 8000; sock.tcpNoDelay = true
+                val reader = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
+                val reqLine = reader.readLine() ?: return
+                val isHead = reqLine.startsWith("HEAD", ignoreCase = true)
+                log(ProbeLevel.OK, "HTTP_SRV", "Client $remote:$srcPort requested: $reqLine")
+                val headers = StringBuilder()
+                while (true) {
+                    val x = reader.readLine() ?: break
+                    if (x.isEmpty()) break
+                    headers.append(x).append(" | ")
+                    log(ProbeLevel.INFO, "HTTP_HDR", x)
+                }
+                SessionTimeline.rx("HTTP_REQ", "remote=$remote srcPort=$srcPort req=[$reqLine] headers=[$headers]", connId)
+                val out = sock.getOutputStream()
+                when {
+                    reqLine.contains("/live.m3u8") -> serveHlsPlaylist(out, connId)
+                    reqLine.contains("/segment_") -> serveHlsSegment(reqLine, out, isHead, connId)
+                    reqLine.contains(MuxProfile.TS_SIZED.streamPath) ||
+                        reqLine.contains(MuxProfile.TS_TIMED.streamPath) ||
+                        reqLine.contains("/stream.ts") -> {
+                        val profile = MuxProfile.fromRequestLine(reqLine)
+                        TsStreamRunner.serve(
+                            sock, out, isHead, "$remote:$srcPort", connId, profile,
+                            isServerRunning = { running.get() },
+                            drawPattern = { c, w, h, seq, p -> drawLiveTestPattern(c, w, h, seq, p) },
+                            onLog = onLog
+                        )
+                    }
+                    reqLine.contains("/photo.jpg") -> serveJpegPhoto(out, isHead)
+                    else -> serveIndexPage(out)
+                }
             }
+        } catch (t: Throwable) {
+            SessionTimeline.err("HTTP_CONN", "Error handling $remote:$srcPort", t, connId)
+        } finally {
+            SessionTimeline.state("HTTP_CONN", "CLOSE remote=$remote srcPort=$srcPort", connId)
         }
     }
 
-    private fun serveHlsPlaylist(out: OutputStream) {
+    private fun serveHlsPlaylist(out: OutputStream, connId: Int = 0) {
         val cur = hlsSeq
         // Live-start guard: withhold the playlist until a few segments exist, so
         // players join with a buffer instead of at the very live edge.
@@ -327,7 +374,7 @@ class TestStreamServer(
         log(ProbeLevel.OK, "HLS", "Served live.m3u8 (startSeq=$startSeq, cur=$cur)")
     }
 
-    private fun serveHlsSegment(reqLine: String, out: OutputStream, isHeadOnly: Boolean) {
+    private fun serveHlsSegment(reqLine: String, out: OutputStream, isHeadOnly: Boolean, connId: Int = 0) {
         val match = Regex("segment_(\\d+)\\.ts").find(reqLine)
         val num = match?.groupValues?.get(1)?.toIntOrNull() ?: hlsSeq
         // A listed segment can lag a few ms behind the playlist write. Wait for
@@ -337,6 +384,7 @@ class TestStreamServer(
         while (bytes == null && waited++ < 30) { Thread.sleep(100); bytes = hlsSegments[num] }
         if (bytes == null) {
             val header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            SessionTimeline.tx("HTTP_RESP", "seg=$num headers=[$header]", connId)
             out.write(header.toByteArray(Charsets.US_ASCII)); out.flush()
             log(ProbeLevel.WARN, "HLS", "segment_$num.ts requested but never appeared - 404")
             return
@@ -346,6 +394,7 @@ class TestStreamServer(
         "Content-Length: ${bytes.size}\r\n" +
         "Cache-Control: public, max-age=10\r\n" +
         "Connection: close\r\n\r\n"
+        SessionTimeline.tx("HTTP_RESP", "seg=$num headers=[$header]", connId)
         out.write(header.toByteArray(Charsets.US_ASCII))
         if (!isHeadOnly && bytes.isNotEmpty()) out.write(bytes)
         out.flush()
@@ -359,96 +408,6 @@ class TestStreamServer(
         if (!isHeadOnly) out.write(jpegBytes)
         out.flush()
         log(ProbeLevel.OK, "DLNA_PHOTO", "Served photo.jpg (${jpegBytes.size}B)")
-    }
-
-    private fun serveMpegTsStream(sock: Socket, out: OutputStream, isHeadOnly: Boolean, remote: String) {
-        val header = "HTTP/1.1 200 OK\r\n" +
-        "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
-        "Content-Type: video/mp2t\r\n" +
-        "TransferMode.dlna.org: Streaming\r\n" +
-        "contentFeatures.dlna.org: DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n" +
-        "Connection: close\r\n\r\n"
-        out.write(header.toByteArray(Charsets.US_ASCII))
-        out.flush()
-        if (isHeadOnly) return
-
-        val width = 1280; val height = 720; val fps = 30
-        var codec: MediaCodec? = null
-        var inputSurface: Surface? = null
-        var muxer: MpegTsMuxer? = null
-
-        try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-                setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
-            }
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            }
-            inputSurface = codec.createInputSurface()
-            codec.start()
-
-            val m = MpegTsMuxer(out).apply { writePatAndPmt() }
-            muxer = m
-            val bufferInfo = MediaCodec.BufferInfo()
-            var localSeq = 0L
-            val renderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-            // Absolute wall-clock pacing for BOTH tracks, replacing Thread.sleep(30)
-            // (which drifted long by the encode time every frame): video frame N is
-            // due at t0 + N*frameDueMs; audio frame K at t0 + K*1024/44.1 ms.
-            val t0 = SystemClock.elapsedRealtime()
-            val frameDueMs = 1000L / fps
-            var frameIndex = 0L
-            var audioIndex = 0L
-
-            var streaming = true
-            while (running.get() && streaming && !sock.isClosed) {
-                val dueAt = t0 + frameIndex * frameDueMs
-                val waitMs = dueAt - SystemClock.elapsedRealtime()
-                if (waitMs > 0) Thread.sleep(waitMs)
-                frameIndex++
-                val audioNowMs = SystemClock.elapsedRealtime()
-                while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
-                    m.writeSilentAudioFrame()
-                    audioIndex++
-                }
-                localSeq++
-                val canvas = inputSurface.lockHardwareCanvas()
-                drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
-                inputSurface.unlockCanvasAndPost(canvas)
-
-                var drained = false
-                while (!drained) {
-                    val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
-                    if (outIndex >= 0) {
-                        val outBuf = codec.getOutputBuffer(outIndex)
-                        if (outBuf != null && bufferInfo.size > 0) {
-                            outBuf.position(bufferInfo.offset)
-                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            val nalData = ByteArray(bufferInfo.size)
-                            outBuf.get(nalData)
-                            val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                            if (isKey) m.writePatAndPmt()
-                            runCatching {
-                                m.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
-                                out.flush()
-                            }.onFailure { streaming = false; drained = true }
-                        }
-                        codec.releaseOutputBuffer(outIndex, false)
-                    } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) { drained = true }
-                }
-            }
-        } catch (t: Throwable) {
-            log(ProbeLevel.WARN, "MPEG_TS", "Stream ended ($remote): ${t.message}")
-        } finally {
-            runCatching { codec?.stop() }; runCatching { codec?.release() }; runCatching { inputSurface?.release() }
-            log(ProbeLevel.INFO, "MPEG_TS", "Encoder stopped. Total sent: ${muxer?.totalBytesSent ?: 0}B")
-        }
     }
 
     private fun drawLiveTestPattern(canvas: Canvas, w: Int, h: Int, seq: Long, paint: Paint) {
@@ -494,19 +453,8 @@ class TestStreamServer(
         out.write(header.toByteArray(Charsets.US_ASCII)); out.write(bytes); out.flush()
     }
 
-    private fun postSoap(urlStr: String, soapAction: String, xmlBody: String, label: String): Boolean {
-        return runCatching {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 2500; readTimeout = 3000; doOutput = true; requestMethod = "POST"
-                setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
-                setRequestProperty("SOAPAction", "\"$soapAction\"")
-            }
-            conn.outputStream.use { it.write(xmlBody.toByteArray(Charsets.UTF_8)) }
-            val ok = conn.responseCode in 200..299
-            log(if (ok) ProbeLevel.OK else ProbeLevel.WARN, "SOAP", "$label -> HTTP ${conn.responseCode}")
-            conn.disconnect(); ok
-        }.getOrElse { err -> log(ProbeLevel.FAIL, "SOAP", "$label error: ${err.message ?: err.javaClass.simpleName}"); false }
-    }
+    private fun postSoap(urlStr: String, soapAction: String, xmlBody: String, label: String, connId: Int = 0): Boolean =
+        dlnaMonitor.postSoapLogged(urlStr, soapAction, xmlBody, label, connId).ok
 
     private fun getLocalIpAddress(): String {
         return runCatching {

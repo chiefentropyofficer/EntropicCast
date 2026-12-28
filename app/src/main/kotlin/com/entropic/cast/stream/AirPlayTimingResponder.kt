@@ -140,12 +140,20 @@ class AirPlayTimingResponder(
             val recvQ = q3232(clock())
             val xmitQ = nextXmitQ(recvQ)
             val reply = buildReply(request, pkt.length, recvQ, xmitQ)
+            val rxDump = com.entropic.cast.log.SessionTimeline.formatHexAndText(request, 0, pkt.length, 64)
+            com.entropic.cast.log.SessionTimeline.rx("AIRTIMING_$role", "from=${pkt.address.hostAddress}:${pkt.port} $rxDump")
             if (reply != null) {
                 val sent = runCatching {
                     socket.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
                     true
                 }.getOrDefault(false)
-                if (sent) answered.incrementAndGet() else ignored.incrementAndGet()
+                if (sent) {
+                    answered.incrementAndGet()
+                    val txDump = com.entropic.cast.log.SessionTimeline.formatHexAndText(reply, 0, reply.size, 64)
+                    com.entropic.cast.log.SessionTimeline.tx("AIRTIMING_$role", "to=${pkt.address.hostAddress}:${pkt.port} $txDump")
+                } else {
+                    ignored.incrementAndGet()
+                }
             } else {
                 ignored.incrementAndGet()
             }

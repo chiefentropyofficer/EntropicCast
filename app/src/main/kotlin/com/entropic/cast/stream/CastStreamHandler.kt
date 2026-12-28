@@ -29,7 +29,8 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
     enum class Mode(val label: String) {
         AIRPLAY("AirPlay RTSP+UDP"),
         HLS("HLS cast"),
-        MPEGTS("MPEG-TS"),
+        MPEGTS_SIZED("TS-SIZED"),
+        MPEGTS_TIMED("TS-TIMED"),
         AUDIT("Audit run")
     }
 

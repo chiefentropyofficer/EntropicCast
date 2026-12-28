@@ -22,7 +22,8 @@ class MpegTsMuxer(
     /** Exact audio PTS accumulator in 90 kHz ticks x 44100; carry [currentAudioPtsF] across segments. */
     initialAudioPtsF: Long = 0L,
     initialCcVideo: Int = 0,
-    initialCcAudio: Int = 0
+    initialCcAudio: Int = 0,
+    val profile: MuxProfile = MuxProfile.TS_SIZED
 ) {
 
     private var continuityCounterPat = 0
@@ -30,10 +31,10 @@ class MpegTsMuxer(
     private var continuityCounterVideo = initialCcVideo
     private var continuityCounterAudio = initialCcAudio
 
-    private var videoPtsTick = initialVideoPts // 90 kHz clock
+    private var videoPtsTick = initialVideoPts + profile.ptsLeadsPcrTicks // 90 kHz clock
 
     /** Exact rational accumulator: += [AUDIO_PTS_STEP_F] per frame; ticks = F / 44100. */
-    private var audioPtsF = initialAudioPtsF
+    private var audioPtsF = initialAudioPtsF + profile.ptsLeadsPcrTicks * AUDIO_PTS_DEN
 
     val currentVideoPts: Long get() = videoPtsTick
     val currentAudioPts: Long get() = audioPtsF / AUDIO_PTS_DEN
@@ -42,7 +43,16 @@ class MpegTsMuxer(
     val currentCcVideo: Int get() = continuityCounterVideo
     val currentCcAudio: Int get() = continuityCounterAudio
 
+    var lastPcrTick: Long = initialVideoPts
+        private set
+    var lastVideoPtsTick: Long = videoPtsTick
+        private set
+    var lastAudioPtsTick: Long = audioPtsF / AUDIO_PTS_DEN
+        private set
+
     var totalPacketsSent: Long = 0
+        private set
+    var nullPacketsSent: Long = 0
         private set
     var totalBytesSent: Long = 0
         private set
@@ -59,6 +69,7 @@ class MpegTsMuxer(
         const val PID_PMT = 0x1000
         const val PID_VIDEO = 0x0100
         const val PID_AUDIO = 0x0101
+        const val PID_NULL = 0x1FFF
 
         const val STREAM_TYPE_H264 = 0x1B
         const val STREAM_TYPE_AAC = 0x0F // ISO/IEC 13818-7 AAC Audio with ADTS
@@ -179,6 +190,10 @@ class MpegTsMuxer(
         val ptsIncrement = 90000L / fps
         val pts = videoPtsTick
         videoPtsTick += ptsIncrement
+        val pcrValue = (pts - profile.ptsLeadsPcrTicks).coerceAtLeast(0L)
+        val includePcrOnFirst = isKeyframe || profile.pcrOnEveryFrame
+        lastVideoPtsTick = pts
+        if (includePcrOnFirst) lastPcrTick = pcrValue
 
         val rawAu = ByteArrayOutputStream()
         rawAu.write(NAL_AUD)
@@ -203,7 +218,7 @@ class MpegTsMuxer(
         var first = true
         while (offset < pesData.size) {
             val remaining = pesData.size - offset
-            val maxPayload = if (first && isKeyframe) TS_PACKET_SIZE - 4 - 8 else TS_PACKET_SIZE - 4
+            val maxPayload = if (first && includePcrOnFirst) TS_PACKET_SIZE - 4 - 8 else TS_PACKET_SIZE - 4
             val chunkSize = minOf(remaining, maxPayload)
             val chunk = ByteArray(chunkSize)
             System.arraycopy(pesData, offset, chunk, 0, chunkSize)
@@ -212,8 +227,8 @@ class MpegTsMuxer(
             writeTsPacketVideo(
                 isPayloadUnitStart = first,
                 payload = chunk,
-                includePcr = first && isKeyframe,
-                pcrValue = pts,
+                includePcr = first && includePcrOnFirst,
+                pcrValue = pcrValue,
                 isKeyframe = isKeyframe
             )
             first = false
@@ -230,6 +245,7 @@ class MpegTsMuxer(
         val adts = SILENT_AAC_ADTS
         val pts = audioPtsF / AUDIO_PTS_DEN
         audioPtsF += AUDIO_PTS_STEP_F // 1024 samples * 90000 ticks/s - exact rational step
+        lastAudioPtsTick = pts
 
         val pesHeader = ByteArrayOutputStream()
         pesHeader.write(0x00); pesHeader.write(0x00); pesHeader.write(0x01)
@@ -255,6 +271,19 @@ class MpegTsMuxer(
         )
         continuityCounterAudio = (continuityCounterAudio + 1) and 0x0F
         audioFramesSent++
+    }
+
+    /** Writes one 188-byte MPEG-TS null stuffing packet (PID 0x1FFF). */
+    fun writeNullPacket() {
+        val pkt = ByteArray(TS_PACKET_SIZE) { 0xFF.toByte() }
+        pkt[0] = 0x47
+        pkt[1] = 0x1F
+        pkt[2] = 0xFF.toByte()
+        pkt[3] = 0x10 // payload only, continuity counter 0
+        outputStream.write(pkt)
+        totalPacketsSent++
+        nullPacketsSent++
+        totalBytesSent += TS_PACKET_SIZE
     }
 
     private fun writeTsPacketVideo(

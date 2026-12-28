@@ -69,12 +69,42 @@ class ClassicMirrorClient(
             )
 
             sock.soTimeout = 0
+            val connId = com.entropic.cast.log.SessionTimeline.nextConnId()
+            startRxMonitor(sock, host, port, connId)
             return MirrorLink(sock, sock.getOutputStream())
         } catch (t: Throwable) {
             runCatching { sock.close() }
+            com.entropic.cast.log.SessionTimeline.err("AIRMIRROR", "Mirroring link to $host:$port failed", t)
             log(ProbeLevel.FAIL, "AIRMIRROR", "Mirroring link to $host:$port failed: ${t.message}")
             return null
         }
+    }
+
+    private fun startRxMonitor(sock: Socket, host: String, port: Int, connId: Int) {
+        Thread({
+            val buf = ByteArray(1024)
+            try {
+                val input = sock.getInputStream()
+                while (!sock.isClosed) {
+                    val n = input.read(buf)
+                    if (n < 0) {
+                        com.entropic.cast.log.SessionTimeline.rx("AIRPLAY_7100_RX", "EOF (FIN) from $host:$port", connId)
+                        break
+                    }
+                    if (n > 0) {
+                        com.entropic.cast.log.SessionTimeline.rx(
+                            "AIRPLAY_7100_RX",
+                            com.entropic.cast.log.SessionTimeline.formatHexAndText(buf, 0, n),
+                            connId
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                if (!sock.isClosed) {
+                    com.entropic.cast.log.SessionTimeline.err("AIRPLAY_7100_RX", "Socket read ended $host:$port", t, connId)
+                }
+            }
+        }, "airplay-7100-rx-c$connId").apply { isDaemon = true; start() }
     }
 
     /** Closes the link (idempotent, any thread). */

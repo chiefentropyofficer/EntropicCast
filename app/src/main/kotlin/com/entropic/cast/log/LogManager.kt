@@ -87,6 +87,39 @@ object LogManager {
         onResult?.invoke(success, logMsg)
     }
 
+    /**
+     * Appends raw pre-formatted timeline lines to the single master log file
+     * without adding a section banner per line. Used by [SessionTimeline].
+     */
+    @Synchronized
+    fun appendRawBatch(context: Context, rawText: String): Boolean {
+        if (rawText.isEmpty()) return true
+        val bytes = rawText.toByteArray(Charsets.UTF_8)
+        var success = false
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                success = appendViaMediaStore(context, MASTER_LOG_FILENAME, bytes)
+            }
+        } catch (t: Throwable) {
+            logSaveError(context, "MediaStore raw batch error: ${t.message}")
+        }
+        if (!success) {
+            try {
+                success = appendViaLegacyFile(MASTER_LOG_FILENAME, rawText)
+            } catch (t: Throwable) {
+                logSaveError(context, "Legacy raw batch error: ${t.message}")
+            }
+        }
+        if (!success) {
+            try {
+                success = appendToInternalFile(context, MASTER_LOG_FILENAME, rawText)
+            } catch (t: Throwable) {
+                logSaveError(context, "Internal raw batch error: ${t.message}")
+            }
+        }
+        return success
+    }
+
     private fun appendViaMediaStore(context: Context, fileName: String, text: ByteArray): Boolean {
         val resolver = context.contentResolver
         val uri = MediaStore.Downloads.EXTERNAL_CONTENT_URI
