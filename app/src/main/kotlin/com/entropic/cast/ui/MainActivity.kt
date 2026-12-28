@@ -458,6 +458,10 @@ class MainActivity : Activity() {
         val line = "[$ts] [${entry.level.name}] ${entry.tag}: ${entry.message}"
         logLines.addLast(line)
         audit.record(line)
+        when (entry.level) {
+            ProbeLevel.FAIL -> com.entropic.cast.log.SessionTimeline.err(entry.tag, entry.message)
+            else -> com.entropic.cast.log.SessionTimeline.state(entry.tag, "[${entry.level.name}] ${entry.message}")
+        }
         while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()
         diagText.text = logLines.joinToString("\n")
         diagScroll.post { diagScroll.fullScroll(View.FOCUS_DOWN) }

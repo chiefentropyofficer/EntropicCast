@@ -34,8 +34,8 @@ class ClassicMirrorClient(
     private val onLog: (ProbeLogEntry) -> Unit
 ) {
 
-    /** A live mirroring link: the TCP connection plus its output stream. */
-    data class MirrorLink(val socket: Socket, val out: OutputStream)
+    /** A live mirroring link: the TCP connection, its output stream, and timeline connId. */
+    data class MirrorLink(val socket: Socket, val out: OutputStream, val connId: Int = 0)
 
     /**
      * Opens the mirroring link: TCP connect, GET /stream.xml (tolerated if
@@ -71,7 +71,7 @@ class ClassicMirrorClient(
             sock.soTimeout = 0
             val connId = com.entropic.cast.log.SessionTimeline.nextConnId()
             startRxMonitor(sock, host, port, connId)
-            return MirrorLink(sock, sock.getOutputStream())
+            return MirrorLink(sock, sock.getOutputStream(), connId)
         } catch (t: Throwable) {
             runCatching { sock.close() }
             com.entropic.cast.log.SessionTimeline.err("AIRMIRROR", "Mirroring link to $host:$port failed", t)
