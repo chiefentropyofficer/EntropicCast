@@ -1,13 +1,11 @@
 package com.entropic.cast.stream
 
 import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Typeface
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.Surface
 import com.entropic.cast.capture.ScreenCaptureEngine
@@ -20,7 +18,6 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -60,6 +57,10 @@ class AirPlayUdpStreamer(
 
     /** One-shot MediaProjection consent for real-screen mirroring; null = test pattern. */
     @Volatile private var capturePermission: ScreenCapturePermission? = null
+
+    /** Debounced orientation-switch resync timestamp (0 = none pending). */
+    @Volatile private var pendingResizeSyncAtMs = 0L
+    @Volatile private var pendingResizeContent = ""
 
     // Transmission telemetry (fields so the packet sender can account for them)
     private var totalPacketsSent = 0L
@@ -110,7 +111,9 @@ class AirPlayUdpStreamer(
         val width = 1280
         val height = 720
         val fps = 30
-        val targetBitrate = 3_000_000
+        val targetBitrate = 4_000_000
+        pendingResizeSyncAtMs = 0L
+        pendingResizeContent = ""
 
         var socket: DatagramSocket? = null
         var codec: MediaCodec? = null
@@ -180,6 +183,11 @@ class AirPlayUdpStreamer(
                     densityDpi = dpi,
                     targetSurface = inputSurface,
                     connId = connId,
+                    onResize = { newW, newH ->
+                        // Debounce rapid/duplicate resize callbacks; resync once rotation settles.
+                        pendingResizeContent = "${newW}x${newH}"
+                        pendingResizeSyncAtMs = SystemClock.elapsedRealtime() + 350L
+                    },
                     onRevoked = {
                         stopReason = "capture_revoked"
                         isStreaming.set(false)
@@ -207,7 +215,26 @@ class AirPlayUdpStreamer(
             // loop so continuous 60 fps output cannot starve them; stays on this thread so
             // TCP records never interleave.
             fun emitHeartbeatAndStatsIfDue() {
+                val resizeAt = pendingResizeSyncAtMs
                 val beatNowMs = SystemClock.elapsedRealtime()
+                if (resizeAt > 0L && beatNowMs >= resizeAt) {
+                    pendingResizeSyncAtMs = 0L
+                    val content = pendingResizeContent
+                    runCatching {
+                        val params = Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, targetBitrate)
+                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        }
+                        codec?.setParameters(params)
+                        SessionTimeline.state(
+                            "ENC_RESYNC",
+                            "content=$content bitrate=$targetBitrate syncFrame=1",
+                            connId
+                        )
+                    }.onFailure { t ->
+                        SessionTimeline.err("ENC_RESYNC", "Failed to resync encoder after resize ($content)", t, connId)
+                    }
+                }
                 if (beatNowMs - lastHeartbeatMs >= 1000) {
                     lastHeartbeatMs = beatNowMs
                     val wStart = SystemClock.elapsedRealtime()
@@ -259,7 +286,7 @@ class AirPlayUdpStreamer(
                     localSeq++
                     // Render live test pattern directly to Surface
                     val canvas = inputSurface.lockHardwareCanvas()
-                    drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
+                    AirPlayTestPattern.draw(canvas, width, height, localSeq, renderPaint, timeFmt, mirrorLink != null, targetPort)
                     inputSurface.unlockCanvasAndPost(canvas)
                 }
 
@@ -417,51 +444,6 @@ class AirPlayUdpStreamer(
             droppedPackets++
             false
         }
-    }
-
-    private fun drawLiveTestPattern(canvas: Canvas, w: Int, h: Int, seq: Long, paint: Paint) {
-        canvas.drawColor(Color.parseColor("#090D12"))
-
-        // Color bars top section
-        val barColors = intArrayOf(
-            Color.parseColor("#18212E"),
-            Color.parseColor("#00E5FF"),
-            Color.parseColor("#10B981"),
-            Color.parseColor("#F59E0B"),
-            Color.parseColor("#EF4444"),
-            Color.parseColor("#3B82F6"),
-            Color.parseColor("#233042")
-        )
-        val barWidth = w.toFloat() / barColors.size
-        for (i in barColors.indices) {
-            paint.color = barColors[i]
-            canvas.drawRect(i * barWidth, 0f, (i + 1) * barWidth, 120f, paint)
-        }
-
-        // Sweeping cyan pulse bar
-        val t = (seq % 60) / 60f
-        val sweepX = t * w
-        paint.color = Color.parseColor("#00E5FF")
-        paint.strokeWidth = 8f
-        canvas.drawLine(sweepX, 120f, sweepX, h.toFloat(), paint)
-
-        // Live HUD
-        paint.typeface = Typeface.MONOSPACE
-        paint.color = Color.parseColor("#F1F5F9")
-        paint.textSize = 46f
-        canvas.drawText("AIRPLAY MIRRORING LIVE", 70f, 240f, paint)
-
-        paint.color = Color.parseColor("#00E5FF")
-        paint.textSize = 34f
-        val timeStr = timeFmt.format(Date())
-        canvas.drawText("FRAME #$seq | CLOCK: $timeStr", 70f, 320f, paint)
-
-        paint.color = Color.parseColor("#10B981")
-        paint.textSize = 28f
-        canvas.drawText(
-            if (mirrorLink != null) "1280x720 @ 30 FPS | HW: c2.qti.avc.encoder | TCP 7100 CLASSIC MIRROR"
-            else "1280x720 @ 30 FPS | HW: c2.qti.avc.encoder | UDP Port: $targetPort", 70f, 400f, paint
-        )
     }
 
     private fun log(level: ProbeLevel, tag: String, message: String) {

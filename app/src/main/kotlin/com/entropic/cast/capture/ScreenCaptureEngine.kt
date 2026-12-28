@@ -41,6 +41,7 @@ class ScreenCaptureEngine(private val context: Context) {
         densityDpi: Int,
         targetSurface: Surface,
         connId: Int = 0,
+        onResize: ((Int, Int) -> Unit)? = null,
         onRevoked: () -> Unit
     ): Boolean {
         stopped.set(false)
@@ -73,6 +74,7 @@ class ScreenCaptureEngine(private val context: Context) {
 
                 override fun onCapturedContentResize(newWidth: Int, newHeight: Int) {
                     SessionTimeline.state("CAPTURE_RESIZE", "content=${newWidth}x${newHeight}", connId)
+                    onResize?.invoke(newWidth, newHeight)
                 }
 
                 override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
