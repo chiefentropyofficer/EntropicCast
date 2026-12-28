@@ -30,6 +30,13 @@ private fun readBe64(b: ByteArray, off: Int): Long {
 }
 
 /**
+ * The name values of the spec's named-entry lists (fpsInfo/timestampInfo):
+ * each entry is a single-key dict whose key is always name.
+ */
+private fun nameListOf(entries: Any?): List<String?>? =
+    (entries as? List<*>)?.map { (it as? Map<*, *>)?.get("name") as? String }
+
+/**
  * Minimal bplist00 reader: ASCII strings, integers, arrays, dicts - enough to
  * independently round-trip everything BinaryPlist writes for this schema.
  */
@@ -139,16 +146,14 @@ fun main() {
         check("sessionID round-trips as negative int", sesId == sessionId, "got $sesId")
         check("latencyMs is 90", latMs == 90L, "got $latMs")
         check("version is 220.68", ver == "220.68", "got $ver")
-        val fps = root["fpsInfo"] as? List<*>
-        val fpsNames = fps?.map { (it as Map<*, *>)['"'"'name'"'"'] }
+        val fpsNames = nameListOf(root["fpsInfo"])
         check("fpsInfo has the spec's 8 named entries",
-            fps != null && fps.size == 8 && fpsNames == ClassicMirrorClient.FPS_INFO_NAMES,
-            "got $fps")
-        val ts = root["timestampInfo"] as? List<*>
-        val tsNames = ts?.map { (it as Map<*, *>)['"'"'name'"'"'] }
+            fpsNames == ClassicMirrorClient.FPS_INFO_NAMES,
+            "got $fpsNames")
+        val tsNames = nameListOf(root["timestampInfo"])
         check("timestampInfo has the spec's 7 named entries",
-            ts != null && ts.size == 7 && tsNames == ClassicMirrorClient.TIMESTAMP_INFO_NAMES,
-            "got $ts")
+            tsNames == ClassicMirrorClient.TIMESTAMP_INFO_NAMES,
+            "got $tsNames")
         check("No FairPlay param1/param2 keys",
             !root.containsKey("param1") && !root.containsKey("param2"))
     }
