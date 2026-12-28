@@ -11,4 +11,8 @@ captures/
 *.log
 *.pcap
 *.pcapng
-.platform/
+.platform/caches/
+.platform/local-history/
+.platform/open-tabs.txt
+.platform/settings.properties
+.platform/unrecognized-project.json
