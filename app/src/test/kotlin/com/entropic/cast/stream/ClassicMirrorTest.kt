@@ -129,10 +129,10 @@ fun main() {
     check("Plist root is a dict with the 6 spec fields",
         root != null && root.size == 6, "got ${root?.keys}")
     if (root != null) {
-        check("deviceID round-trips as 48-bit integer", root["deviceID"] == deviceId, "got ${root["deviceID"]}")
-        check("sessionID round-trips as negative int", root["sessionID"] == sessionId, "got ${root["sessionID"]}")
-        check("latencyMs is 90", root["latencyMs"] == 90L, "got ${root["latencyMs"]}")
-        check("version is 220.68", root["version"] == "220.68", "got ${root["version"]}")
+        check("deviceID round-trips as 48-bit integer", root["deviceID"] == deviceId, "got ${root['"'"'deviceID'"'"']}")
+        check("sessionID round-trips as negative int", root["sessionID"] == sessionId, "got ${root['"'"'sessionID'"'"']}")
+        check("latencyMs is 90", root["latencyMs"] == 90L, "got ${root['"'"'latencyMs'"'"']}")
+        check("version is 220.68", root["version"] == "220.68", "got ${root['"'"'version'"'"']}")
         val fps = root["fpsInfo"] as? List<*>
         check("fpsInfo has the spec's 8 named entries",
             fps != null && fps.size == 8 &&
