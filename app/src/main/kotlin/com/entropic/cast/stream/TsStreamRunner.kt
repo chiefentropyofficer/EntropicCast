@@ -18,8 +18,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Profile-driven MPEG-TS HTTP streaming runner (Spec v5 Sections 9 & 10):
- * - Serves both [MuxProfile.TS_SIZED] and [MuxProfile.TS_TIMED] using identical
- *   encoder settings, test pattern, frame rate, and logging.
+ * - Serves the finalized [MuxProfile.MPEG_TS] profile with declared length and
+ *   fixed mux rate padding (PID 0x1FFF null packets).
  * - Captures the first 2 MB of every TS connection to disk, numbered to match the log.
  * - Reads the TCP input side on a dedicated thread to detect FIN vs RST and who closed first.
  * - Logs verbatim HTTP response headers, encoder negotiated formats, first 100 buffers
@@ -56,6 +56,10 @@ object TsStreamRunner {
         val capture = SessionTimeline.openTsCapture(connId, profile.id)
         val firstCloser = AtomicReference("unknown")
         val rxStopped = AtomicBoolean(false)
+
+        // Clear the HTTP-header read timeout so the idle input reader waits
+        // quietly for a real FIN/RST instead of firing SocketTimeoutException every 8 s.
+        runCatching { sock.soTimeout = 0 }
 
         // Dedicated input-side reader thread to detect receiver FIN vs RST
         val rxThread = Thread({
@@ -176,7 +180,7 @@ object TsStreamRunner {
                                     runCatching {
                                         if (isKey) m.writePatAndPmt()
                                         m.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
-                                        // TS-SIZED: pad with PID 0x1FFF null packets to hold fixed mux rate
+                                        // Pad with PID 0x1FFF null packets to hold fixed mux rate
                                         if (profile.declareLength) {
                                             val desired = profile.targetBytesForElapsedMs(SystemClock.elapsedRealtime() - t0)
                                             while (m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE <= desired &&

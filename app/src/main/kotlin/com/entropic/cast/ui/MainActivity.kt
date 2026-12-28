@@ -222,10 +222,7 @@ class MainActivity : Activity() {
         row1.addView(buildCastButton(CastStreamHandler.Mode.HLS, "HLS CAST", EntropicCastTheme.AMBER))
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
-        row1.addView(buildCastButton(CastStreamHandler.Mode.MPEGTS_SIZED, "TS-SIZED", EntropicCastTheme.EMERALD))
-        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-
-        row1.addView(buildCastButton(CastStreamHandler.Mode.MPEGTS_TIMED, "TS-TIMED", EntropicCastTheme.EMERALD))
+        row1.addView(buildCastButton(CastStreamHandler.Mode.MPEGTS, "MPEG-TS", EntropicCastTheme.EMERALD))
         row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
         row1.addView(makeActionButton("HANDSHAKE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {

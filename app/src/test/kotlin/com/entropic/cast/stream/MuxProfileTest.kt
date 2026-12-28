@@ -3,7 +3,8 @@ package com.entropic.cast.stream
 import java.io.ByteArrayOutputStream
 
 /**
- * G0 gate for dual MPEG-TS profiles (EntropicCast Spec v5 Section 9).
+ * G0 gate for the finalized MPEG-TS profile (1-hour declared length,
+ * PID 0x1FFF null-packet CBR padding, matching DIDL and HTTP OP flags).
  * Plain-JVM main() runner (repo wall: stdlib only, no test framework dep).
  */
 private var muxFailures = 0
@@ -14,55 +15,44 @@ private fun assertCheck(name: String, cond: Boolean, detail: String = "") {
 }
 
 fun main() {
-    // ------------------------------------------ 1. TS-SIZED declared length
-    val sized = MuxProfile.TS_SIZED
-    val sizedLen = sized.declaredContentLengthBytes ?: -1L
-    assertCheck("TS-SIZED declares Content-Length", sized.declareLength && sizedLen > 0L, "len=$sizedLen")
-    assertCheck("TS-SIZED Content-Length < 2^31", sizedLen < (1L shl 31), "len=$sizedLen")
-    assertCheck("TS-SIZED Content-Length is multiple of 188", sizedLen % 188L == 0L, "rem=${sizedLen % 188L}")
-    val didlAttrs = sized.didlResSizeAndDurationAttrs()
-    assertCheck("TS-SIZED DIDL has size= and duration=", didlAttrs.contains("size=\"$sizedLen\"") && didlAttrs.contains("duration=\"0:01:00.000\""), didlAttrs)
-    assertCheck("TS-SIZED DIDL and HTTP DLNA.ORG_OP match", sized.didlProtocolInfo().contains("DLNA.ORG_OP=${sized.dlnaOrgOp}"))
+    val profile = MuxProfile.MPEG_TS
+    val len = profile.declaredContentLengthBytes ?: -1L
 
-    // ------------------------------------------ 2. TS-TIMED stream timing
-    val timed = MuxProfile.TS_TIMED
-    assertCheck("TS-TIMED omits Content-Length", !timed.declareLength && timed.declaredContentLengthBytes == null)
-    assertCheck("TS-TIMED DIDL has no size/duration", timed.didlResSizeAndDurationAttrs().isEmpty())
-    assertCheck("TS-TIMED DIDL and HTTP DLNA.ORG_OP match", timed.didlProtocolInfo().contains("DLNA.ORG_OP=${timed.dlnaOrgOp}"))
-    assertCheck("TS-TIMED filters codec config", timed.filterCodecConfig)
-    assertCheck("TS-TIMED emits PCR on every frame", timed.pcrOnEveryFrame)
-    assertCheck("TS-TIMED PTS leads PCR by 700 ms (63000 ticks)", timed.ptsLeadsPcrTicks == 63_000L)
+    assertCheck("MPEG-TS declares Content-Length", profile.declareLength && len > 0L, "len=$len")
+    assertCheck("MPEG-TS Content-Length is 1 hour @ 4 Mbps (1,799,999,928 B)", len == 1_799_999_928L, "len=$len")
+    assertCheck("MPEG-TS Content-Length < 2^31", len < (1L shl 31), "len=$len")
+    assertCheck("MPEG-TS Content-Length is multiple of 188", len % 188L == 0L, "rem=${len % 188L}")
+    assertCheck("MPEG-TS serves at /stream.ts", profile.streamPath == "/stream.ts", profile.streamPath)
 
-    // Exact rational pacing: 30 frames = 1000 ms (not 990 ms)
-    val due30 = timed.videoFrameDueMs(0L, 30L, 30)
-    assertCheck("TS-TIMED exact rational pacing: frame 30 due at 1000 ms", due30 == 1000L, "got $due30")
-    val oldDue30 = sized.videoFrameDueMs(0L, 30L, 30)
-    assertCheck("TS-SIZED preserves legacy pacing: frame 30 due at 990 ms", oldDue30 == 990L, "got $oldDue30")
+    val didlAttrs = profile.didlResSizeAndDurationAttrs()
+    assertCheck(
+        "MPEG-TS DIDL has size= and duration=1:00:00.000",
+        didlAttrs.contains("size=\"$len\"") && didlAttrs.contains("duration=\"1:00:00.000\""),
+        didlAttrs
+    )
+    assertCheck(
+        "MPEG-TS DIDL and HTTP DLNA.ORG_OP match",
+        profile.didlProtocolInfo().contains("DLNA.ORG_OP=${profile.dlnaOrgOp}")
+    )
 
-    // ------------------------------------------ 3. MpegTsMuxer TS-TIMED PTS/PCR
-    val timedOut = ByteArrayOutputStream()
-    val timedMuxer = MpegTsMuxer(timedOut, profile = timed)
-    val dummyNal = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x41, 0x9A.toByte(), 0x00, 0x00)
-    timedMuxer.writeAccessUnit(dummyNal, isKeyframe = false, fps = 30) // non-keyframe must still carry PCR!
-    assertCheck("TS-TIMED non-keyframe video PTS starts at 63000", timedMuxer.lastVideoPtsTick == 63_000L, "got ${timedMuxer.lastVideoPtsTick}")
-    assertCheck("TS-TIMED non-keyframe PCR equals 0 (PTS leads by 700 ms)", timedMuxer.lastPcrTick == 0L, "got ${timedMuxer.lastPcrTick}")
-    timedMuxer.writeSilentAudioFrame()
-    assertCheck("TS-TIMED audio PTS starts at 63000", timedMuxer.lastAudioPtsTick == 63_000L, "got ${timedMuxer.lastAudioPtsTick}")
-
-    // ------------------------------------------ 4. Null packet stuffing (PID 0x1FFF)
+    // Null packet stuffing (PID 0x1FFF)
     val nullOut = ByteArrayOutputStream()
-    val nullMuxer = MpegTsMuxer(nullOut, profile = sized)
+    val nullMuxer = MpegTsMuxer(nullOut, profile = profile)
     nullMuxer.writeNullPacket()
     val nullBytes = nullOut.toByteArray()
     assertCheck("Null packet is 188 bytes", nullBytes.size == 188, "got ${nullBytes.size}")
-    assertCheck("Null packet sync=0x47 PID=0x1FFF", nullBytes[0] == 0x47.toByte() && nullBytes[1] == 0x1F.toByte() && nullBytes[2] == 0xFF.toByte())
+    assertCheck(
+        "Null packet sync=0x47 PID=0x1FFF",
+        nullBytes[0] == 0x47.toByte() && nullBytes[1] == 0x1F.toByte() && nullBytes[2] == 0xFF.toByte()
+    )
     assertCheck("Null packet counter incremented", nullMuxer.nullPacketsSent == 1L)
 
-    // ------------------------------------------ 5. Request routing
-    assertCheck("Routes /stream-sized.ts to TS-SIZED", MuxProfile.fromRequestLine("GET /stream-sized.ts HTTP/1.1").id == "TS-SIZED")
-    assertCheck("Routes /stream-timed.ts to TS-TIMED", MuxProfile.fromRequestLine("GET /stream-timed.ts HTTP/1.1").id == "TS-TIMED")
-    assertCheck("Routes legacy /stream.ts to TS-TIMED", MuxProfile.fromRequestLine("GET /stream.ts HTTP/1.1").id == "TS-TIMED")
+    // CBR target bytes helper never exceeds declared length
+    assertCheck(
+        "targetBytesForElapsedMs is capped at declared length and multiple of 188",
+        profile.targetBytesForElapsedMs(10_000_000L) == len && profile.targetBytesForElapsedMs(1_500L) % 188L == 0L
+    )
 
-    println(if (muxFailures == 0) "MUX_PROFILE G0: ALL PASS" else "MUX_PROFILE G0: $muxFailures FAILURE(S)")
+    println(if (muxFailures == 0) "MPEG_TS G0: ALL PASS" else "MPEG_TS G0: $muxFailures FAILURE(S)")
     if (muxFailures > 0) kotlin.system.exitProcess(1)
 }

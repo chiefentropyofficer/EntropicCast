@@ -118,11 +118,7 @@ class TestStreamServer(
             if (mode == "hls" && !hlsActive.get()) startHlsEncoder()
             var waited = 0; while (mode == "hls" && hlsSeq < LIVE_START_SEGMENTS && waited++ < WAIT_STEPS_BUDGET) Thread.sleep(100)
 
-            val tsProfile = when (mode) {
-                MuxProfile.TS_SIZED.modeKey -> MuxProfile.TS_SIZED
-                MuxProfile.TS_TIMED.modeKey, "ts" -> MuxProfile.TS_TIMED
-                else -> null
-            }
+            val tsProfile = if (mode == MuxProfile.MPEG_TS.modeKey) MuxProfile.MPEG_TS else null
             val path = when {
                 mode == "hls" -> "/live.m3u8"
                 tsProfile != null -> tsProfile.streamPath
@@ -311,12 +307,9 @@ class TestStreamServer(
                 when {
                     reqLine.contains("/live.m3u8") -> serveHlsPlaylist(out, connId)
                     reqLine.contains("/segment_") -> serveHlsSegment(reqLine, out, isHead, connId)
-                    reqLine.contains(MuxProfile.TS_SIZED.streamPath) ||
-                        reqLine.contains(MuxProfile.TS_TIMED.streamPath) ||
-                        reqLine.contains("/stream.ts") -> {
-                        val profile = MuxProfile.fromRequestLine(reqLine)
+                    reqLine.contains(MuxProfile.MPEG_TS.streamPath) -> {
                         TsStreamRunner.serve(
-                            sock, out, isHead, "$remote:$srcPort", connId, profile,
+                            sock, out, isHead, "$remote:$srcPort", connId, MuxProfile.MPEG_TS,
                             isServerRunning = { running.get() },
                             drawPattern = { c, w, h, seq, p -> drawLiveTestPattern(c, w, h, seq, p) },
                             onLog = onLog

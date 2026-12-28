@@ -31,8 +31,7 @@ class CastLauncher(
     fun startCast(mode: CastStreamHandler.Mode, host: String, linkInfo: String = ""): Boolean = when (mode) {
         CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host)
         CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS)
-        CastStreamHandler.Mode.MPEGTS_SIZED -> startDlna(host, MuxProfile.TS_SIZED.modeKey, CastStreamHandler.Mode.MPEGTS_SIZED)
-        CastStreamHandler.Mode.MPEGTS_TIMED -> startDlna(host, MuxProfile.TS_TIMED.modeKey, CastStreamHandler.Mode.MPEGTS_TIMED)
+        CastStreamHandler.Mode.MPEGTS -> startDlna(host, MuxProfile.MPEG_TS.modeKey, CastStreamHandler.Mode.MPEGTS)
         CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo)
     }
 

@@ -23,7 +23,7 @@ class MpegTsMuxer(
     initialAudioPtsF: Long = 0L,
     initialCcVideo: Int = 0,
     initialCcAudio: Int = 0,
-    val profile: MuxProfile = MuxProfile.TS_SIZED
+    val profile: MuxProfile = MuxProfile.MPEG_TS
 ) {
 
     private var continuityCounterPat = 0
