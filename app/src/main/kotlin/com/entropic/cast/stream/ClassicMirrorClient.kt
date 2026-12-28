@@ -53,20 +53,31 @@ class ClassicMirrorClient(
 
             sock.getOutputStream().write(buildGetStreamXmlRequest(host, port))
             sock.getOutputStream().flush()
-            val xmlStatus = readResponseHead(sock.getInputStream())
+            val xmlReply = readHttpResponse(sock.getInputStream())
             log(
                 ProbeLevel.OK, "AIRMIRROR",
-                "GET /stream.xml on $host:$port -> ${xmlStatus ?: "no reply (tolerated)"}"
+                if (xmlReply != null) {
+                    "GET /stream.xml on $host:$port -> ${xmlReply.statusLine} (body=${xmlReply.bodyBytesConsumed}B)"
+                } else {
+                    "GET /stream.xml on $host:$port -> no reply (tolerated)"
+                }
             )
 
             val body = buildStreamPlist(deviceIdLong(), newSessionId(), LATENCY_MS)
             sock.getOutputStream().write(buildPostStreamRequest(host, port, deviceIdHex, body))
             sock.getOutputStream().flush()
-            val postStatus = readResponseHead(sock.getInputStream())
-            log(
-                ProbeLevel.OK, "AIRMIRROR",
-                "POST /stream (${body.size}B plist) -> ${postStatus ?: "no reply (tolerated)"} - mirroring link live"
-            )
+            val postReply = readHttpResponse(sock.getInputStream())
+            if (postReply != null) {
+                log(
+                    ProbeLevel.OK, "AIRMIRROR",
+                    "POST /stream (${body.size}B plist) -> ${postReply.statusLine} (body=${postReply.bodyBytesConsumed}B) - mirroring link acknowledged"
+                )
+            } else {
+                log(
+                    ProbeLevel.WARN, "AIRMIRROR",
+                    "POST /stream (${body.size}B plist) -> no reply (tolerated; TCP $port open, unacknowledged)"
+                )
+            }
 
             sock.soTimeout = 0
             val connId = com.entropic.cast.log.SessionTimeline.nextConnId()
@@ -155,17 +166,19 @@ class ClassicMirrorClient(
         )
     }
 
+    internal data class HttpReply(val statusLine: String, val bodyBytesConsumed: Int)
+
     /**
-     * Reads the response head (up to the blank line) within the socket's
-     * soTimeout; returns the status line, or null when the receiver stayed
-     * silent (tolerated: the connection becomes the video stream next).
+     * Reads the HTTP response head (up to \r\n\r\n) and consumes any declared
+     * Content-Length body within the socket's soTimeout; returns null when the
+     * receiver stayed silent (tolerated: the connection becomes the video stream next).
      */
-    private fun readResponseHead(input: InputStream): String? {
+    internal fun readHttpResponse(input: InputStream): HttpReply? {
         return try {
             val head = ByteArrayOutputStream()
             val b = ByteArray(1)
             var read = 0
-            while (read < 1024) {
+            while (read < MAX_HEADER_BYTES) {
                 val n = input.read(b)
                 if (n < 0) break
                 head.write(b, 0, n)
@@ -173,8 +186,28 @@ class ClassicMirrorClient(
                 val s = head.toString("ISO-8859-1")
                 if (s.endsWith("\r\n\r\n")) break
             }
+            if (read == 0) return null
             val text = head.toString("ISO-8859-1")
-            text.lineSequence().firstOrNull { it.isNotBlank() }?.takeIf { read > 0 }
+            val lines = text.split("\r\n")
+            val status = lines.firstOrNull { it.isNotBlank() } ?: return null
+            val contentLength = lines.drop(1)
+                .firstOrNull { it.regionMatches(0, "Content-Length:", 0, 15, ignoreCase = true) }
+                ?.substringAfter(':')
+                ?.trim()
+                ?.toIntOrNull()
+                ?.coerceIn(0, MAX_BODY_BYTES)
+                ?: 0
+            var consumed = 0
+            if (contentLength > 0) {
+                val skipBuf = ByteArray(minOf(contentLength, 1024))
+                while (consumed < contentLength) {
+                    val toRead = minOf(skipBuf.size, contentLength - consumed)
+                    val n = input.read(skipBuf, 0, toRead)
+                    if (n < 0) break
+                    consumed += n
+                }
+            }
+            HttpReply(status, consumed)
         } catch (t: Throwable) {
             null // timeout or reset before any status line: tolerated, logged by caller
         }
@@ -190,6 +223,8 @@ class ClassicMirrorClient(
 
         private const val CONNECT_TIMEOUT_MS = 4000
         private const val READ_TIMEOUT_MS = 1200
+        private const val MAX_HEADER_BYTES = 4096
+        private const val MAX_BODY_BYTES = 65536
         private const val LATENCY_MS = 90
         private const val USER_AGENT_VERSION = "220.68"
         private const val USER_AGENT = "AirPlay/$USER_AGENT_VERSION"

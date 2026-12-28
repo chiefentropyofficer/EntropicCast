@@ -41,11 +41,17 @@ class CastLauncher(
         CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo)
     }
 
-    private fun startAirPlay(host: String, capture: ScreenCapturePermission?): Boolean {
-        if (host.isBlank()) {
-            handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Target IP is empty — bind or enter the display IP first")
+    private fun validateTargetHost(host: String, tag: String): Boolean {
+        val h = host.trim()
+        if (h.isEmpty() || h == "0.0.0.0" || h == "255.255.255.255" || h.any { it.isWhitespace() }) {
+            handler.emit(ProbeLevel.FAIL, tag, "Invalid target IP '$host' — bind or enter the display IP first")
             return false
         }
+        return true
+    }
+
+    private fun startAirPlay(host: String, capture: ScreenCapturePermission?): Boolean {
+        if (!validateTargetHost(host, "AIRPLAY")) return false
         val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return false
         val mirrorClient = ClassicMirrorClient(onProbeLog)
         Thread {
@@ -55,14 +61,6 @@ class CastLauncher(
             try {
                 Thread.sleep(400) // let the previous mode's encoder finish releasing
                 if (!ticket.stillValid) return@Thread
-                // Bind the advertised timing/control ports BEFORE the SETUP goes out:
-                // the receiver's timing burst starts immediately after SETUP/RECORD.
-                val r = AirPlayTimingResponder(onLog = onProbeLog)
-                responder = r
-                if (!r.start()) {
-                    handler.abandon(ticket, "timing/control ports unavailable")
-                    return@Thread
-                }
                 // Classic mirroring: the receiver NTP-polls our 7010 as soon as it
                 // has the POST /stream request (openairplay spec 8.3) - so the
                 // mirror clock is up before any connection to the receiver.
@@ -71,42 +69,57 @@ class CastLauncher(
                 )
                 mirrorNtp = mn
                 if (!mn.start()) {
-                    r.stop()
                     handler.abandon(ticket, "mirror NTP port ${AirPlayPorts.MIRROR_TIMING} unavailable")
                     return@Thread
                 }
-                // WS6: after a long mirror session the dongle's 7000 listener can
-                // refuse connections for a while (12:29-12:31: ECONNREFUSED burst).
-                // Bounded retry turns a first refused touch into a self-heal and
-                // logs every attempt; the ticket dies if anything else intervenes.
-                var res = rtspClient.executeRtspHandshake(host, 7000)
-                var rtspAttempt = 1
-                while (!(res.success && res.serverUdpPort > 0) && rtspAttempt < 3 && ticket.stillValid) {
-                    handler.emit(ProbeLevel.WARN, "AIRPLAY", "RTSP handshake attempt $rtspAttempt refused - retry ${rtspAttempt + 1}/3 in 5s")
-                    Thread.sleep(5000)
-                    if (!ticket.stillValid) { r.stop(); mn.stop(); return@Thread }
-                    res = rtspClient.executeRtspHandshake(host, 7000)
-                    rtspAttempt++
-                }
-                onMasterLog("AIRPLAY_RTSP", res.summary)
-                if (!(res.success && res.serverUdpPort > 0)) {
-                    r.stop(); mn.stop() // handshake failed: never leave advertised ports bound
-                    handler.abandon(ticket, "RTSP handshake failed after $rtspAttempt attempt(s) - receiver may still be tearing down; wait a minute")
-                    return@Thread
-                }
-                // Classic mirroring video link (openairplay spec 8.1): TCP 7100,
-                // GET /stream.xml then POST /stream; after that the same
-                // connection becomes the raw 128-byte-header video stream.
-                val link = mirrorClient.start(host)
-                if (link == null) {
-                    r.stop(); mn.stop()
-                    handler.abandon(ticket, "classic mirroring link (7100) failed")
-                    return@Thread
+                // D4: single-variable test - try classic mirroring TCP 7100 directly
+                // before falling back to the RTSP 7000 handshake.
+                handler.emit(ProbeLevel.STEP, "AIRPLAY", "D4: Attempting direct classic mirroring link (TCP 7100) without RTSP 7000...")
+                var link = mirrorClient.start(host)
+                if (link != null) {
+                    handler.emit(ProbeLevel.OK, "AIRPLAY", "D4: Direct TCP 7100 opened without RTSP 7000 — check display for moving picture")
+                } else {
+                    handler.emit(ProbeLevel.WARN, "AIRPLAY", "D4: Direct TCP 7100 failed without RTSP 7000 — falling back to RTSP 7000 handshake")
+                    if (!ticket.stillValid) { mn.stop(); return@Thread }
+                    // Bind the advertised timing/control ports BEFORE the SETUP goes out:
+                    // the receiver's timing burst starts immediately after SETUP/RECORD.
+                    val r = AirPlayTimingResponder(onLog = onProbeLog)
+                    responder = r
+                    if (!r.start()) {
+                        mn.stop()
+                        handler.abandon(ticket, "timing/control ports unavailable")
+                        return@Thread
+                    }
+                    // WS6: after a long mirror session the dongle's 7000 listener can
+                    // refuse connections for a while (12:29-12:31: ECONNREFUSED burst).
+                    // Bounded retry turns a first refused touch into a self-heal and
+                    // logs every attempt; the ticket dies if anything else intervenes.
+                    var res = rtspClient.executeRtspHandshake(host, 7000)
+                    var rtspAttempt = 1
+                    while (!(res.success && res.serverUdpPort > 0) && rtspAttempt < 3 && ticket.stillValid) {
+                        handler.emit(ProbeLevel.WARN, "AIRPLAY", "RTSP handshake attempt $rtspAttempt refused - retry ${rtspAttempt + 1}/3 in 5s")
+                        Thread.sleep(5000)
+                        if (!ticket.stillValid) { r.stop(); mn.stop(); return@Thread }
+                        res = rtspClient.executeRtspHandshake(host, 7000)
+                        rtspAttempt++
+                    }
+                    onMasterLog("AIRPLAY_RTSP", res.summary)
+                    if (!(res.success && res.serverUdpPort > 0)) {
+                        r.stop(); mn.stop() // handshake failed: never leave advertised ports bound
+                        handler.abandon(ticket, "RTSP handshake failed after $rtspAttempt attempt(s) - receiver may still be tearing down; wait a minute")
+                        return@Thread
+                    }
+                    link = mirrorClient.start(host)
+                    if (link == null) {
+                        r.stop(); mn.stop()
+                        handler.abandon(ticket, "classic mirroring link (7100) failed")
+                        return@Thread
+                    }
                 }
                 mirror = link
-                val session = AirPlaySession(handler, rtspClient, udpStreamer, r, mn, mirrorClient, link)
+                val session = AirPlaySession(handler, rtspClient, udpStreamer, responder, mn, mirrorClient, link)
                 if (!handler.activate(ticket, session)) { // superseded: start nothing
-                    mirrorClient.stop(link); r.stop(); mn.stop()
+                    mirrorClient.stop(link); responder?.stop(); mn.stop()
                     return@Thread
                 }
                 session.start(host, capture)
@@ -121,6 +134,7 @@ class CastLauncher(
     }
 
     private fun startDlna(host: String, modeKey: String, mode: CastStreamHandler.Mode): Boolean {
+        if (!validateTargetHost(host, "CAST")) return false
         val ticket = handler.beginStart(mode, "${mode.label} start") ?: return false
         Thread {
             try {
@@ -144,6 +158,7 @@ class CastLauncher(
     }
 
     private fun startAudit(host: String, linkInfo: String): Boolean {
+        if (!validateTargetHost(host, "AUDIT")) return false
         val ticket = handler.beginStart(CastStreamHandler.Mode.AUDIT, "audit run") ?: return false
         Thread {
             try {
@@ -170,7 +185,7 @@ private class AirPlaySession(
     private val handler: CastStreamHandler,
     private val rtsp: AirPlayRtspClient,
     private val udp: AirPlayUdpStreamer,
-    private val responder: AirPlayTimingResponder,
+    private val responder: AirPlayTimingResponder?,
     private val mirrorNtp: AirPlayTimingResponder,
     private val mirrorClient: ClassicMirrorClient,
     private val mirror: ClassicMirrorClient.MirrorLink
@@ -197,7 +212,7 @@ private class AirPlaySession(
         killed.set(true)
         udp.stopStreaming()
         rtsp.disconnect()
-        responder.stop() // release the advertised timing/control ports with the session
+        responder?.stop() // release the advertised timing/control ports with the session
         mirrorNtp.stop() // release the classic mirroring clock port
         mirrorClient.stop(mirror) // cut the 7100 video link
     }
