@@ -202,6 +202,55 @@ class AirPlayUdpStreamer(
             var lastBytes = 0L
             var lastFrames = 0L
 
+            // D12 (Spec v7 Phase 3B): run heartbeat and 1 Hz stats from inside the drain
+            // loop so continuous 60 fps output cannot starve them; stays on this thread so
+            // TCP records never interleave.
+            fun emitHeartbeatAndStatsIfDue() {
+                val beatNowMs = SystemClock.elapsedRealtime()
+                if (beatNowMs - lastHeartbeatMs >= 1000) {
+                    lastHeartbeatMs = beatNowMs
+                    val wStart = SystemClock.elapsedRealtime()
+                    val sent = sendAirPlayPacket(socket, targetAddr, port, out, ByteArray(0), PAYLOAD_TYPE_HEARTBEAT, beatNowMs * 1000)
+                    val wMs = SystemClock.elapsedRealtime() - wStart
+                    if (wMs > windowMaxWriteMs) windowMaxWriteMs = wMs
+                    if (wMs > sessionMaxWriteMs) sessionMaxWriteMs = wMs
+                    if (sent) heartbeatsSent++
+                }
+
+                val now = SystemClock.elapsedRealtime()
+                val dt = now - lastStatsTime
+                if (dt >= 1000L) {
+                    val bytesDelta = totalBytesSent - lastBytes
+                    val framesDelta = videoFramesSent - lastFrames
+                    val currentFps = (framesDelta * 1000f) / dt
+                    val currentMbps = (bytesDelta * 8f) / (dt * 1000f)
+                    val totalKb = totalBytesSent / 1024
+                    val statsTag = if (mirror != null) "AIRPLAY_7100_STATS" else "AIRPLAY_UDP_STATS"
+                    val fpsStr = String.format(Locale.US, "%.1f", currentFps)
+                    val mbpsStr = String.format(Locale.US, "%.2f", currentMbps)
+
+                    SessionTimeline.tx(
+                        statsTag,
+                        "fps=$fpsStr mbps=$mbpsStr " +
+                            "windowBytes=$bytesDelta totalKB=$totalKb pkts=$totalPacketsSent " +
+                            "frames=$videoFramesSent keys=$keyframesSent hb=$heartbeatsSent " +
+                            "drops=$droppedPackets maxBlockedWriteMs=$windowMaxWriteMs",
+                        connId
+                    )
+                    log(
+                        ProbeLevel.OK,
+                        "AIRPLAY_UDP_STATS",
+                        "-> $host:$port | FPS: $fpsStr | Rate: $mbpsStr Mbps | " +
+                            "Total: ${totalKb}KB ($totalPacketsSent pkts) | Frames: $videoFramesSent (Keys: $keyframesSent) | " +
+                            "HB: $heartbeatsSent | MaxWr: ${windowMaxWriteMs}ms | Drops: $droppedPackets"
+                    )
+                    lastStatsTime = now
+                    lastBytes = totalBytesSent
+                    lastFrames = videoFramesSent
+                    windowMaxWriteMs = 0L
+                }
+            }
+
             while (isStreaming.get()) {
                 val tStart = SystemClock.elapsedRealtime()
 
@@ -280,6 +329,7 @@ class AirPlayUdpStreamer(
                             }
                         }
                         codec.releaseOutputBuffer(outIndex, false)
+                        emitHeartbeatAndStatsIfDue()
                     } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val newFmt = codec.outputFormat
                         SessionTimeline.state("ENC_FMT", "INFO_OUTPUT_FORMAT_CHANGED $newFmt", connId)
@@ -305,52 +355,8 @@ class AirPlayUdpStreamer(
                     }
                 }
 
-                // Heartbeat (type 2, no payload): receivers reset a mirror session after
-                // roughly 15 s without these, so send one every second, frames or not.
-                val beatNowMs = SystemClock.elapsedRealtime()
-                if (beatNowMs - lastHeartbeatMs >= 1000) {
-                    lastHeartbeatMs = beatNowMs
-                    val wStart = SystemClock.elapsedRealtime()
-                    val sent = sendAirPlayPacket(socket, targetAddr, port, out, ByteArray(0), PAYLOAD_TYPE_HEARTBEAT, beatNowMs * 1000)
-                    val wMs = SystemClock.elapsedRealtime() - wStart
-                    if (wMs > windowMaxWriteMs) windowMaxWriteMs = wMs
-                    if (wMs > sessionMaxWriteMs) sessionMaxWriteMs = wMs
-                    if (sent) heartbeatsSent++
-                }
-
-                // Telemetry: Every 1 second
-                val now = SystemClock.elapsedRealtime()
-                val dt = now - lastStatsTime
-                if (dt >= 1000L) {
-                    val bytesDelta = totalBytesSent - lastBytes
-                    val framesDelta = videoFramesSent - lastFrames
-                    val currentFps = (framesDelta * 1000f) / dt
-                    val currentMbps = (bytesDelta * 8f) / (dt * 1000f)
-                    val totalKb = totalBytesSent / 1024
-                    val statsTag = if (mirror != null) "AIRPLAY_7100_STATS" else "AIRPLAY_UDP_STATS"
-                    val fpsStr = String.format(Locale.US, "%.1f", currentFps)
-                    val mbpsStr = String.format(Locale.US, "%.2f", currentMbps)
-
-                    SessionTimeline.tx(
-                        statsTag,
-                        "fps=$fpsStr mbps=$mbpsStr " +
-                            "windowBytes=$bytesDelta totalKB=$totalKb pkts=$totalPacketsSent " +
-                            "frames=$videoFramesSent keys=$keyframesSent hb=$heartbeatsSent " +
-                            "drops=$droppedPackets maxBlockedWriteMs=$windowMaxWriteMs",
-                        connId
-                    )
-                    log(
-                        ProbeLevel.OK,
-                        "AIRPLAY_UDP_STATS",
-                        "-> $host:$port | FPS: $fpsStr | Rate: $mbpsStr Mbps | " +
-                            "Total: ${totalKb}KB ($totalPacketsSent pkts) | Frames: $videoFramesSent (Keys: $keyframesSent) | " +
-                            "HB: $heartbeatsSent | MaxWr: ${windowMaxWriteMs}ms | Drops: $droppedPackets"
-                    )
-                    lastStatsTime = now
-                    lastBytes = totalBytesSent
-                    lastFrames = videoFramesSent
-                    windowMaxWriteMs = 0L
-                }
+                // Also tick while idle (no output buffers arriving on a static screen).
+                emitHeartbeatAndStatsIfDue()
 
                 if (!useRealScreen) {
                     val elapsed = SystemClock.elapsedRealtime() - tStart
