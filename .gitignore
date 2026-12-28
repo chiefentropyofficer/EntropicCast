@@ -11,3 +11,4 @@ captures/
 *.log
 *.pcap
 *.pcapng
+.platform/
