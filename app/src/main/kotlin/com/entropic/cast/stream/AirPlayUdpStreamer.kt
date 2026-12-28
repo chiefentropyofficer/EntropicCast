@@ -122,7 +122,6 @@ class AirPlayUdpStreamer(
         var targetAddr: InetAddress? = null
 
         var avcCSent = false
-        var ptsOffsetLogged = false
         var lastHeartbeatMs = 0L
         var heartbeatsSent = 0L
         var buffersLogged = 0
@@ -290,18 +289,9 @@ class AirPlayUdpStreamer(
 
                                 if (isKey) keyframesSent++
 
-                                // D1: log one-time clock offset and stamp with capture-time NTP 32.32.
-                                val ptsNs = bufferInfo.presentationTimeUs * 1000L
-                                if (!ptsOffsetLogged) {
-                                    ptsOffsetLogged = true
-                                    val sysNs = System.nanoTime()
-                                    SessionTimeline.state(
-                                        "ENC_PTS_OFFSET",
-                                        "ptsNs=$ptsNs sysNs=$sysNs deltaNs=${sysNs - ptsNs}",
-                                        connId
-                                    )
-                                }
-                                val frameTsUs = AirPlayPacketFramer.q3232(ptsNs)
+                                // AirPlay stream clock: microseconds since boot - what the
+                                // mirroring receivers convert as presentation time.
+                                val frameTsUs = SystemClock.elapsedRealtime() * 1000
                                 val nals = AirPlayPacketFramer.splitAnnexBNals(accessUnit)
 
                                 // Fallback if csd-0/csd-1 were not emitted on INFO_OUTPUT_FORMAT_CHANGED.
