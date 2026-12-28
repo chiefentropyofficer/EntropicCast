@@ -5,7 +5,6 @@ import android.graphics.Paint
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.os.Bundle
 import android.os.SystemClock
 import android.view.Surface
 import com.entropic.cast.capture.ScreenCaptureEngine
@@ -58,10 +57,6 @@ class AirPlayUdpStreamer(
     /** One-shot MediaProjection consent for real-screen mirroring; null = test pattern. */
     @Volatile private var capturePermission: ScreenCapturePermission? = null
 
-    /** Debounced orientation-switch resync timestamp (0 = none pending). */
-    @Volatile private var pendingResizeSyncAtMs = 0L
-    @Volatile private var pendingResizeContent = ""
-
     // Transmission telemetry (fields so the packet sender can account for them)
     private var totalPacketsSent = 0L
     private var totalBytesSent = 0L
@@ -112,8 +107,6 @@ class AirPlayUdpStreamer(
         val height = 720
         val fps = 30
         val targetBitrate = 4_000_000
-        pendingResizeSyncAtMs = 0L
-        pendingResizeContent = ""
 
         var socket: DatagramSocket? = null
         var codec: MediaCodec? = null
@@ -156,8 +149,8 @@ class AirPlayUdpStreamer(
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                 setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
                 if (useRealScreen) {
                     // D11 (Spec v7 Phase 3A): let the encoder refine a still picture after rotation/idle.
@@ -183,11 +176,6 @@ class AirPlayUdpStreamer(
                     densityDpi = dpi,
                     targetSurface = inputSurface,
                     connId = connId,
-                    onResize = { newW, newH ->
-                        // Debounce rapid/duplicate resize callbacks; resync once rotation settles.
-                        pendingResizeContent = "${newW}x${newH}"
-                        pendingResizeSyncAtMs = SystemClock.elapsedRealtime() + 350L
-                    },
                     onRevoked = {
                         stopReason = "capture_revoked"
                         isStreaming.set(false)
@@ -215,26 +203,7 @@ class AirPlayUdpStreamer(
             // loop so continuous 60 fps output cannot starve them; stays on this thread so
             // TCP records never interleave.
             fun emitHeartbeatAndStatsIfDue() {
-                val resizeAt = pendingResizeSyncAtMs
                 val beatNowMs = SystemClock.elapsedRealtime()
-                if (resizeAt > 0L && beatNowMs >= resizeAt) {
-                    pendingResizeSyncAtMs = 0L
-                    val content = pendingResizeContent
-                    runCatching {
-                        val params = Bundle().apply {
-                            putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, targetBitrate)
-                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                        }
-                        codec?.setParameters(params)
-                        SessionTimeline.state(
-                            "ENC_RESYNC",
-                            "content=$content bitrate=$targetBitrate syncFrame=1",
-                            connId
-                        )
-                    }.onFailure { t ->
-                        SessionTimeline.err("ENC_RESYNC", "Failed to resync encoder after resize ($content)", t, connId)
-                    }
-                }
                 if (beatNowMs - lastHeartbeatMs >= 1000) {
                     lastHeartbeatMs = beatNowMs
                     val wStart = SystemClock.elapsedRealtime()
