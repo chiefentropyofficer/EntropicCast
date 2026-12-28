@@ -160,6 +160,8 @@ class AirPlayUdpStreamer(
                 if (useRealScreen) {
                     // D11 (Spec v7 Phase 3A): let the encoder refine a still picture after rotation/idle.
                     setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                    // D13 (Spec v7 Phase 3C): cap frames entering the encoder at 30 fps.
+                    setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                 }
             }
 
