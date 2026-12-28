@@ -18,6 +18,9 @@ import kotlin.concurrent.thread
 object AirPlayPorts {
     const val CONTROL = 42030
     const val TIMING = 42031
+
+    /** Classic mirroring: the receiver NTP-polls the sender on this UDP port (spec 8.3). */
+    const val MIRROR_TIMING = 7010
 }
 
 /**
@@ -32,6 +35,10 @@ object AirPlayPorts {
  * against the ring of the last 8 values the receiver sent), with our receive
  * time at 16 and transmit time at 24. Classic receivers send 48/64-byte NTP v4
  * requests; a 64-byte request carries 16 extension bytes that are echoed back.
+ * Classic MIRRORING (spec 8.3) is the odd one out: the receiver polls the sender's
+ * UDP 7010 with a SHORT 32-byte NTP v4 client packet (flags 0x23, transmit at
+ * 24-31); that short form gets the same 48-byte v4 server reply, origin = their
+ * transmit.
  * The clock epoch is arbitrary: receivers self-calibrate against the first
  * reply. The 3 s poll doubles as a liveness check - with zero valid replies the
  * receiver never calibrates and tears the session down.
@@ -176,25 +183,40 @@ class AirPlayTimingResponder(
             putBe64(r, 24, xmitQ)                    // our transmit time (t3)
             return r
         }
+        // Classic MIRRORING NTP (spec 8.3): short 32-byte v4 client poll against our 7010.
+        if (length == RAOP_LEN && isNtpV4Client(request)) {
+            return buildNtpReply(request, transmitOffset = 24, recvQ, xmitQ)
+        }
         // Classic NTP v4 (AppleTV3,2 lineage): 48 bytes, or 64 with extension.
         if (length >= NTP_CLASSIC_LEN) {
-            val replyLen = if (length >= NTP_EXT_LEN) NTP_EXT_LEN else NTP_CLASSIC_LEN
-            val r = ByteArray(replyLen)
-            r[0] = 0x24.toByte()   // LI=0, VN=4, mode=4 (server)
-            r[1] = 0x01.toByte()   // stratum: primary
-            r[2] = 0x02.toByte()   // poll interval (3 s)
-            r[3] = 0x00.toByte()   // precision
-            r[12] = 0x41.toByte(); r[13] = 0x49.toByte()   // reference ID: AIRP
-            r[14] = 0x52.toByte(); r[15] = 0x50.toByte()
-            System.arraycopy(request, 40, r, 24, 8)   // origin: their transmit timestamp
-            putBe64(r, 32, recvQ)                     // our receive time
-            putBe64(r, 40, xmitQ)                     // our transmit timestamp
-            if (replyLen == NTP_EXT_LEN) {
-                System.arraycopy(request, 48, r, 48, 16)   // extension echo, verbatim
-            }
-            return r
+            return buildNtpReply(request, transmitOffset = 40, recvQ, xmitQ)
         }
         return null
+    }
+
+    /** Flags byte says NTP v4, mode 3 (client) - the form receivers poll us with. */
+    private fun isNtpV4Client(request: ByteArray): Boolean {
+        val flags = u8(request[0])
+        return (flags and 0x07) == 3 && ((flags shr 3) and 0x07) == 4
+    }
+
+    /** 48/64-byte NTP v4 server reply, origin = their transmit at [transmitOffset]. */
+    private fun buildNtpReply(request: ByteArray, transmitOffset: Int, recvQ: Long, xmitQ: Long): ByteArray {
+        val replyLen = if (request.size >= NTP_EXT_LEN) NTP_EXT_LEN else NTP_CLASSIC_LEN
+        val r = ByteArray(replyLen)
+        r[0] = 0x24.toByte()   // LI=0, VN=4, mode=4 (server)
+        r[1] = 0x01.toByte()   // stratum: primary
+        r[2] = 0x02.toByte()   // poll interval (3 s)
+        r[3] = 0x00.toByte()   // precision
+        r[12] = 0x41.toByte(); r[13] = 0x49.toByte()   // reference ID: AIRP
+        r[14] = 0x52.toByte(); r[15] = 0x50.toByte()
+        System.arraycopy(request, transmitOffset, r, 24, 8)   // origin: their transmit
+        putBe64(r, 32, recvQ)                     // our receive time
+        putBe64(r, 40, xmitQ)                     // our transmit timestamp
+        if (replyLen == NTP_EXT_LEN) {
+            System.arraycopy(request, 48, r, 48, 16)   // extension echo, verbatim
+        }
+        return r
     }
 
     private fun logPacket(role: String, n: Int, pkt: DatagramPacket, req: ByteArray, reply: ByteArray?) {
