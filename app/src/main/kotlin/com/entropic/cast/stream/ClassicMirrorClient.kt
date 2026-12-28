@@ -1,0 +1,195 @@
+package com.entropic.cast.stream
+
+import com.entropic.cast.model.ProbeLevel
+import com.entropic.cast.model.ProbeLogEntry
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Classic AirPlay screen-mirroring link (AppleTV3,2 lineage, "Airplay/220.68"
+ * receivers such as the Andowl dongle).
+ *
+ * Verified against the openairplay spec, screen mirroring chapter: mirroring
+ * does NOT use the standard AirPlay RTSP service. The sender connects to the
+ * receiver's hard-coded TCP port 7100, issues GET /stream.xml (display
+ * plist) and POST /stream with a binary-property-list body describing the
+ * stream; immediately after the POST /stream response the SAME connection is
+ * no longer HTTP - it becomes the raw 128-byte-header video stream (type 1
+ * codec data, type 0 frames, type 2 heartbeats; see AirPlayUdpStreamer).
+ * As soon as the receiver has the /stream request, it starts polling the
+ * sender's master clock with NTP on UDP 7010 (see AirPlayTimingResponder,
+ * which must be listening there before [start] is called).
+ *
+ * FairPlay: param1/param2 (encrypted AES key + IV) are optional per the spec;
+ * this sender omits them, matching receivers that accept unencrypted
+ * mirroring (the dongle answered a plain Transport-header SETUP, and its
+ * RAOP advertises encryption type 0 = none).
+ */
+class ClassicMirrorClient(
+    private val onLog: (ProbeLogEntry) -> Unit
+) {
+
+    /** A live mirroring link: the TCP connection plus its output stream. */
+    data class MirrorLink(val socket: Socket, val out: OutputStream)
+
+    /**
+     * Opens the mirroring link: TCP connect, GET /stream.xml (tolerated if
+     * silent - the display size is already known from the RTSP handshake),
+     * then POST /stream with the binary plist body. Returns null on failure;
+     * every step is logged under AIRMIRROR so a field run shows exactly how
+     * far the receiver let us get.
+     */
+    fun start(host: String, port: Int = MIRROR_PORT): MirrorLink? {
+        val sock = Socket()
+        try {
+            sock.tcpNoDelay = true
+            sock.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            sock.soTimeout = READ_TIMEOUT_MS
+
+            sock.getOutputStream().write(buildGetStreamXmlRequest(host, port))
+            sock.getOutputStream().flush()
+            val xmlStatus = readResponseHead(sock.getInputStream())
+            log(
+                ProbeLevel.OK, "AIRMIRROR",
+                "GET /stream.xml on $host:$port -> ${xmlStatus ?: "no reply (tolerated)"}"
+            )
+
+            val body = buildStreamPlist(deviceIdLong(), newSessionId(), LATENCY_MS)
+            sock.getOutputStream().write(buildPostStreamRequest(host, port, deviceIdHex, body))
+            sock.getOutputStream().flush()
+            val postStatus = readResponseHead(sock.getInputStream())
+            log(
+                ProbeLevel.OK, "AIRMIRROR",
+                "POST /stream (${body.size}B plist) -> ${postStatus ?: "no reply (tolerated)"} - mirroring link live"
+            )
+
+            sock.soTimeout = 0
+            return MirrorLink(sock, sock.getOutputStream())
+        } catch (t: Throwable) {
+            runCatching { sock.close() }
+            log(ProbeLevel.FAIL, "AIRMIRROR", "Mirroring link to $host:$port failed: ${t.message}")
+            return null
+        }
+    }
+
+    /** Closes the link (idempotent, any thread). */
+    fun stop(link: MirrorLink?) {
+        runCatching { link?.socket?.close() }
+    }
+
+    // ------------------------------------------------------- request builders
+
+    /** GET /stream.xml request bytes (spec example shows only Content-Length). */
+    internal fun buildGetStreamXmlRequest(host: String, port: Int): ByteArray =
+        ("GET /stream.xml HTTP/1.1\r\n" +
+            "Host: $host:$port\r\n" +
+            "Content-Length: 0\r\n" +
+            "\r\n").toByteArray(Charsets.US_ASCII)
+
+    /** POST /stream request: headers + binary plist body, exactly [plist] appended. */
+    internal fun buildPostStreamRequest(host: String, port: Int, deviceId: String, plist: ByteArray): ByteArray {
+        val head = ("POST /stream HTTP/1.1\r\n" +
+            "Host: $host:$port\r\n" +
+            "User-Agent: $USER_AGENT\r\n" +
+            "X-Apple-Device-ID: 0x$deviceId\r\n" +
+            "Content-Length: ${plist.size}\r\n" +
+            "\r\n").toByteArray(Charsets.US_ASCII)
+        val out = ByteArrayOutputStream(head.size + plist.size)
+        out.write(head)
+        out.write(plist)
+        return out.toByteArray()
+    }
+
+    /**
+     * POST /stream body: binary plist with the stream description fields from
+     * the spec example (deviceID, sessionID, version, latencyMs, fpsInfo,
+     * timestampInfo), minus the optional FairPlay param1/param2.
+     */
+    internal fun buildStreamPlist(deviceId: Long, sessionId: Long, latencyMs: Int): ByteArray {
+        fun named(names: List<String>) =
+            BinaryPlist.Value.Arr(names.map { BinaryPlist.Value.Dict(listOf("name" to BinaryPlist.Value.Str(it))) })
+        return BinaryPlist.build(
+            BinaryPlist.dict(
+                "deviceID" to BinaryPlist.Value.Num(deviceId),
+                "fpsInfo" to named(FPS_INFO_NAMES),
+                "latencyMs" to BinaryPlist.Value.Num(latencyMs.toLong()),
+                "sessionID" to BinaryPlist.Value.Num(sessionId),
+                "timestampInfo" to named(TIMESTAMP_INFO_NAMES),
+                "version" to BinaryPlist.Value.Str(USER_AGENT_VERSION)
+            )
+        )
+    }
+
+    /**
+     * Reads the response head (up to the blank line) within the socket's
+     * soTimeout; returns the status line, or null when the receiver stayed
+     * silent (tolerated: the connection becomes the video stream next).
+     */
+    private fun readResponseHead(input: InputStream): String? {
+        return try {
+            val head = ByteArrayOutputStream()
+            val b = ByteArray(1)
+            var read = 0
+            while (read < 1024) {
+                val n = input.read(b)
+                if (n < 0) break
+                head.write(b, 0, n)
+                read++
+                val s = head.toString("ISO-8859-1")
+                if (s.endsWith("\r\n\r\n")) break
+            }
+            val text = head.toString("ISO-8859-1")
+            text.lineSequence().firstOrNull { it.isNotBlank() }?.takeIf { read > 0 }
+        } catch (t: Throwable) {
+            null // timeout or reset before any status line: tolerated, logged by caller
+        }
+    }
+
+    private fun log(level: ProbeLevel, tag: String, message: String) {
+        onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
+    }
+
+    companion object {
+        /** Mirroring data port, hard-coded by design in the classic protocol. */
+        const val MIRROR_PORT = 7100
+
+        private const val CONNECT_TIMEOUT_MS = 4000
+        private const val READ_TIMEOUT_MS = 1200
+        private const val LATENCY_MS = 90
+        private const val USER_AGENT_VERSION = "220.68"
+        private const val USER_AGENT = "AirPlay/$USER_AGENT_VERSION"
+
+        /** fpsInfo names, verbatim from the spec's captured iPad request. */
+        internal val FPS_INFO_NAMES = listOf("SubS", "B4En", "EnDp", "IdEn", "IdDp", "EQDp", "QueF", "Sent")
+
+        /** timestampInfo names, verbatim from the spec's captured iPad request. */
+        internal val TIMESTAMP_INFO_NAMES =
+            listOf("SubSu", "BePxT", "AfPxT", "BefEn", "EmEnc", "QueFr", "SndFr")
+
+        /**
+         * Sender device ID: a stable locally-administered unicast MAC (first
+         * byte 0x02), generated once per app run - a sender identifier, not a
+         * secret. Published as 12 lowercase hex chars / an unsigned 48-bit int.
+         */
+        internal val deviceIdHex: String by lazy {
+            val rnd = SecureRandom()
+            val mac = ByteArray(6)
+            rnd.nextBytes(mac)
+            mac[0] = 0x02 // locally administered, unicast
+            mac.joinToString("") { "%02x".format(it) }
+        }
+
+        internal fun deviceIdLong(): Long =
+            deviceIdHex.chunked(2).fold(0L) { acc, h -> (acc shl 8) or h.toLong(16) }
+
+        private val sessionCounter = AtomicLong(System.currentTimeMillis() / 1000L)
+
+        /** Session id: negative, int32-sized, like the spec example (-808788724). */
+        internal fun newSessionId(): Long = -(sessionCounter.incrementAndGet() and 0x7FFFFFFFL)
+    }
+}

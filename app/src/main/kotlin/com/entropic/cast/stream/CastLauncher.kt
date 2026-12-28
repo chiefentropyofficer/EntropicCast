@@ -38,8 +38,11 @@ class CastLauncher(
 
     private fun startAirPlay(host: String) {
         val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return
+        val mirrorClient = ClassicMirrorClient(onProbeLog)
         Thread {
-            var responder: AirPlayTimingResponder? = null
+            var responder: AirPlayTimingResponder? = null      // 42031/42030 (SETUP-advertised)
+            var mirrorNtp: AirPlayTimingResponder? = null      // 7010 (classic mirroring clock)
+            var mirror: ClassicMirrorClient.MirrorLink? = null
             try {
                 Thread.sleep(400) // let the previous mode's encoder finish releasing
                 if (!ticket.stillValid) return@Thread
@@ -51,18 +54,45 @@ class CastLauncher(
                     handler.abandon(ticket, "timing/control ports unavailable")
                     return@Thread
                 }
+                // Classic mirroring: the receiver NTP-polls our 7010 as soon as it
+                // has the POST /stream request (openairplay spec 8.3) - so the
+                // mirror clock is up before any connection to the receiver.
+                val mn = AirPlayTimingResponder(
+                    timingPort = AirPlayPorts.MIRROR_TIMING, controlPort = null, onLog = onProbeLog
+                )
+                mirrorNtp = mn
+                if (!mn.start()) {
+                    r.stop()
+                    handler.abandon(ticket, "mirror NTP port ${AirPlayPorts.MIRROR_TIMING} unavailable")
+                    return@Thread
+                }
                 val res = rtspClient.executeRtspHandshake(host, 7000)
                 onMasterLog("AIRPLAY_RTSP", res.summary)
                 if (!(res.success && res.serverUdpPort > 0)) {
-                    r.stop() // handshake failed: never leave advertised ports bound
+                    r.stop(); mn.stop() // handshake failed: never leave advertised ports bound
                     handler.abandon(ticket, "RTSP handshake failed")
                     return@Thread
                 }
-                val session = AirPlaySession(handler, rtspClient, udpStreamer, r)
-                if (!handler.activate(ticket, session)) { r.stop(); return@Thread } // superseded: start nothing
-                session.start(host, res.serverUdpPort)
+                // Classic mirroring video link (openairplay spec 8.1): TCP 7100,
+                // GET /stream.xml then POST /stream; after that the same
+                // connection becomes the raw 128-byte-header video stream.
+                val link = mirrorClient.start(host)
+                if (link == null) {
+                    r.stop(); mn.stop()
+                    handler.abandon(ticket, "classic mirroring link (7100) failed")
+                    return@Thread
+                }
+                mirror = link
+                val session = AirPlaySession(handler, rtspClient, udpStreamer, r, mn, mirrorClient, link)
+                if (!handler.activate(ticket, session)) { // superseded: start nothing
+                    mirrorClient.stop(link); r.stop(); mn.stop()
+                    return@Thread
+                }
+                session.start(host)
             } catch (t: Throwable) {
+                mirrorClient.stop(mirror)
                 responder?.stop()
+                mirrorNtp?.stop()
                 handler.abandon(ticket, "AirPlay start error: ${t.message}")
             }
         }.start()
@@ -113,14 +143,17 @@ private class AirPlaySession(
     private val handler: CastStreamHandler,
     private val rtsp: AirPlayRtspClient,
     private val udp: AirPlayUdpStreamer,
-    private val responder: AirPlayTimingResponder
+    private val responder: AirPlayTimingResponder,
+    private val mirrorNtp: AirPlayTimingResponder,
+    private val mirrorClient: ClassicMirrorClient,
+    private val mirror: ClassicMirrorClient.MirrorLink
 ) : CastStreamHandler.ManagedStream {
     override val mode = CastStreamHandler.Mode.AIRPLAY
     private val killed = AtomicBoolean(false)
 
-    fun start(host: String, port: Int) {
+    fun start(host: String) {
         if (killed.get()) return // stop() already ran before start(): never come alive
-        udp.startStreaming(host, port)
+        udp.startStreaming(host, ClassicMirrorClient.MIRROR_PORT, mirror)
         Thread {
             while (udp.isRunning() && rtsp.isConnected() && !killed.get()) {
                 Thread.sleep(3000)
@@ -138,6 +171,8 @@ private class AirPlaySession(
         udp.stopStreaming()
         rtsp.disconnect()
         responder.stop() // release the advertised timing/control ports with the session
+        mirrorNtp.stop() // release the classic mirroring clock port
+        mirrorClient.stop(mirror) // cut the 7100 video link
     }
 
     override fun isAlive() = udp.isRunning() || rtsp.isConnected()
@@ -151,6 +186,16 @@ private class DlnaSession(
 ) : CastStreamHandler.ManagedStream {
     private val killed = AtomicBoolean(false)
 
+    /**
+     * The server bind is async (startServer + settle sleep inside
+     * pushDlnaTestCast), so a plain isAlive() reports false for the first few
+     * hundred milliseconds of a perfectly healthy cast - the handler's prune
+     * query then logged "ended on its own", dropped the session from the
+     * registry, and left the cast running but unstoppable. Alive until the
+     * deadline unless explicitly killed.
+     */
+    private val startDeadlineMs = System.currentTimeMillis() + START_GRACE_MS
+
     fun start(modeKey: String, onDone: (Boolean, String) -> Unit) {
         if (killed.get()) return // stop() already ran before start(): never come alive
         server.pushDlnaTestCast(targetHost, mode = modeKey, onDone = onDone)
@@ -162,7 +207,12 @@ private class DlnaSession(
         server.sendDlnaStop(targetHost) // cut the receiver side too, not just our HTTP server
     }
 
-    override fun isAlive() = server.isRunning()
+    override fun isAlive(): Boolean =
+        !killed.get() && (server.isRunning() || System.currentTimeMillis() < startDeadlineMs)
+
+    companion object {
+        private const val START_GRACE_MS = 5000L
+    }
 }
 
 /** Audit run: occupies the same exclusivity domain because its steps cast too. */

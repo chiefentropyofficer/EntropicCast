@@ -13,6 +13,7 @@ import android.view.Surface
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -35,7 +36,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - Type 1 = codec data (avcC record with SPS/PPS), sent before any video.
  * - Type 2 = heartbeat, sent every second; receivers reset the session
  *   after ~15 s without one.
- * - Direct transmission to the negotiated server UDP video port.
+ * - Direct transmission to the negotiated server UDP video port, or - for the
+ *   classic mirroring dialect (AppleTV3,2 / Airplay/220.68 receivers) - to the
+ *   TCP link opened by ClassicMirrorClient on port 7100, where the same
+ *   128-byte-header records are written as one continuous stream.
  * - Hardware acceleration via MediaCodec (720p @ 30 FPS).
  * - Emits detailed 1-second transmission telemetry (FPS, bitrate, packet loss, drops).
  */
@@ -49,6 +53,9 @@ class AirPlayUdpStreamer(
     @Volatile private var targetHost: String = ""
     @Volatile private var targetPort: Int = 0
 
+    /** Classic mirroring TCP link (port 7100); null = the UDP path. */
+    @Volatile private var mirrorLink: ClassicMirrorClient.MirrorLink? = null
+
     // Transmission telemetry (fields so the packet sender can account for them)
     private var totalPacketsSent = 0L
     private var totalBytesSent = 0L
@@ -60,13 +67,14 @@ class AirPlayUdpStreamer(
 
     fun isRunning(): Boolean = isStreaming.get()
 
-    fun startStreaming(host: String, port: Int) {
+    fun startStreaming(host: String, port: Int, mirror: ClassicMirrorClient.MirrorLink? = null) {
         if (isStreaming.getAndSet(true)) {
             log(ProbeLevel.WARN, "AIRPLAY_UDP", "Streamer is already running")
             return
         }
         targetHost = host
         targetPort = port
+        mirrorLink = mirror
 
         executor.execute {
             runStreamingLoop(host, port)
@@ -97,13 +105,23 @@ class AirPlayUdpStreamer(
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
 
+        // Classic mirroring rides the TCP link; the UDP path keeps its own socket.
+        val mirror = mirrorLink
+        var out: OutputStream? = null
+        var targetAddr: InetAddress? = null
+
         var avcCSent = false
         var lastHeartbeatMs = 0L
 
         try {
-            socket = DatagramSocket()
-            socket.sendBufferSize = 512 * 1024
-            val targetAddr = InetAddress.getByName(host)
+            if (mirror != null) {
+                out = mirror.out
+                log(ProbeLevel.OK, "AIRPLAY_UDP", "Mirroring TCP stream -> $host:$port (classic 7100 link)")
+            } else {
+                socket = DatagramSocket()
+                socket.sendBufferSize = 512 * 1024
+                targetAddr = InetAddress.getByName(host)
+            }
 
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -119,7 +137,7 @@ class AirPlayUdpStreamer(
             inputSurface = codec.createInputSurface()
             codec.start()
 
-            log(ProbeLevel.OK, "AIRPLAY_UDP", "Hardware encoder active. Streaming AirPlay mirroring packets -> $host:$port")
+            log(ProbeLevel.OK, "AIRPLAY_UDP", "Hardware encoder active. Streaming ${if (mirror != null) "classic mirroring packets (TCP)" else "AirPlay mirroring packets (UDP)"} -> $host:$port")
 
             val bufferInfo = MediaCodec.BufferInfo()
             var localSeq = 0L
@@ -163,7 +181,7 @@ class AirPlayUdpStreamer(
                             if (!avcCSent && isKey) {
                                 val sps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
                                 val pps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }
-                                if (sps != null && pps != null && sendAirPlayPacket(socket, targetAddr, port, buildAvcC(sps, pps), PAYLOAD_TYPE_CODEC_DATA, frameTsUs)) {
+                                if (sps != null && pps != null && sendAirPlayPacket(socket, targetAddr, port, out, buildAvcC(sps, pps), PAYLOAD_TYPE_CODEC_DATA, frameTsUs)) {
                                     avcCSent = true
                                     log(ProbeLevel.OK, "AIRPLAY_UDP", "Sent codec data packet (type 1, avcC: ${sps.size}B SPS + ${pps.size}B PPS)")
                                 }
@@ -171,7 +189,7 @@ class AirPlayUdpStreamer(
 
                             // Video (type 0): one packet per access unit; payload is the
                             // access unit in length-prefixed (AVCC) NAL form, not Annex-B.
-                            if (lengthPrefixNals(nals).let { it.isNotEmpty() && sendAirPlayPacket(socket, targetAddr, port, it, PAYLOAD_TYPE_VIDEO, frameTsUs) }) {
+                            if (lengthPrefixNals(nals).let { it.isNotEmpty() && sendAirPlayPacket(socket, targetAddr, port, out, it, PAYLOAD_TYPE_VIDEO, frameTsUs) }) {
                                 videoFramesSent++
                             }
                         }
@@ -186,7 +204,7 @@ class AirPlayUdpStreamer(
                 val beatNowMs = SystemClock.elapsedRealtime()
                 if (beatNowMs - lastHeartbeatMs >= 1000) {
                     lastHeartbeatMs = beatNowMs
-                    sendAirPlayPacket(socket, targetAddr, port, ByteArray(0), PAYLOAD_TYPE_HEARTBEAT, beatNowMs * 1000)
+                    sendAirPlayPacket(socket, targetAddr, port, out, ByteArray(0), PAYLOAD_TYPE_HEARTBEAT, beatNowMs * 1000)
                 }
 
                 // Telemetry: Every 1 second
@@ -229,19 +247,29 @@ class AirPlayUdpStreamer(
     /**
      * Sends one AirPlay mirroring packet: a 128-byte header (fields little-endian
      * per the AirPlay spec and RPiPlay/UxPlay receivers) followed by the payload.
+     * Over TCP there is no datagram size limit; a broken link throws so the
+     * streaming loop tears down through its error path.
      */
-    private fun sendAirPlayPacket(socket: DatagramSocket, addr: InetAddress, port: Int, payload: ByteArray, type: Int, tsUs: Long): Boolean {
+    private fun sendAirPlayPacket(socket: DatagramSocket?, addr: InetAddress?, port: Int, out: OutputStream?, payload: ByteArray, type: Int, tsUs: Long): Boolean {
         val pkt = ByteArray(HEADER_SIZE + payload.size)
-        if (pkt.size > MAX_DATAGRAM_BYTES) {
-            droppedPackets++
-            log(ProbeLevel.WARN, "AIRPLAY_UDP", "Access unit of ${payload.size}B exceeds the ${MAX_DATAGRAM_BYTES}B UDP limit - packet dropped (lower the bitrate or shorten the GOP)")
-            return false
-        }
         writeLeInt(pkt, 0, payload.size)   // bytes 0-3: payload size
         writeLeShort(pkt, 4, type)          // bytes 4-5: payload type
         writeLeShort(pkt, 6, if (type == PAYLOAD_TYPE_HEARTBEAT) 0x1e else 6) // bytes 6-7: option
         for (i in 0 until 7) pkt[8 + i] = ((tsUs shr (8 * i)) and 0xFF).toByte() // bytes 8-15: 64-bit LE timestamp
         if (payload.isNotEmpty()) System.arraycopy(payload, 0, pkt, HEADER_SIZE, payload.size)
+        if (out != null) {
+            out.write(pkt)   // classic mirroring: same record framing, TCP transport
+            out.flush()
+            totalPacketsSent++
+            totalBytesSent += pkt.size
+            return true
+        }
+        if (socket == null || addr == null) return false
+        if (pkt.size > MAX_DATAGRAM_BYTES) {
+            droppedPackets++
+            log(ProbeLevel.WARN, "AIRPLAY_UDP", "Access unit of ${payload.size}B exceeds the ${MAX_DATAGRAM_BYTES}B UDP limit - packet dropped (lower the bitrate or shorten the GOP)")
+            return false
+        }
         return try {
             socket.send(DatagramPacket(pkt, pkt.size, addr, port))
             totalPacketsSent++
@@ -363,7 +391,10 @@ class AirPlayUdpStreamer(
 
         paint.color = Color.parseColor("#10B981")
         paint.textSize = 28f
-        canvas.drawText("1280x720 @ 30 FPS | HW: c2.qti.avc.encoder | RTP UDP Port: $targetPort", 70f, 400f, paint)
+        canvas.drawText(
+            if (mirrorLink != null) "1280x720 @ 30 FPS | HW: c2.qti.avc.encoder | TCP 7100 CLASSIC MIRROR"
+            else "1280x720 @ 30 FPS | HW: c2.qti.avc.encoder | UDP Port: $targetPort", 70f, 400f, paint
+        )
     }
 
     private fun log(level: ProbeLevel, tag: String, message: String) {

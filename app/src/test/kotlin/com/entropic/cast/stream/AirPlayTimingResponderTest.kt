@@ -104,7 +104,34 @@ fun main() {
     check("32-byte datagram without D2 marker ignored",
         responder.buildReply(ByteArray(32), 32, recvQ, xmitQ) == null)
 
-    // --------------------- 5. Ring compatibility (UxPlay 8-slot validator simulation)
+    // ---------------- 5. Classic mirroring NTP (short 32-byte v4 client poll)
+    // openairplay spec 8.3: the receiver NTP-polls the sender's UDP 7010 with a
+    // 32-byte v4 client packet; the reply is the 48-byte v4 server form, origin
+    // = their transmit (the spec's own reply example carries flags 0x24, AIRP).
+    val m32 = ByteArray(32)
+    m32[0] = 0x23.toByte() // LI=0, VN=4, mode=3 (client)
+    be64(m32, 24, 0x1C4C8AC5DB5L) // their transmit timestamp (spec example bytes)
+    val mreply = responder.buildReply(m32, 32, recvQ, xmitQ)
+    check("Mirroring 32B NTP poll answered", mreply != null)
+    if (mreply != null) {
+        check("Mirroring reply is 48 bytes", mreply.size == 48, "got ${mreply.size}")
+        check("Mirroring flags 0x24 (v4 server)", mreply[0] == 0x24.toByte())
+        check("Mirroring stratum 1 + AIRP",
+            mreply[1] == 0x01.toByte() && String(mreply, 12, 4, Charsets.US_ASCII) == "AIRP")
+        check("Mirroring origin at 24 = short-form transmit at 24",
+            bytesEq(mreply.copyOfRange(24, 32), m32.copyOfRange(24, 32)))
+        check("Mirroring receive at 32, transmit at 40",
+            readBe64(mreply, 32) == recvQ && readBe64(mreply, 40) == xmitQ)
+    }
+    val mBadMode = ByteArray(32)
+    mBadMode[0] = 0x22.toByte() // VN=4 but mode 2 - not a client poll
+    check("32-byte datagram with wrong mode ignored",
+        responder.buildReply(mBadMode, 32, recvQ, xmitQ) == null)
+    val raopAgain = responder.buildReply(req, req.size, recvQ, xmitQ)
+    check("RAOP 80 D2 form keeps priority (80 D3 reply)",
+        raopAgain != null && raopAgain.size == 32 && raopAgain[1] == 0xD3.toByte())
+
+    // --------------------- 6. Ring compatibility (UxPlay 8-slot validator simulation)
     var ringOk = true
     val xmits = HashSet<Long>()
     for (i in 1..8) {
@@ -129,7 +156,7 @@ fun main() {
     }
     check("Burst of 8 identical recv stamps yields strictly distinct transmits", burstDistinct)
 
-    // ---------------------------------------------------------- 6. Q32.32 conversion
+    // ---------------------------------------------------------- 7. Q32.32 conversion
     check("q3232(0) == 0", AirPlayTimingResponder.q3232(0L) == 0L)
     check("q3232(500ms) == 0x80000000 fraction", AirPlayTimingResponder.q3232(500_000_000L) == 0x80000000L)
     check("q3232(1.5s) == 1s + half fraction",

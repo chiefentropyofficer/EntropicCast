@@ -92,11 +92,12 @@ class TestStreamServer(
 
     fun pushDlnaTestCast(targetHost: String, targetPort: Int = 60099, mode: String = "hls", onDone: (Boolean, String) -> Unit) {
         executor.execute {
-            val phoneIp = getLocalIpAddress()
+            val phoneIp = getLocalIpAddressForTarget(targetHost)
             if (phoneIp.isBlank()) {
                 log(ProbeLevel.FAIL, "DLNA_CAST", "Could not determine local phone IP on Wi-Fi link")
                 onDone(false, "No local IP"); return@execute
             }
+            log(ProbeLevel.INFO, "DLNA_CAST", "URL host $phoneIp picked for target subnet $targetHost")
             if (!running.get()) { startServer(localPort); Thread.sleep(200) }
             if (mode == "hls" && !hlsActive.get()) startHlsEncoder()
             // Wait for the live-start window before pointing the renderer at us:
@@ -500,6 +501,50 @@ class TestStreamServer(
             }
             ""
         }.getOrDefault("")
+    }
+
+    /**
+     * The local IPv4 the receiver can actually route back to: prefer an
+     * address that shares the target's subnet. On P2P links the phone carries
+     * two IPv4s (internet-facing + dongle link) and plain enumeration picks
+     * the internet one (field log: URLs pointed at 10.3.26.30 while the dongle
+     * lived on 192.168.203.x - it never fetched anything). Interface prefix
+     * length is used when sane; P2P /32 and unknown (-1) fall back to /24.
+     */
+    internal fun getLocalIpAddressForTarget(targetHost: String): String {
+        return runCatching {
+            val target = java.net.InetAddress.getByName(targetHost).address
+            if (target.size != 4) return@runCatching getLocalIpAddress()
+            var fallback: String? = null
+            val interfaces = NetworkInterface.getNetworkInterfaces().toList()
+            for (intf in interfaces) {
+                if (intf.isLoopback || !intf.isUp) continue
+                for (ia in intf.interfaceAddresses) {
+                    val a = ia.address ?: continue
+                    if (a !is java.net.Inet4Address || a.isLoopbackAddress) continue
+                    val host = a.hostAddress ?: continue
+                    if (!host.startsWith("192.168.") && !host.startsWith("10.") && !host.startsWith("172.")) continue
+                    if (fallback == null) fallback = host
+                    val rawPrefix = ia.networkPrefixLength.toInt()
+                    val prefix = if (rawPrefix in 1..30) rawPrefix else 24
+                    if (sameSubnet(a.address, target, prefix)) return@runCatching host
+                }
+            }
+            fallback ?: ""
+        }.getOrDefault("")
+    }
+
+    /** True when two 4-byte addresses share the first [prefix] bits. */
+    internal fun sameSubnet(a: ByteArray, b: ByteArray, prefix: Int): Boolean {
+        if (a.size != 4 || b.size != 4 || prefix !in 1..32) return false
+        val full = prefix / 8
+        for (i in 0 until full) if (a[i] != b[i]) return false
+        val rem = prefix % 8
+        if (rem > 0) {
+            val mask = (-1 shl (8 - rem)) and 0xFF
+            if ((a[full].toInt() and mask) != (b[full].toInt() and mask)) return false
+        }
+        return true
     }
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
