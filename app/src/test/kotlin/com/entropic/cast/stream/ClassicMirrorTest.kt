@@ -129,19 +129,25 @@ fun main() {
     check("Plist root is a dict with the 6 spec fields",
         root != null && root.size == 6, "got ${root?.keys}")
     if (root != null) {
-        check("deviceID round-trips as 48-bit integer", root["deviceID"] == deviceId, "got ${root['"'"'deviceID'"'"']}")
-        check("sessionID round-trips as negative int", root["sessionID"] == sessionId, "got ${root['"'"'sessionID'"'"']}")
-        check("latencyMs is 90", root["latencyMs"] == 90L, "got ${root['"'"'latencyMs'"'"']}")
-        check("version is 220.68", root["version"] == "220.68", "got ${root['"'"'version'"'"']}")
+        // Values hoisted into locals: detail strings then carry plain $x templates,
+        // never a double-quoted map access nested inside a string template.
+        val devId = root["deviceID"]
+        val sesId = root["sessionID"]
+        val latMs = root["latencyMs"]
+        val ver = root["version"]
+        check("deviceID round-trips as 48-bit integer", devId == deviceId, "got $devId")
+        check("sessionID round-trips as negative int", sesId == sessionId, "got $sesId")
+        check("latencyMs is 90", latMs == 90L, "got $latMs")
+        check("version is 220.68", ver == "220.68", "got $ver")
         val fps = root["fpsInfo"] as? List<*>
+        val fpsNames = fps?.map { (it as Map<*, *>)['"'"'name'"'"'] }
         check("fpsInfo has the spec's 8 named entries",
-            fps != null && fps.size == 8 &&
-                fps.map { (it as Map<*, *>)['"'"'name'"'"'] } == ClassicMirrorClient.FPS_INFO_NAMES,
+            fps != null && fps.size == 8 && fpsNames == ClassicMirrorClient.FPS_INFO_NAMES,
             "got $fps")
         val ts = root["timestampInfo"] as? List<*>
+        val tsNames = ts?.map { (it as Map<*, *>)['"'"'name'"'"'] }
         check("timestampInfo has the spec's 7 named entries",
-            ts != null && ts.size == 7 &&
-                ts.map { (it as Map<*, *>)['"'"'name'"'"'] } == ClassicMirrorClient.TIMESTAMP_INFO_NAMES,
+            ts != null && ts.size == 7 && tsNames == ClassicMirrorClient.TIMESTAMP_INFO_NAMES,
             "got $ts")
         check("No FairPlay param1/param2 keys",
             !root.containsKey("param1") && !root.containsKey("param2"))
