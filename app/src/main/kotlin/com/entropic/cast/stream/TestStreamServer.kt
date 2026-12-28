@@ -84,10 +84,17 @@ class TestStreamServer(
         log(ProbeLevel.INFO, "HTTP_SRV", "Stream server stopped")
     }
 
-    /** Cuts the receiver side of a DLNA cast: AVTransport Stop on the target renderer. */
+    /**
+     * Stop the receiver side of the current DLNA cast. Runs on the executor:
+     * the stop button reaches here on the UI thread, and network I/O there dies
+     * as NetworkOnMainThreadException whose message is null - WS6 field logs
+     * showed "[FAIL] SOAP: Stop error: null" and the receiver was never stopped
+     * (HLS kept playing, MPEG-TS stayed on its buffer screen).
+     */
     fun sendDlnaStop(targetHost: String, targetPort: Int = 60099) {
-        val stopSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:Stop></s:Body></s:Envelope>"""
-        postSoap("http://$targetHost:$targetPort/AVTransport/control", "urn:schemas-upnp-org:service:AVTransport:1#Stop", stopSoap, "Stop")
+        executor.execute {
+            postSoap("http://$targetHost:$targetPort/AVTransport/control", "urn:schemas-upnp-org:service:AVTransport:1#Stop", STOP_SOAP, "Stop")
+        }
     }
 
     fun pushDlnaTestCast(targetHost: String, targetPort: Int = 60099, mode: String = "hls", onDone: (Boolean, String) -> Unit) {
@@ -103,7 +110,7 @@ class TestStreamServer(
             // Wait for the live-start window before pointing the renderer at us:
             // a playlist that lists only segment_1 makes players join at the very
             // live edge and starve ("casts ~50 frames then buffers").
-            var waited = 0; while (mode == "hls" && hlsSeq < LIVE_START_SEGMENTS && waited++ < 100) Thread.sleep(100)
+            var waited = 0; while (mode == "hls" && hlsSeq < LIVE_START_SEGMENTS && waited++ < WAIT_STEPS_BUDGET) Thread.sleep(100)
             val path = when (mode) { "hls" -> "/live.m3u8"; "ts" -> "/stream.ts"; else -> "/photo.jpg" }
             val mime = when (mode) { "hls" -> "application/vnd.apple.mpegurl"; "ts" -> "video/mp2t"; else -> "image/jpeg" }
             val itemClass = if (mode == "photo") "object.item.imageItem.photo" else "object.item.videoItem"
@@ -116,8 +123,22 @@ class TestStreamServer(
             val didl = """&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="entropic_1" parentID="0" restricted="1"&gt;&lt;dc:title&gt;EntropicCast Live&lt;/dc:title&gt;&lt;upnp:class&gt;$itemClass&lt;/upnp:class&gt;&lt;res protocolInfo="$dlnaProfile"&gt;$streamUrl&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"""
 
             val setUriSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>$streamUrl</CurrentURI><CurrentURIMetaData>$didl</CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>"""
-            if (!postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI", setUriSoap, "SetAVTransportURI")) {
-                onDone(false, "SetAVTransportURI failed"); return@execute
+            // WS6: right after a long mirror session the dongle can refuse new
+            // DLNA sessions for a while (12:29-12:31: four SetAVTransportURI
+            // failures in a row). Bounded retry self-heals transient refusals and
+            // logs every attempt; abort if this cast was stopped while waiting.
+            var uriOk = postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI", setUriSoap, "SetAVTransportURI")
+            var uriAttempt = 1
+            while (!uriOk && uriAttempt < 3) {
+                log(ProbeLevel.WARN, "SOAP", "SetAVTransportURI attempt $uriAttempt failed - receiver busy? retry ${uriAttempt + 1}/3 in 5s")
+                Thread.sleep(5000)
+                if (!running.get()) { onDone(false, "SetAVTransportURI aborted - cast stopped while retrying"); return@execute }
+                uriOk = postSoap(ctrlUrl, "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI", setUriSoap, "SetAVTransportURI")
+                uriAttempt++
+            }
+            if (!uriOk) {
+                onDone(false, "SetAVTransportURI failed after $uriAttempt attempt(s) - receiver may still be tearing down; wait a minute")
+                return@execute
             }
             Thread.sleep(300)
             val playSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><Speed>1</Speed></u:Play></s:Body></s:Envelope>"""
@@ -484,7 +505,7 @@ class TestStreamServer(
             val ok = conn.responseCode in 200..299
             log(if (ok) ProbeLevel.OK else ProbeLevel.WARN, "SOAP", "$label -> HTTP ${conn.responseCode}")
             conn.disconnect(); ok
-        }.getOrElse { err -> log(ProbeLevel.FAIL, "SOAP", "$label error: ${err.message}"); false }
+        }.getOrElse { err -> log(ProbeLevel.FAIL, "SOAP", "$label error: ${err.message ?: err.javaClass.simpleName}"); false }
     }
 
     private fun getLocalIpAddress(): String {
@@ -552,7 +573,18 @@ class TestStreamServer(
     }
 
     companion object {
-        /** Segments that must exist before the live playlist is advertised to a receiver. */
-        private const val LIVE_START_SEGMENTS = 3
+        /**
+         * Segments that must exist before the live playlist is advertised to a
+         * receiver. WS6: with 3 (6 s) the Andowl joined at the live edge with no
+         * cushion and rebuffered mid-run; 6 (12 s) puts its join point a full
+         * window behind the edge. The pre-cast wait below must cover 6 x 2 s.
+         */
+        private const val LIVE_START_SEGMENTS = 6
+
+        /** 100 ms steps the pre-cast wait may take while segments build up (30 s ceiling). */
+        private const val WAIT_STEPS_BUDGET = 300
+
+        /** AVTransport:1 Stop envelope (InstanceID 0) - same shape the audit's soap() sends. */
+        private const val STOP_SOAP = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:Stop></s:Body></s:Envelope>"""
     }
 }
