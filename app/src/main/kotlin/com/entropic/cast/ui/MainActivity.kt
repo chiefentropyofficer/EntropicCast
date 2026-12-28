@@ -14,6 +14,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.entropic.cast.codec.CodecToolbox
 import com.entropic.cast.log.LogManager
 import com.entropic.cast.model.ProbeLevel
@@ -204,7 +205,9 @@ class MainActivity : Activity() {
 
         // Master kill switch: cuts every cast the handler knows about, any mode, live or pending.
         card.addView(makeActionButton("STOP ALL CASTS", EntropicCastTheme.CRIMSON, EntropicCastTheme.TEXT_PRIMARY) {
+            val hadCast = castHandler.isBusy()
             castHandler.stopAll("master kill switch")
+            Toast.makeText(this, if (hadCast) "Stopping all casts" else "No active cast", Toast.LENGTH_SHORT).show()
         })
 
         val row1 = LinearLayout(this).apply {
@@ -244,6 +247,7 @@ class MainActivity : Activity() {
         row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
 
         row2.addView(makeActionButton("SAVE MASTER LOG", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.EMERALD) {
+                Toast.makeText(this, "Saving master log...", Toast.LENGTH_SHORT).show()
                 autoAppendToMasterLog("MANUAL_EXPORT", getFullLogText())
         })
         row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
@@ -328,9 +332,11 @@ class MainActivity : Activity() {
         refreshActiveLink()
         if (castHandler.isRunning(mode)) {
             castHandler.stopMode(mode, "${mode.label} manual stop")
+            Toast.makeText(this, "Stopping ${mode.label}...", Toast.LENGTH_SHORT).show()
             return
         }
-        castLauncher.startCast(mode, hostInput.text.toString().trim(), linkInfoText.text.toString())
+        val accepted = castLauncher.startCast(mode, hostInput.text.toString().trim(), linkInfoText.text.toString())
+        Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start already pending", Toast.LENGTH_SHORT).show()
     }
 
     /** Stop indicator for every cast mode: crimson "<LABEL>: STOP" while running, normal look when idle. */
@@ -421,6 +427,17 @@ class MainActivity : Activity() {
             mainHandler.post {
                 masterLogBadge.text = if (ok) "MASTER LOG OK" else "LOG ERR"
                 masterLogBadge.setTextColor(if (ok) EntropicCastTheme.EMERALD else EntropicCastTheme.CRIMSON)
+                if (tag == "MANUAL_EXPORT") {
+                    // WS6 quirk: the badge never reset, so every save after the
+                    // first looked like a no-op and got hammered (three identical
+                    // MANUAL_EXPORT entries in one session). Toast the result and
+                    // reset the badge so the next save is visibly a new event.
+                    Toast.makeText(this, if (ok) "Master log saved to Downloads" else "Log save failed", Toast.LENGTH_SHORT).show()
+                    mainHandler.postDelayed({
+                        masterLogBadge.text = "MASTER LOG"
+                        masterLogBadge.setTextColor(EntropicCastTheme.EMERALD)
+                    }, 2500)
+                }
             }
         }
     }
