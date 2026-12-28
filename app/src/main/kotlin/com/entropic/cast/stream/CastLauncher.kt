@@ -42,6 +42,10 @@ class CastLauncher(
     }
 
     private fun startAirPlay(host: String, capture: ScreenCapturePermission?): Boolean {
+        if (host.isBlank()) {
+            handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Target IP is empty — bind or enter the display IP first")
+            return false
+        }
         val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return false
         val mirrorClient = ClassicMirrorClient(onProbeLog)
         Thread {
