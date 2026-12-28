@@ -339,6 +339,17 @@ class MainActivity : Activity() {
             return
         }
         com.entropic.cast.log.SessionTimeline.setButton(mode.label)
+        if (mode == CastStreamHandler.Mode.AIRPLAY) {
+            val mpMgr = getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
+            if (mpMgr == null) {
+                Toast.makeText(this, "MediaProjection unavailable", Toast.LENGTH_SHORT).show()
+                com.entropic.cast.log.SessionTimeline.err("CAPTURE", "MediaProjectionManager unavailable")
+                return
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(mpMgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+            return
+        }
         val accepted = castLauncher.startCast(mode, hostInput.text.toString().trim(), linkInfoText.text.toString())
         Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start already pending", Toast.LENGTH_SHORT).show()
     }
@@ -467,8 +478,32 @@ class MainActivity : Activity() {
         diagScroll.post { diagScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_MEDIA_PROJECTION) return
+        if (resultCode == RESULT_OK && data != null) {
+            val perm = com.entropic.cast.capture.ScreenCapturePermission(resultCode, data)
+            val accepted = castLauncher.startCast(
+                CastStreamHandler.Mode.AIRPLAY,
+                hostInput.text.toString().trim(),
+                linkInfoText.text.toString(),
+                perm
+            )
+            Toast.makeText(
+                this,
+                if (accepted) "Starting AirPlay screen mirroring..." else "AirPlay start already pending",
+                Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            com.entropic.cast.log.SessionTimeline.state("CAPTURE_DENIED", "resultCode=$resultCode")
+            Toast.makeText(this, "Screen capture permission denied", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     companion object {
         private const val REQ_WIFI_PERM = 4101
+        private const val REQ_MEDIA_PROJECTION = 4102
         private const val MAX_LOG_LINES = 300
     }
 }

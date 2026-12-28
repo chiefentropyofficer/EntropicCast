@@ -1,5 +1,6 @@
 package com.entropic.cast.stream
 
+import com.entropic.cast.capture.ScreenCapturePermission
 import com.entropic.cast.diag.AuditRunner
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
@@ -28,14 +29,19 @@ class CastLauncher(
 ) {
 
     /** True when a start was authorized; false = the handler refused (same-mode start already pending). */
-    fun startCast(mode: CastStreamHandler.Mode, host: String, linkInfo: String = ""): Boolean = when (mode) {
-        CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host)
+    fun startCast(
+        mode: CastStreamHandler.Mode,
+        host: String,
+        linkInfo: String = "",
+        capture: ScreenCapturePermission? = null
+    ): Boolean = when (mode) {
+        CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host, capture)
         CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS)
         CastStreamHandler.Mode.MPEGTS -> startDlna(host, MuxProfile.MPEG_TS.modeKey, CastStreamHandler.Mode.MPEGTS)
         CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo)
     }
 
-    private fun startAirPlay(host: String): Boolean {
+    private fun startAirPlay(host: String, capture: ScreenCapturePermission?): Boolean {
         val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return false
         val mirrorClient = ClassicMirrorClient(onProbeLog)
         Thread {
@@ -99,7 +105,7 @@ class CastLauncher(
                     mirrorClient.stop(link); r.stop(); mn.stop()
                     return@Thread
                 }
-                session.start(host)
+                session.start(host, capture)
             } catch (t: Throwable) {
                 mirrorClient.stop(mirror)
                 responder?.stop()
@@ -168,9 +174,9 @@ private class AirPlaySession(
     override val mode = CastStreamHandler.Mode.AIRPLAY
     private val killed = AtomicBoolean(false)
 
-    fun start(host: String) {
+    fun start(host: String, capture: ScreenCapturePermission?) {
         if (killed.get()) return // stop() already ran before start(): never come alive
-        udp.startStreaming(host, ClassicMirrorClient.MIRROR_PORT, mirror)
+        udp.startStreaming(host, ClassicMirrorClient.MIRROR_PORT, mirror, capture)
         Thread {
             while (udp.isRunning() && rtsp.isConnected() && !killed.get()) {
                 Thread.sleep(3000)

@@ -10,6 +10,8 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.view.Surface
+import com.entropic.cast.capture.ScreenCaptureEngine
+import com.entropic.cast.capture.ScreenCapturePermission
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
@@ -57,6 +59,9 @@ class AirPlayUdpStreamer(
     /** Classic mirroring TCP link (port 7100); null = the UDP path. */
     @Volatile private var mirrorLink: ClassicMirrorClient.MirrorLink? = null
 
+    /** One-shot MediaProjection consent for real-screen mirroring; null = test pattern. */
+    @Volatile private var capturePermission: ScreenCapturePermission? = null
+
     // Transmission telemetry (fields so the packet sender can account for them)
     private var totalPacketsSent = 0L
     private var totalBytesSent = 0L
@@ -68,7 +73,12 @@ class AirPlayUdpStreamer(
 
     fun isRunning(): Boolean = isStreaming.get()
 
-    fun startStreaming(host: String, port: Int, mirror: ClassicMirrorClient.MirrorLink? = null) {
+    fun startStreaming(
+        host: String,
+        port: Int,
+        mirror: ClassicMirrorClient.MirrorLink? = null,
+        capture: ScreenCapturePermission? = null
+    ) {
         if (isStreaming.getAndSet(true)) {
             log(ProbeLevel.WARN, "AIRPLAY_UDP", "Streamer is already running")
             return
@@ -76,6 +86,7 @@ class AirPlayUdpStreamer(
         targetHost = host
         targetPort = port
         mirrorLink = mirror
+        capturePermission = capture
 
         executor.execute {
             runStreamingLoop(host, port)
@@ -105,10 +116,13 @@ class AirPlayUdpStreamer(
         var socket: DatagramSocket? = null
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
+        var captureEngine: ScreenCaptureEngine? = null
 
         // Classic mirroring rides the TCP link; the UDP path keeps its own socket.
         val mirror = mirrorLink
         val connId = mirror?.connId ?: 0
+        val capturePerm = capturePermission
+        val useRealScreen = mirror != null && capturePerm != null
         var out: OutputStream? = null
         var targetAddr: InetAddress? = null
 
@@ -123,13 +137,17 @@ class AirPlayUdpStreamer(
         try {
             if (mirror != null) {
                 out = mirror.out
-                SessionTimeline.state("AIRPLAY_START", "lane=classic_tcp_7100 target=$host:$port ${width}x${height}@${fps} bitrate=$targetBitrate", connId)
-                log(ProbeLevel.OK, "AIRPLAY_UDP", "Mirroring TCP stream -> $host:$port (classic 7100 link)")
+                SessionTimeline.state(
+                    "AIRPLAY_START",
+                    "lane=classic_tcp_7100 src=${if (useRealScreen) "screen" else "pattern"} target=$host:$port ${width}x${height}@${fps} bitrate=$targetBitrate",
+                    connId
+                )
+                log(ProbeLevel.OK, "AIRPLAY_UDP", "Mirroring TCP stream -> $host:$port (classic 7100, src=${if (useRealScreen) "screen" else "pattern"})")
             } else {
                 socket = DatagramSocket()
                 socket.sendBufferSize = 512 * 1024
                 targetAddr = InetAddress.getByName(host)
-                SessionTimeline.state("AIRPLAY_START", "lane=udp target=$host:$port ${width}x${height}@${fps} bitrate=$targetBitrate", connId)
+                SessionTimeline.state("AIRPLAY_START", "lane=udp src=pattern target=$host:$port ${width}x${height}@${fps} bitrate=$targetBitrate", connId)
             }
 
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -146,8 +164,31 @@ class AirPlayUdpStreamer(
             inputSurface = codec.createInputSurface()
             codec.start()
 
-            SessionTimeline.state("ENC_FMT", "lane=${if (mirror != null) "7100" else "udp"} input=${codec.inputFormat} output=${codec.outputFormat}", connId)
-            log(ProbeLevel.OK, "AIRPLAY_UDP", "Hardware encoder active. Streaming ${if (mirror != null) "classic mirroring packets (TCP)" else "AirPlay mirroring packets (UDP)"} -> $host:$port")
+            if (useRealScreen && capturePerm != null) {
+                val dpi = context.resources.displayMetrics.densityDpi.coerceAtLeast(160)
+                val engine = ScreenCaptureEngine(context)
+                captureEngine = engine
+                val ok = engine.start(
+                    permission = capturePerm,
+                    width = width,
+                    height = height,
+                    densityDpi = dpi,
+                    targetSurface = inputSurface,
+                    connId = connId,
+                    onRevoked = {
+                        stopReason = "capture_revoked"
+                        isStreaming.set(false)
+                    }
+                )
+                if (!ok) {
+                    stopReason = "capture_start_failed"
+                    log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Screen capture failed to start")
+                    return
+                }
+            }
+
+            SessionTimeline.state("ENC_FMT", "lane=${if (mirror != null) "7100" else "udp"} src=${if (useRealScreen) "screen" else "pattern"} input=${codec.inputFormat} output=${codec.outputFormat}", connId)
+            log(ProbeLevel.OK, "AIRPLAY_UDP", "Hardware encoder active. Streaming ${if (useRealScreen) "REAL SCREEN (TCP 7100)" else if (mirror != null) "test pattern (TCP 7100)" else "test pattern (UDP)"} -> $host:$port")
 
             val bufferInfo = MediaCodec.BufferInfo()
             var localSeq = 0L
@@ -159,25 +200,23 @@ class AirPlayUdpStreamer(
 
             while (isStreaming.get()) {
                 val tStart = SystemClock.elapsedRealtime()
-                localSeq++
 
-                // Render live frame directly to Surface
-                val canvas = inputSurface.lockHardwareCanvas()
-                drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
-                inputSurface.unlockCanvasAndPost(canvas)
+                if (!useRealScreen) {
+                    localSeq++
+                    // Render live test pattern directly to Surface
+                    val canvas = inputSurface.lockHardwareCanvas()
+                    drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
+                    inputSurface.unlockCanvasAndPost(canvas)
+                }
 
-                // Drain output from encoder
+                // Drain output from encoder (longer wait when capturing real screen so static frames stay idle)
+                val dequeueTimeoutUs = if (useRealScreen) 20_000L else 10_000L
                 var drained = false
                 while (!drained && isStreaming.get()) {
-                    val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
+                    val outIndex = codec.dequeueOutputBuffer(bufferInfo, dequeueTimeoutUs)
                     if (outIndex >= 0) {
                         val outBuf = codec.getOutputBuffer(outIndex)
                         if (outBuf != null && bufferInfo.size > 0) {
-                            outBuf.position(bufferInfo.offset)
-                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            val accessUnit = ByteArray(bufferInfo.size)
-                            outBuf.get(accessUnit)
-
                             val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                             val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                             if (buffersLogged < 100) {
@@ -188,47 +227,75 @@ class AirPlayUdpStreamer(
                                     connId
                                 )
                             }
-                            if (isKey) keyframesSent++
 
-                            // AirPlay stream clock: microseconds since boot - what the
-                            // mirroring receivers convert as presentation time.
-                            val frameTsUs = SystemClock.elapsedRealtime() * 1000
-                            val nals = splitAnnexBNals(accessUnit)
+                            // D2: never forward BUFFER_FLAG_CODEC_CONFIG as a type 0 video record.
+                            if (isConfig) {
+                                SessionTimeline.state("ENC_CFG", "Skipped BUFFER_FLAG_CODEC_CONFIG (${bufferInfo.size}B)", connId)
+                            } else {
+                                outBuf.position(bufferInfo.offset)
+                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                val accessUnit = ByteArray(bufferInfo.size)
+                                outBuf.get(accessUnit)
 
-                            // Codec data (type 1, avcC record with SPS/PPS) precedes any
-                            // video, or a receiver has no parameters to decode with.
-                            if (!avcCSent && isKey) {
-                                val sps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
-                                val pps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }
-                                if (sps != null && pps != null) {
+                                if (isKey) keyframesSent++
+
+                                // AirPlay stream clock: microseconds since boot - what the
+                                // mirroring receivers convert as presentation time.
+                                val frameTsUs = SystemClock.elapsedRealtime() * 1000
+                                val nals = splitAnnexBNals(accessUnit)
+
+                                // Fallback if csd-0/csd-1 were not emitted on INFO_OUTPUT_FORMAT_CHANGED.
+                                if (!avcCSent && isKey) {
+                                    val sps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
+                                    val pps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }
+                                    if (sps != null && pps != null) {
+                                        val wStart = SystemClock.elapsedRealtime()
+                                        val sent = sendAirPlayPacket(socket, targetAddr, port, out, buildAvcC(sps, pps), PAYLOAD_TYPE_CODEC_DATA, frameTsUs)
+                                        val wMs = SystemClock.elapsedRealtime() - wStart
+                                        if (wMs > windowMaxWriteMs) windowMaxWriteMs = wMs
+                                        if (wMs > sessionMaxWriteMs) sessionMaxWriteMs = wMs
+                                        if (sent) {
+                                            avcCSent = true
+                                            SessionTimeline.tx("AIRPLAY_CODEC", "type=1 avcC src=idr sps=${sps.size}B pps=${pps.size}B writeMs=$wMs", connId)
+                                            log(ProbeLevel.OK, "AIRPLAY_UDP", "Sent codec data packet (type 1, avcC from IDR: ${sps.size}B SPS + ${pps.size}B PPS)")
+                                        }
+                                    }
+                                }
+
+                                // Video (type 0): one packet per access unit; payload is the
+                                // access unit in length-prefixed (AVCC) NAL form, not Annex-B.
+                                val payload = lengthPrefixNals(nals)
+                                if (payload.isNotEmpty()) {
                                     val wStart = SystemClock.elapsedRealtime()
-                                    val sent = sendAirPlayPacket(socket, targetAddr, port, out, buildAvcC(sps, pps), PAYLOAD_TYPE_CODEC_DATA, frameTsUs)
+                                    val sent = sendAirPlayPacket(socket, targetAddr, port, out, payload, PAYLOAD_TYPE_VIDEO, frameTsUs)
                                     val wMs = SystemClock.elapsedRealtime() - wStart
                                     if (wMs > windowMaxWriteMs) windowMaxWriteMs = wMs
                                     if (wMs > sessionMaxWriteMs) sessionMaxWriteMs = wMs
-                                    if (sent) {
-                                        avcCSent = true
-                                        SessionTimeline.tx("AIRPLAY_CODEC", "type=1 avcC sps=${sps.size}B pps=${pps.size}B writeMs=$wMs", connId)
-                                        log(ProbeLevel.OK, "AIRPLAY_UDP", "Sent codec data packet (type 1, avcC: ${sps.size}B SPS + ${pps.size}B PPS)")
-                                    }
+                                    if (sent) videoFramesSent++
                                 }
-                            }
-
-                            // Video (type 0): one packet per access unit; payload is the
-                            // access unit in length-prefixed (AVCC) NAL form, not Annex-B.
-                            val payload = lengthPrefixNals(nals)
-                            if (payload.isNotEmpty()) {
-                                val wStart = SystemClock.elapsedRealtime()
-                                val sent = sendAirPlayPacket(socket, targetAddr, port, out, payload, PAYLOAD_TYPE_VIDEO, frameTsUs)
-                                val wMs = SystemClock.elapsedRealtime() - wStart
-                                if (wMs > windowMaxWriteMs) windowMaxWriteMs = wMs
-                                if (wMs > sessionMaxWriteMs) sessionMaxWriteMs = wMs
-                                if (sent) videoFramesSent++
                             }
                         }
                         codec.releaseOutputBuffer(outIndex, false)
                     } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        SessionTimeline.state("ENC_FMT", "INFO_OUTPUT_FORMAT_CHANGED ${codec.outputFormat}", connId)
+                        val newFmt = codec.outputFormat
+                        SessionTimeline.state("ENC_FMT", "INFO_OUTPUT_FORMAT_CHANGED $newFmt", connId)
+                        // D2: send type 1 avcC directly from csd-0/csd-1 on format change (including rotation).
+                        val sps = extractNalFromCsd(newFmt, "csd-0")
+                        val pps = extractNalFromCsd(newFmt, "csd-1")
+                        if (sps != null && pps != null) {
+                            val reconfig = avcCSent
+                            val tsUs = SystemClock.elapsedRealtime() * 1000
+                            val wStart = SystemClock.elapsedRealtime()
+                            val sent = sendAirPlayPacket(socket, targetAddr, port, out, buildAvcC(sps, pps), PAYLOAD_TYPE_CODEC_DATA, tsUs)
+                            val wMs = SystemClock.elapsedRealtime() - wStart
+                            if (wMs > windowMaxWriteMs) windowMaxWriteMs = wMs
+                            if (wMs > sessionMaxWriteMs) sessionMaxWriteMs = wMs
+                            if (sent) {
+                                avcCSent = true
+                                SessionTimeline.tx("AIRPLAY_CODEC", "type=1 avcC src=csd reconfig=$reconfig sps=${sps.size}B pps=${pps.size}B writeMs=$wMs", connId)
+                                log(ProbeLevel.OK, "AIRPLAY_UDP", "Sent codec data packet (type 1, avcC from csd, reconfig=$reconfig: ${sps.size}B SPS + ${pps.size}B PPS)")
+                            }
+                        }
                     } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         drained = true
                     }
@@ -257,10 +324,12 @@ class AirPlayUdpStreamer(
                     val currentMbps = (bytesDelta * 8f) / (dt * 1000f)
                     val totalKb = totalBytesSent / 1024
                     val statsTag = if (mirror != null) "AIRPLAY_7100_STATS" else "AIRPLAY_UDP_STATS"
+                    val fpsStr = String.format(Locale.US, "%.1f", currentFps)
+                    val mbpsStr = String.format(Locale.US, "%.2f", currentMbps)
 
                     SessionTimeline.tx(
                         statsTag,
-                        "fps=${"%.1f".format(currentFps)} mbps=${"%.2f".format(currentMbps)} " +
+                        "fps=$fpsStr mbps=$mbpsStr " +
                             "windowBytes=$bytesDelta totalKB=$totalKb pkts=$totalPacketsSent " +
                             "frames=$videoFramesSent keys=$keyframesSent hb=$heartbeatsSent " +
                             "drops=$droppedPackets maxBlockedWriteMs=$windowMaxWriteMs",
@@ -269,7 +338,7 @@ class AirPlayUdpStreamer(
                     log(
                         ProbeLevel.OK,
                         "AIRPLAY_UDP_STATS",
-                        "-> $host:$port | FPS: ${"%.1f".format(currentFps)} | Rate: ${"%.2f".format(currentMbps)} Mbps | " +
+                        "-> $host:$port | FPS: $fpsStr | Rate: $mbpsStr Mbps | " +
                             "Total: ${totalKb}KB ($totalPacketsSent pkts) | Frames: $videoFramesSent (Keys: $keyframesSent) | " +
                             "HB: $heartbeatsSent | MaxWr: ${windowMaxWriteMs}ms | Drops: $droppedPackets"
                     )
@@ -279,19 +348,23 @@ class AirPlayUdpStreamer(
                     windowMaxWriteMs = 0L
                 }
 
-                val elapsed = SystemClock.elapsedRealtime() - tStart
-                val sleepTime = (33L - elapsed).coerceAtLeast(1L)
-                Thread.sleep(sleepTime)
+                if (!useRealScreen) {
+                    val elapsed = SystemClock.elapsedRealtime() - tStart
+                    val sleepTime = (33L - elapsed).coerceAtLeast(1L)
+                    Thread.sleep(sleepTime)
+                }
             }
         } catch (t: Throwable) {
             stopReason = "error:${t.javaClass.simpleName}:${t.message}"
             SessionTimeline.err("AIRPLAY_STREAM", "Streaming error ($host:$port)", t, connId)
             log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Streaming error ($host:$port): ${t.message}")
         } finally {
+            runCatching { captureEngine?.stop(connId) }
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { inputSurface?.release() }
             runCatching { socket?.close() }
+            capturePermission = null
             isStreaming.set(false)
             SessionTimeline.state(
                 "AIRPLAY_STOP",
@@ -347,6 +420,18 @@ class AirPlayUdpStreamer(
 
     private fun writeLeShort(b: ByteArray, off: Int, v: Int) {
         for (i in 0 until 2) b[off + i] = ((v shr (8 * i)) and 0xFF).toByte()
+    }
+
+    /** Extracts a single raw NAL unit from a MediaFormat csd buffer (strips Annex-B start code). */
+    private fun extractNalFromCsd(format: MediaFormat, key: String): ByteArray? {
+        if (!format.containsKey(key)) return null
+        val buf = format.getByteBuffer(key) ?: return null
+        val dup = buf.duplicate()
+        val raw = ByteArray(dup.remaining())
+        dup.get(raw)
+        if (raw.isEmpty()) return null
+        val nals = splitAnnexBNals(raw)
+        return nals.firstOrNull { it.isNotEmpty() } ?: raw
     }
 
     /**
