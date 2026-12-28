@@ -106,7 +106,7 @@ class AirPlayUdpStreamer(
         val width = 1280
         val height = 720
         val fps = 30
-        val targetBitrate = 6_000_000
+        val targetBitrate = 4_000_000
 
         var socket: DatagramSocket? = null
         var codec: MediaCodec? = null
