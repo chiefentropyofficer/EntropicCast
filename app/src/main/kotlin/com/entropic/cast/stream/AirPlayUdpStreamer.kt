@@ -21,6 +21,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Real-time AirPlay UDP / Classic TCP 7100 Video Streamer (AirPlay mirroring packet format).
@@ -148,7 +149,7 @@ class AirPlayUdpStreamer(
         var ptsOffsetLogs = 0
         var windowMaxWriteMs = 0L
         var sessionMaxWriteMs = 0L
-        @Volatile var stopReason = "user_stop"
+        val stopReason = AtomicReference("user_stop")
 
         try {
             if (mirror != null) {
@@ -200,12 +201,12 @@ class AirPlayUdpStreamer(
                     targetSurface = inputSurface,
                     connId = connId,
                     onRevoked = {
-                        stopReason = "capture_revoked"
+                        stopReason.set("capture_revoked")
                         run.stopFlag.set(true)
                     }
                 )
                 if (!ok) {
-                    stopReason = "capture_start_failed"
+                    stopReason.set("capture_start_failed")
                     log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Screen capture failed to start")
                     return
                 }
@@ -390,10 +391,11 @@ class AirPlayUdpStreamer(
                 }
             }
         } catch (t: Throwable) {
-            stopReason = "error:${t.javaClass.simpleName}:${t.message}"
+            stopReason.set("error:${t.javaClass.simpleName}:${t.message}")
             SessionTimeline.err("AIRPLAY_STREAM", "Streaming error ($host:$port)", t, connId)
             log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Streaming error ($host:$port): ${t.message}")
         } finally {
+            val reason = stopReason.get()
             run.stopFlag.set(true)
             runCatching { captureEngine?.stop(connId) }
             runCatching { codec?.stop() }
@@ -405,13 +407,13 @@ class AirPlayUdpStreamer(
             }
             SessionTimeline.state(
                 "AIRPLAY_STOP",
-                "reason=$stopReason totalBytes=${run.totalBytesSent} pkts=${run.totalPacketsSent} " +
+                "reason=$reason totalBytes=${run.totalBytesSent} pkts=${run.totalPacketsSent} " +
                     "frames=${run.videoFramesSent} keys=${run.keyframesSent} hb=$heartbeatsSent " +
                     "drops=${run.droppedPackets} sessionMaxWriteMs=$sessionMaxWriteMs",
                 connId
             )
-            log(ProbeLevel.INFO, "AIRPLAY_UDP", "AirPlay Streamer stopped ($stopReason). Total bytes: ${run.totalBytesSent}")
-            run.onStopped?.invoke(stopReason)
+            log(ProbeLevel.INFO, "AIRPLAY_UDP", "AirPlay Streamer stopped ($reason). Total bytes: ${run.totalBytesSent}")
+            run.onStopped?.invoke(reason)
         }
     }
 
