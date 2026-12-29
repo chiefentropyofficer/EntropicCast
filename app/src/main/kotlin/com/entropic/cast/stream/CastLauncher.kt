@@ -85,7 +85,15 @@ class CastLauncher(
                 var res = rtspClient.executeRtspHandshake(host, 7000)
                 var rtspAttempt = 1
                 while (!(res.success && res.serverUdpPort > 0) && rtspAttempt < 3 && ticket.stillValid) {
-                    handler.emit(ProbeLevel.WARN, "AIRPLAY", "RTSP handshake attempt $rtspAttempt refused - retry ${rtspAttempt + 1}/3 in 5s")
+                    val isRefused = res.summary.contains("ECONNREFUSED", ignoreCase = true)
+                    handler.emit(
+                        ProbeLevel.WARN, "AIRPLAY",
+                        if (isRefused) {
+                            "Dongle RTSP port 7000 is closed (ECONNREFUSED, attempt $rtspAttempt/3) - retrying in 5s"
+                        } else {
+                            "RTSP handshake attempt $rtspAttempt refused - retry ${rtspAttempt + 1}/3 in 5s"
+                        }
+                    )
                     Thread.sleep(5000)
                     if (!ticket.stillValid) { r.stop(); mn.stop(); return@Thread }
                     res = rtspClient.executeRtspHandshake(host, 7000)
@@ -94,7 +102,15 @@ class CastLauncher(
                 onMasterLog("AIRPLAY_RTSP", res.summary)
                 if (!(res.success && res.serverUdpPort > 0)) {
                     r.stop(); mn.stop()
-                    handler.abandon(ticket, "RTSP handshake failed after $rtspAttempt attempt(s) - receiver may still be tearing down; wait a minute")
+                    val isRefused = res.summary.contains("ECONNREFUSED", ignoreCase = true)
+                    handler.abandon(
+                        ticket,
+                        if (isRefused) {
+                            "dongle RTSP port 7000 is closed (ECONNREFUSED) after $rtspAttempt attempt(s) - wait a minute or power-cycle the receiver"
+                        } else {
+                            "RTSP handshake failed after $rtspAttempt attempt(s) - receiver may still be tearing down; wait a minute"
+                        }
+                    )
                     return@Thread
                 }
                 if (!ticket.stillValid) {
@@ -190,16 +206,30 @@ private class AirPlaySession(
     private val killed = AtomicBoolean(false)
     private var udpStarted = false
     private val mirrorClosed = AtomicBoolean(false)
+    private val abortSent = AtomicBoolean(false)
+    @Volatile private var lastStopReason: String = "session_ended"
     @Volatile private var watchdogThread: Thread? = null
 
     private fun closeMirrorOnce() {
         if (mirrorClosed.compareAndSet(false, true)) {
             mirrorClient.stop(mirror)
+            // Fail-safe order: only send RTSP TEARDOWN after TCP 7100 is closed.
+            sendAbortOnce(lastStopReason)
+        }
+    }
+
+    private fun sendAbortOnce(reason: String) {
+        if (abortSent.compareAndSet(false, true)) {
+            handler.emit(ProbeLevel.INFO, "ABORT", "Fail-safe abort -> receiver ($mode, reason=$reason)")
+            rtsp.disconnect()
+            responder?.stop()
+            mirrorNtp.stop()
         }
     }
 
     fun onTransportLost(reason: String) {
         if (killed.get()) return
+        lastStopReason = reason
         handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Transport ended: $reason - stopping session")
         handler.stopMode(mode, reason)
     }
@@ -219,6 +249,7 @@ private class AirPlaySession(
                     videoProfileOverride = videoProfile,
                     onCloseTransport = ::closeMirrorOnce,
                     onStopped = { reason ->
+                        lastStopReason = reason
                         closeMirrorOnce()
                         if (!killed.get()) {
                             handler.emit(ProbeLevel.INFO, "AIRPLAY", "Video stream stopped ($reason) - cleaning up session")
@@ -279,25 +310,31 @@ private class AirPlaySession(
             shouldCloseNow = !udpStarted
         }
         wt?.interrupt()
-        rtsp.disconnect()
-        responder?.stop()
-        mirrorNtp.stop()
-        // If start() never handed ownership to udp, close TCP 7100 now; otherwise udp closes it after writer join.
+        // If start() never handed ownership to udp, close TCP 7100 now (which triggers TEARDOWN).
+        // Otherwise udp closes TCP 7100 after writer join, and closeMirrorOnce() triggers TEARDOWN.
         if (shouldCloseNow) {
             closeMirrorOnce()
+        }
+    }
+
+    override fun sendAbortToReceiver(reason: String) {
+        lastStopReason = reason
+        if (mirrorClosed.get()) {
+            sendAbortOnce(reason)
         }
     }
 
     override fun isAlive() = !killed.get() && (udp.isRunning() || rtsp.isConnected())
 }
 
-/** DLNA cast (HLS / MPEG-TS): local HTTP server. Stop also stops the receiver side. */
+/** DLNA cast (HLS / MPEG-TS): local HTTP server. Fail-safe sends UPnP Stop on any exit. */
 private class DlnaSession(
     override val mode: CastStreamHandler.Mode,
     private val server: TestStreamServer,
     private val targetHost: String
 ) : CastStreamHandler.ManagedStream {
     private val killed = AtomicBoolean(false)
+    private val abortSent = AtomicBoolean(false)
 
     /**
      * The server bind is async (startServer + settle sleep inside
@@ -320,7 +357,13 @@ private class DlnaSession(
     override fun stop() {
         killed.set(true)
         server.stopServer()
-        server.sendDlnaStop(targetHost) // cut the receiver side too, not just our HTTP server
+        sendAbortToReceiver("stop")
+    }
+
+    override fun sendAbortToReceiver(reason: String) {
+        if (abortSent.compareAndSet(false, true)) {
+            server.sendDlnaStop(targetHost) // cut the receiver side too, not just our HTTP server
+        }
     }
 
     override fun isAlive(): Boolean =

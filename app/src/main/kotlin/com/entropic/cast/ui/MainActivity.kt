@@ -143,6 +143,9 @@ class MainActivity : Activity() {
         activeTab = if (intent?.action == ACTION_OPEN_PICKER) CastNavSlot.TARGETS else CastNavSlot.CAST
         setContentView(buildRootLayout())
         castHandler.onActiveModeChanged = { postUi { refreshCastButtons() } }
+        castHandler.onCastStopped = { mode, reason ->
+            autoAppendToMasterLog("ABORT", "mode=${mode.label} reason=$reason")
+        }
         selectTab(activeTab)
         refreshCastButtons()
         refreshSinkButton()
@@ -171,6 +174,7 @@ class MainActivity : Activity() {
         activeDialog?.let { runCatching { if (it.isShowing) it.dismiss() } }
         activeDialog = null
         castHandler.onActiveModeChanged = null
+        castHandler.onCastStopped = null
         consoleLog.clear()
         mainHandler.removeCallbacksAndMessages(null)
         castHandler.stopAll("app closing")

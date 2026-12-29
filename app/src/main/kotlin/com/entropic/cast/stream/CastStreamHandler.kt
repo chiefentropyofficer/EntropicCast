@@ -42,6 +42,13 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
 
         /** True while this cast's worker threads are actually alive. */
         fun isAlive(): Boolean
+
+        /**
+         * Automated fail-safe hook invoked when the app detects this cast has
+         * stopped for any reason (manual stop, kill switch, preemption, or death).
+         * Implementations must be idempotent and non-blocking on the main thread.
+         */
+        fun sendAbortToReceiver(reason: String) {}
     }
 
     /**
@@ -59,6 +66,12 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
 
     /** Fires on the calling thread whenever the live cast appears or disappears. */
     @Volatile var onActiveModeChanged: ((Mode?) -> Unit)? = null
+
+    /**
+     * Optional app-wide fail-safe listener fired outside [lock] whenever an active
+     * cast stops from the app side (manual stop, preemption, error, or prune).
+     */
+    @Volatile var onCastStopped: ((mode: Mode, reason: String) -> Unit)? = null
 
     /**
      * The one cast currently running, or null. Streams that reported death
@@ -81,9 +94,7 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
         }
         val p = pruned
         if (p != null) {
-            runCatching { p.stop() }
-                .onFailure { emit(ProbeLevel.WARN, "MODE", "${p.mode.label} prune stop error: ${it.message}") }
-            emit(ProbeLevel.INFO, "MODE", "${p.mode} ended on its own - handler stopped and pruned it")
+            stopDetached(p, "ended on its own")
             onActiveModeChanged?.invoke(null)
         }
         return mode
@@ -221,6 +232,9 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
         emit(ProbeLevel.INFO, "MODE", "Stopping ${stream.mode.label} ($reason)")
         runCatching { stream.stop() }
             .onFailure { emit(ProbeLevel.WARN, "MODE", "${stream.mode.label} stop error: ${it.message}") }
+        runCatching { stream.sendAbortToReceiver(reason) }
+            .onFailure { emit(ProbeLevel.WARN, "ABORT", "${stream.mode.label} receiver abort error: ${it.message}") }
+        onCastStopped?.invoke(stream.mode, reason)
     }
 
     fun emit(level: ProbeLevel, tag: String, message: String) {

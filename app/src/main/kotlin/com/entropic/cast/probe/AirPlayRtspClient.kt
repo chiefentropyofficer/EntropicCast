@@ -192,6 +192,7 @@ class AirPlayRtspClient(
 
         if (wire != null && sock != null && !sock.isClosed && !ioInFlight.get()) {
             Thread({
+                var replyLine: String? = null
                 try {
                     runCatching {
                         sock.soTimeout = 400
@@ -199,10 +200,16 @@ class AirPlayRtspClient(
                             "CSeq: $teardownCseq\r\n" +
                             (if (session.isNotEmpty()) "Session: $session\r\n" else "") +
                             "User-Agent: AirPlay/220.68\r\n\r\n")
+                        replyLine = wire.readLine()?.let { String(it, Charsets.ISO_8859_1).trim() }
                     }
                 } finally {
                     runCatching { sock.close() }
                 }
+                log(
+                    ProbeLevel.INFO, "RTSP_ABORT",
+                    if (!replyLine.isNullOrBlank()) "TEARDOWN sent -> $replyLine"
+                    else "TEARDOWN sent (no reply within 400ms; socket closed)"
+                )
             }, "rtsp-teardown").apply { isDaemon = true; start() }
         } else {
             runCatching { sock?.close() }
