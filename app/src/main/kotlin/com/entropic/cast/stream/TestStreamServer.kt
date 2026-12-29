@@ -199,11 +199,16 @@ class TestStreamServer(
                 val path = rawTarget.substringBefore('?')
                 val isHead = method == "HEAD"
                 log(ProbeLevel.OK, "HTTP_SRV", "Client $remote:$srcPort requested: $reqLine")
+                var rangeStart = -1L
                 val headers = StringBuilder()
                 while (true) {
                     val x = reader.readLine() ?: break
                     if (x.isEmpty()) break
                     headers.append(x).append(" | ")
+                    if (x.startsWith("Range:", ignoreCase = true)) {
+                        val m = RANGE_START_RX.find(x)
+                        if (m != null) rangeStart = m.groupValues[1].toLongOrNull() ?: -1L
+                    }
                     log(ProbeLevel.INFO, "HTTP_HDR", x)
                 }
                 SessionTimeline.rx("HTTP_REQ", "remote=$remote srcPort=$srcPort req=[$reqLine] headers=[$headers]", connId)
@@ -217,6 +222,20 @@ class TestStreamServer(
                     path == "/live.m3u8" -> hls.servePlaylist(out, connId, isHead)
                     path.startsWith("/segment_") -> hls.serveSegment(path, out, isHead, connId)
                     path == MuxProfile.MPEG_TS.streamPath -> {
+                        if (rangeStart > 0L) {
+                            log(ProbeLevel.INFO, "MPEG_TS", "Rejected tail/seek Range bytes=$rangeStart- from $remote:$srcPort with 416 (live non-seekable stream)")
+                            val contentRange = MuxProfile.MPEG_TS.declaredContentLengthBytes
+                                ?.let { "Content-Range: bytes */$it\r\n" }.orEmpty()
+                            val resp = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                                "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
+                                "Accept-Ranges: none\r\n" +
+                                contentRange +
+                                "Content-Length: 0\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(resp.toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                            return
+                        }
                         if (!isHead && !tsEncoderBusy.compareAndSet(false, true)) {
                             log(ProbeLevel.WARN, "MPEG_TS", "Rejecting concurrent /stream.ts request from $remote:$srcPort (encoder busy)")
                             out.write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 2\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -344,5 +363,6 @@ class TestStreamServer(
 
     companion object {
         private val WHITESPACE_RX = Regex("\\s+")
+        private val RANGE_START_RX = Regex("bytes\\s*=\\s*(\\d+)-", RegexOption.IGNORE_CASE)
     }
 }

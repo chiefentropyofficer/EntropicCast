@@ -628,9 +628,19 @@ class MainActivity : Activity() {
             ).apply { bottomMargin = dp(8) }
         }
         conduitContent.addView(conduitStatusText)
-        val autoCastBtn = makeActionButton("Auto-cast top candidate", DatumTokens.PLATE, DatumTokens.PROVEN, DatumTokens.PROVEN) {
+        val autoCastBtn = makeActionButton("Cast candidate", DatumTokens.PLATE, DatumTokens.PROVEN, DatumTokens.PROVEN) {
             launchConduitCandidate()
         }
+        val nextCandBtn = makeActionButton("Next candidate", DatumTokens.PLATE, DatumTokens.SIGNAL) {
+            val snap = conduit.stepCandidate(1)
+            if (snap != null) {
+                updateConduitUi(snap)
+                Toast.makeText(this, "Candidate ${snap.selectedRank}/${snap.candidateCount}", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "No alternate candidate to step to", Toast.LENGTH_SHORT).show()
+            }
+        }
+        conduitContent.addView(makeActionRow(autoCastBtn, nextCandBtn))
         val sealBtn = makeActionButton("Seal current", DatumTokens.PLATE, DatumTokens.INK) {
             if (conduit.currentVector() == null) {
                 Toast.makeText(this, "Probe a target first", Toast.LENGTH_SHORT).show()
@@ -644,7 +654,6 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "Failed saving sealed adapter", Toast.LENGTH_SHORT).show()
             }
         }
-        conduitContent.addView(makeActionRow(autoCastBtn, sealBtn))
         val rollbackBtn = makeActionButton("Rollback .prev", DatumTokens.PLATE, DatumTokens.CAUTION) {
             val snap = conduit.rollbackPrevious()
             if (snap != null) {
@@ -654,6 +663,7 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "No .prev rollback saved", Toast.LENGTH_SHORT).show()
             }
         }
+        conduitContent.addView(makeActionRow(sealBtn, rollbackBtn))
         val resetBtn = makeActionButton("Reset chamber", DatumTokens.PLATE, DatumTokens.INK_SECONDARY) {
             val snap = conduit.resetChamber()
             if (snap != null) {
@@ -663,7 +673,9 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "Probe a target first", Toast.LENGTH_SHORT).show()
             }
         }
-        conduitContent.addView(makeActionRow(rollbackBtn, resetBtn))
+        conduitContent.addView(resetBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(6) })
 
         val conduitArrow = TextView(this).apply {
             text = if (conduitExpanded) "▾" else "▸"
@@ -994,9 +1006,16 @@ class MainActivity : Activity() {
                 return
             }
             if (probedVec != null && 7000 !in probedVec.openPorts) {
-                val hint = if (probedVec.avTransportControlUrl.isNotBlank()) "use Conduit Auto-cast or MPEG-TS (DLNA)" else "classic AirPlay 7000 not open on $host"
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "AIRPLAY", "Skipped AirPlay on $host — $hint"))
-                Toast.makeText(this, "No AirPlay 7000 on $host — $hint", Toast.LENGTH_LONG).show()
+                val pairedAirPlay = probedVec.airPlayRequiresFairPlay ||
+                    probedVec.mdnsReplies.any { "pk=" in it || "_airplay" in it.lowercase(Locale.ROOT) }
+                val reason = if (pairedAirPlay) {
+                    "paired/encrypted AirPlay (not classic unencrypted 7000)"
+                } else {
+                    "no classic AirPlay 7000"
+                }
+                val hint = if (probedVec.avTransportControlUrl.isNotBlank()) "use Conduit DLNA (Next candidate for HLS)" else "no DLNA URL found"
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "AIRPLAY", "Skipped AirPlay on $host — $reason; $hint"))
+                Toast.makeText(this, "$reason — $hint", Toast.LENGTH_LONG).show()
                 return
             }
             val mpMgr = getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager

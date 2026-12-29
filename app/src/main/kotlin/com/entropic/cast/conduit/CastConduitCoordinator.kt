@@ -203,6 +203,13 @@ class CastConduitCoordinator(
 
     fun currentVector(): SinkVector? = synchronized(lock) { lastVector }
 
+    fun stepCandidate(delta: Int = 1): ConduitUiSnapshot? = synchronized(lock) {
+        if (lastVector == null || lastCandidates.size <= 1) return@synchronized null
+        val n = lastCandidates.size
+        selectedIndex = ((selectedIndex + delta) % n + n) % n
+        uiSnapshotLocked()
+    }
+
     fun markLaunching(cand: CompiledCastAdapter) {
         val (fp, rank, total) = synchronized(lock) {
             Triple(cand.fingerprint, selectedIndex + 1, lastCandidates.size)
