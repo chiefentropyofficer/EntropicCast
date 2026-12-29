@@ -14,6 +14,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -188,6 +189,11 @@ class MainActivity : Activity() {
             )
         }
         shell.addView(navBarHost)
+        shell.setOnApplyWindowInsetsListener { v, insets ->
+            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
         return shell
     }
 
@@ -294,17 +300,15 @@ class MainActivity : Activity() {
             buildCastButton(CastStreamHandler.Mode.MPEGTS, "MPEG-TS", DatumTokens.PROVEN),
             buildCastButton(CastStreamHandler.Mode.AUDIT, "Run audit", DatumTokens.INK_SECONDARY)
         ))
-        col.addView(makeActionRow(
+        col.addView(
             makeActionButton("Handshake", DatumTokens.PLATE, DatumTokens.INK) {
                 refreshActiveLink()
                 HandshakeConsoleDialog.show(this, hostInput.text.toString().trim())
             },
-            makeActionButton("Stop all", DatumTokens.WELL, DatumTokens.STOP, DatumTokens.STOP) {
-                val hadCast = castHandler.isBusy()
-                castHandler.stopAll("master kill switch")
-                Toast.makeText(this, if (hadCast) "Stopping all casts" else "No active cast", Toast.LENGTH_SHORT).show()
-            }
-        ))
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+        )
 
         // Live Sink toggle (updates label & color immediately on tap)
         col.addView(makeSectionLabel("Loopback receiver"))
@@ -399,27 +403,45 @@ class MainActivity : Activity() {
             setPadding(dp(14), dp(10), dp(14), dp(10))
             background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.GROUND, bottom = true)
         }
+        val searchWell = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = DatumDrawables.recessedWell(this@MainActivity)
+            setPadding(dp(10), dp(7), dp(8), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
         val searchInput = EditText(this).apply {
             hint = "Filter Wi-Fi targets..."
             setHintTextColor(DatumTokens.INK_MUTED)
             setTextColor(DatumTokens.INK)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setSingleLine(true)
-            background = DatumDrawables.recessedWell(this@MainActivity)
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            }
+            background = null
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val clearBtn = TextView(this).apply {
+            text = "×"
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setPadding(dp(6), 0, dp(2), 0)
+            visibility = View.GONE
+            setOnClickListener { searchInput.setText("") }
         }
         searchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 wifiQuery = s?.toString().orEmpty()
+                clearBtn.visibility = if (wifiQuery.isNotBlank()) View.VISIBLE else View.GONE
                 renderWifiTargets()
             }
             override fun afterTextChanged(s: Editable?) {}
         })
-        topBar.addView(searchInput)
+        searchWell.addView(searchInput)
+        searchWell.addView(clearBtn)
+        topBar.addView(searchWell)
         topBar.addView(makeActionButton("Scan", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.SIGNAL) {
             if (!wifiManager.hasAllScanPermissions()) requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
             else runWifiScan()

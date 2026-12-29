@@ -2,7 +2,6 @@ package com.entropic.cast.ui
 
 import android.content.Context
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.widget.TextView
@@ -31,22 +30,6 @@ object EntropicCastTheme {
     val TEXT_MUTED: Int = DatumTokens.INK_MUTED
 
     val FONT_MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-
-    fun cardDrawable(
-        context: Context,
-        fillColor: Int = SURFACE,
-        strokeColor: Int = BORDER,
-        radiusDp: Float = DatumTokens.RADIUS_WELL_DP,
-        strokeDp: Float = 1f
-    ): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        setColor(fillColor)
-        setStroke(context.dp(strokeDp).coerceAtLeast(1), strokeColor)
-        cornerRadius = context.dpF(DatumTokens.clampRadiusDp(radiusDp))
-    }
-
-    fun dotDrawable(context: Context, color: Int): GradientDrawable =
-        DatumDrawables.squarePip(context, color)
 
     fun makeBadge(context: Context, label: String, fgColor: Int, bgColor: Int): TextView =
         TextView(context).apply {
