@@ -228,13 +228,23 @@ object CastPipelineIrCompiler {
             else -> PackContainer.HLS_LIVE
         }
         val baseMux = packR?.muxProfile
+        val sinkSupportsMp2t = vec.dlnaSinkMimes.isEmpty() ||
+            vec.dlnaSinkMimes.any {
+                it == "video/mp2t" || it == "video/vnd.dlna.mpeg-tts" || it == "*/*" || it == "video/*"
+            }
+        val probedTsMime = when {
+            sinkSupportsMp2t -> baseMux?.mimeType ?: "video/mp2t"
+            "video/mpeg" in vec.dlnaSinkMimes -> "video/mpeg"
+            else -> baseMux?.mimeType ?: "video/mp2t"
+        }
         val effectiveMime = glovebox.dlnaMimeOverride.takeIf { it.isNotBlank() && container != PackContainer.HLS_LIVE }
             ?: when (container) {
                 PackContainer.HLS_LIVE -> "application/vnd.apple.mpegurl"
-                else -> baseMux?.mimeType ?: "video/mp2t"
+                PackContainer.MPEG_TS_SIZED_1H -> baseMux?.mimeType ?: "video/mp2t"
+                else -> probedTsMime
             }
         val effectiveMux = baseMux?.let { mp ->
-            if (mp.modeKey == MuxProfile.MPEG_TS.modeKey && !glovebox.dlnaOmitOrgPn && glovebox.dlnaMimeOverride.isBlank()) {
+            if (mp.modeKey == MuxProfile.MPEG_TS.modeKey && !glovebox.dlnaOmitOrgPn && effectiveMime == mp.mimeType) {
                 // Keep Q-713 MuxProfile.MPEG_TS instance completely untouched
                 mp
             } else {

@@ -82,8 +82,8 @@ object DlnaFloorPack : ReceiverPack {
                     id = "VIDEO_DLNA_720P30_3M_CBR",
                     slot = CastSlot.VIDEO,
                     packId = packId,
-                    title = "720p30 3M CBR",
-                    description = "1280x720@30, 3 Mbps CBR, 1s IDR for live MPEG-TS.",
+                    title = "720p30 5M VBR (Low-Lat)",
+                    description = "1280x720@30, 5 Mbps VBR (capped 3M on sized TS), 0 B-frames, 1s IDR.",
                     priority = 80,
                     requires = { v, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && v.hasHwAvcEncoder },
                     provides = setOf(CastCapToken.ENC_CBR_READY, CastCapToken.ENC_720P),
@@ -92,9 +92,9 @@ object DlnaFloorPack : ReceiverPack {
                         "width" to "1280",
                         "height" to "720",
                         "fps" to "30",
-                        "bitrateBps" to "3000000",
+                        "bitrateBps" to "5000000",
                         "iFrameSec" to "1",
-                        "bitrateMode" to "cbr"
+                        "bitrateMode" to "vbr"
                     ),
                     weightPoints = 20,
                     realizationRatio = 0.80
@@ -103,8 +103,8 @@ object DlnaFloorPack : ReceiverPack {
                     id = "VIDEO_DLNA_HLS_720P30",
                     slot = CastSlot.VIDEO,
                     packId = packId,
-                    title = "720p30 3M HLS",
-                    description = "1280x720@30 segmented H.264 stream for live HLS.",
+                    title = "720p30 5M HLS (Low-Lat)",
+                    description = "1280x720@30 5 Mbps VBR segmented H.264 stream (0 B-frames) for live HLS.",
                     priority = 76,
                     requires = { v, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && v.hasHwAvcEncoder },
                     provides = setOf(CastCapToken.ENC_HLS_CBR_READY, CastCapToken.ENC_720P),
@@ -113,9 +113,9 @@ object DlnaFloorPack : ReceiverPack {
                         "width" to "1280",
                         "height" to "720",
                         "fps" to "30",
-                        "bitrateBps" to "3000000",
+                        "bitrateBps" to "5000000",
                         "iFrameSec" to "1",
-                        "bitrateMode" to "cbr"
+                        "bitrateMode" to "vbr"
                     ),
                     weightPoints = 20,
                     realizationRatio = 0.76

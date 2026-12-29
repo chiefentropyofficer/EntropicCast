@@ -21,10 +21,13 @@ class DlnaControl(
     private val getLocalIpForTarget: (String) -> String,
     private val getClientFetchCount: () -> Long,
     private val hls: HlsStreamProducer,
-    private val onLog: (ProbeLogEntry) -> Unit
+    private val onLog: (ProbeLogEntry) -> Unit,
+    private val refreshAvTransportUrl: (String) -> String? = { null }
 ) {
     private val dlnaMonitor = DlnaMonitor(onLog)
     private val dlnaGen = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var lastResolvedHost: String = ""
+    @Volatile private var lastResolvedControlUrl: String? = null
 
     fun stopMonitoring() {
         dlnaGen.incrementAndGet()
@@ -39,7 +42,10 @@ class DlnaControl(
     fun sendDlnaStop(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) {
         dlnaGen.incrementAndGet()
         dlnaMonitor.stopMonitoring()
-        val ctrlUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/control"
+        val liveResolved = if (lastResolvedHost == targetHost) lastResolvedControlUrl else null
+        val ctrlUrl = liveResolved?.takeIf { it.isNotBlank() }
+            ?: controlUrlOverride?.takeIf { it.isNotBlank() }
+            ?: "http://$targetHost:$targetPort/AVTransport/control"
         Thread({
             dlnaMonitor.postSoapLogged(
                 ctrlUrl,
@@ -109,8 +115,10 @@ class DlnaControl(
                 }
                 val port = getLocalPort()
                 val streamUrl = "http://$phoneIp:$port$path"
-                val ctrlUrl = ir.talk.avTransportControlUrl.takeIf { it.isNotBlank() }
+                var ctrlUrl = ir.talk.avTransportControlUrl.takeIf { it.isNotBlank() }
                     ?: "http://$targetHost:60099/AVTransport/control"
+                lastResolvedHost = targetHost
+                lastResolvedControlUrl = ctrlUrl
 
                 val didl = if (ir.pack.didlMode == DidlMode.EMPTY_METADATA) {
                     ""
@@ -119,13 +127,21 @@ class DlnaControl(
                 }
 
                 if (ir.talk.stopBeforeSetUri) {
-                    dlnaMonitor.postSoapLogged(
+                    val stopReply = dlnaMonitor.postSoapLogged(
                         ctrlUrl,
                         "urn:schemas-upnp-org:service:AVTransport:1#Stop",
                         STOP_SOAP,
                         "PreStop",
                         connId
                     )
+                    if (!stopReply.ok && (stopReply.status <= 0 || stopReply.status == 404)) {
+                        val fresh = refreshAvTransportUrl(targetHost)
+                        if (!fresh.isNullOrBlank() && fresh != ctrlUrl) {
+                            log(ProbeLevel.OK, "DLNA_REFRESH", "Port hop recovered during PreStop: $ctrlUrl -> $fresh")
+                            ctrlUrl = fresh
+                            lastResolvedControlUrl = fresh
+                        }
+                    }
                     runCatching { Thread.sleep(ir.talk.settleDelayMs) }
                     if (!isMine()) {
                         onDone(false, "Cast stopped during pre-stop settle")
@@ -134,7 +150,7 @@ class DlnaControl(
                 }
 
                 val fetchesBefore = getClientFetchCount()
-                log(ProbeLevel.STEP, "DLNA_CAST", "Pipeline IR [${ir.irHash}] -> $ctrlUrl ($streamUrl, didl=${ir.pack.didlMode.name})")
+                log(ProbeLevel.STEP, "DLNA_CAST", "Pipeline IR [${ir.irHash}] -> $ctrlUrl ($streamUrl, mime=$mime, didl=${ir.pack.didlMode.name})")
                 val setUriSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>$streamUrl</CurrentURI><CurrentURIMetaData>$didl</CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>"""
                 var reply = dlnaMonitor.postSoapLogged(
                     ctrlUrl,
@@ -143,14 +159,45 @@ class DlnaControl(
                     "SetAVTransportURI",
                     connId
                 )
+
+                // Recover immediately from ephemeral UPnP port hops (e.g. Android Cling / CyberLink)
+                if (!reply.ok && (reply.status <= 0 || reply.status == 404) && isMine()) {
+                    SessionTimeline.state("DLNA_REFRESH", "Endpoint unreachable ($ctrlUrl status=${reply.status}) — running SSDP port refresh", connId)
+                    log(ProbeLevel.WARN, "DLNA_REFRESH", "UPnP endpoint unreachable ($ctrlUrl) — refreshing SSDP port for $targetHost...")
+                    val freshUrl = refreshAvTransportUrl(targetHost)
+                    if (!freshUrl.isNullOrBlank()) {
+                        ctrlUrl = freshUrl
+                        lastResolvedControlUrl = freshUrl
+                        SessionTimeline.state("DLNA_REFRESH", "Refreshed AVTransport controlURL -> $freshUrl", connId)
+                        log(ProbeLevel.OK, "DLNA_REFRESH", "Updated AVTransport URL -> $freshUrl; retrying SetAVTransportURI")
+                        if (!isMine()) {
+                            onDone(false, "SetAVTransportURI aborted")
+                            return@execute
+                        }
+                        reply = dlnaMonitor.postSoapLogged(
+                            ctrlUrl,
+                            "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI",
+                            setUriSoap,
+                            "SetAVTransportURI",
+                            connId
+                        )
+                    } else if (reply.status <= 0) {
+                        val offlineMsg = "DLNA renderer offline on $targetHost (TV app closed UPnP service — return to TV home screen or re-probe)"
+                        SessionTimeline.state("DLNA_OFFLINE", offlineMsg, connId)
+                        log(ProbeLevel.FAIL, "DLNA_CAST", offlineMsg)
+                        onDone(false, offlineMsg)
+                        return@execute
+                    }
+                }
+
                 var uriAttempt = 1
                 while (!reply.ok && uriAttempt < 2) {
                     if (!isMine()) {
                         onDone(false, "SetAVTransportURI aborted - superseded")
                         return@execute
                     }
-                    log(ProbeLevel.WARN, "SOAP", "SetAVTransportURI failed (err=${reply.errorCode ?: reply.status}) - retrying once in 2s")
-                    runCatching { Thread.sleep(2000) }
+                    log(ProbeLevel.WARN, "SOAP", "SetAVTransportURI failed (err=${reply.errorCode ?: reply.status}) - retrying once in 1.5s")
+                    runCatching { Thread.sleep(1500) }
                     if (!isMine()) {
                         onDone(false, "SetAVTransportURI aborted")
                         return@execute
@@ -291,19 +338,37 @@ class DlnaControl(
                 val resExtraAttrs = tsProfile?.didlResSizeAndDurationAttrs().orEmpty()
                 val port = getLocalPort()
                 val streamUrl = "http://$phoneIp:$port$path"
-                val ctrlUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/control"
+                var ctrlUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/control"
+                lastResolvedHost = targetHost
+                lastResolvedControlUrl = ctrlUrl
 
                 log(ProbeLevel.STEP, "DLNA_CAST", "Initiating DLNA test cast (mode=$mode) -> $ctrlUrl ($streamUrl)")
                 val didl = """&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="entropic_1" parentID="0" restricted="1"&gt;&lt;dc:title&gt;EntropicCast Live&lt;/dc:title&gt;&lt;upnp:class&gt;$itemClass&lt;/upnp:class&gt;&lt;res protocolInfo="$dlnaProfile"$resExtraAttrs&gt;$streamUrl&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"""
 
                 val setUriSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>$streamUrl</CurrentURI><CurrentURIMetaData>$didl</CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>"""
-                var uriOk = dlnaMonitor.postSoapLogged(
+                var reply = dlnaMonitor.postSoapLogged(
                     ctrlUrl,
                     "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI",
                     setUriSoap,
                     "SetAVTransportURI",
                     connId
-                ).ok
+                )
+                if (!reply.ok && (reply.status <= 0 || reply.status == 404) && isMine()) {
+                    val fresh = refreshAvTransportUrl(targetHost)
+                    if (!fresh.isNullOrBlank()) {
+                        ctrlUrl = fresh
+                        lastResolvedControlUrl = fresh
+                        log(ProbeLevel.OK, "DLNA_REFRESH", "Updated AVTransport URL -> $fresh")
+                        reply = dlnaMonitor.postSoapLogged(
+                            ctrlUrl,
+                            "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI",
+                            setUriSoap,
+                            "SetAVTransportURI",
+                            connId
+                        )
+                    }
+                }
+                var uriOk = reply.ok
                 var uriAttempt = 1
                 while (!uriOk && uriAttempt < 3) {
                     if (!isMine()) {

@@ -263,28 +263,53 @@ class AirPlayUdpStreamer(
                 )
             }
 
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, profile.iFrameIntervalSec)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, profile.bitrateMode)
-                setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
-                profile.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
-                profile.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
-                if (useRealScreen) {
-                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, profile.repeatPreviousFrameAfterUs)
-                    setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+            fun buildAirPlayFormat(lowLatencyExtras: Boolean): MediaFormat =
+                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, profile.iFrameIntervalSec)
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, profile.bitrateMode)
+                    setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                    if (lowLatencyExtras) {
+                        setInteger(MediaFormat.KEY_LATENCY, 1)
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    } else {
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    }
+                    profile.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
+                    profile.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
+                    if (useRealScreen) {
+                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, profile.repeatPreviousFrameAfterUs)
+                        setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+                    }
                 }
+
+            var enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec = enc
+            try {
+                enc.configure(buildAirPlayFormat(lowLatencyExtras = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (_: Throwable) {
+                runCatching { enc.release() }
+                enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                codec = enc
+                enc.configure(buildAirPlayFormat(lowLatencyExtras = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             }
+            val activeCodec = enc
+            val surf = activeCodec.createInputSurface()
+            inputSurface = surf
+            activeCodec.start()
 
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = codec.createInputSurface()
-            codec.start()
-
-            if (useHubScreen && captureHub != null && inputSurface != null) {
-                val ok = captureHub.attachOutputSurface(inputSurface, width, height, connId) {
+            if (useHubScreen && captureHub != null) {
+                val ok = captureHub.attachOutputSurface(
+                    targetSurface = surf,
+                    width = width,
+                    height = height,
+                    fps = fps,
+                    steadyPacing = false,
+                    connId = connId
+                ) {
                     if (!run.stopFlag.get()) {
                         stopReason.compareAndSet("user_stop", "capture_revoked")
                         run.stopFlag.set(true)
@@ -305,7 +330,7 @@ class AirPlayUdpStreamer(
                     width = width,
                     height = height,
                     densityDpi = dpi,
-                    targetSurface = inputSurface,
+                    targetSurface = surf,
                     connId = connId,
                     onRevoked = {
                         if (!run.stopFlag.get()) {
@@ -321,7 +346,7 @@ class AirPlayUdpStreamer(
                 }
             }
 
-            SessionTimeline.state("ENC_FMT", "lane=${if (mirror != null) "7100" else "udp"} src=${if (useRealScreen) "screen" else "pattern"} profile=${profile.id} input=${codec.inputFormat} output=${codec.outputFormat}", connId)
+            SessionTimeline.state("ENC_FMT", "lane=${if (mirror != null) "7100" else "udp"} src=${if (useRealScreen) "screen" else "pattern"} profile=${profile.id} input=${activeCodec.inputFormat} output=${activeCodec.outputFormat}", connId)
             log(ProbeLevel.OK, "AIRPLAY_UDP", "Hardware encoder active. Streaming ${if (useRealScreen) "REAL SCREEN (TCP 7100)" else if (mirror != null) "test pattern (TCP 7100)" else "test pattern (UDP)"} -> $host:$port")
 
             val bufferInfo = MediaCodec.BufferInfo()
@@ -386,17 +411,17 @@ class AirPlayUdpStreamer(
 
                 if (!useRealScreen) {
                     localSeq++
-                    val canvas = inputSurface.lockHardwareCanvas()
+                    val canvas = surf.lockHardwareCanvas()
                     AirPlayTestPattern.draw(canvas, width, height, localSeq, renderPaint, timeFmt, mirror != null, port)
-                    inputSurface.unlockCanvasAndPost(canvas)
+                    surf.unlockCanvasAndPost(canvas)
                 }
 
                 val dequeueTimeoutUs = if (useRealScreen) 20_000L else 10_000L
                 var drained = false
                 while (!drained && !run.stopFlag.get()) {
-                    val outIndex = codec.dequeueOutputBuffer(bufferInfo, dequeueTimeoutUs)
+                    val outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, dequeueTimeoutUs)
                     if (outIndex >= 0) {
-                        val outBuf = codec.getOutputBuffer(outIndex)
+                        val outBuf = activeCodec.getOutputBuffer(outIndex)
                         if (outBuf != null && bufferInfo.size > 0) {
                             val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                             val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
@@ -470,10 +495,10 @@ class AirPlayUdpStreamer(
                                 }
                             }
                         }
-                        codec.releaseOutputBuffer(outIndex, false)
+                        activeCodec.releaseOutputBuffer(outIndex, false)
                         emitHeartbeatAndStatsIfDue()
                     } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        val newFmt = codec.outputFormat
+                        val newFmt = activeCodec.outputFormat
                         SessionTimeline.state("ENC_FMT", "INFO_OUTPUT_FORMAT_CHANGED $newFmt", connId)
                         val sps = AirPlayPacketFramer.extractNalFromCsd(newFmt, "csd-0")
                         val pps = AirPlayPacketFramer.extractNalFromCsd(newFmt, "csd-1")

@@ -35,10 +35,10 @@ import com.entropic.cast.conduit.PreparedLaunch
 import com.entropic.cast.conduit.VisualFeedback
 import com.entropic.cast.diag.AuditRunner
 import com.entropic.cast.log.SessionTimeline
+import com.entropic.cast.model.ActiveWifiLink
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import com.entropic.cast.model.ReceiverVector
-import com.entropic.cast.model.WifiTarget
 import com.entropic.cast.net.WifiTargetManager
 import com.entropic.cast.probe.AirPlayRtspClient
 import com.entropic.cast.probe.CastProbeEngine
@@ -61,11 +61,12 @@ import java.util.Locale
  * EntropicCast main activity on the 3-band ENTROPIC // DATUM layout:
  * - Band 1 (40dp Top Spine): status pip, EntropicCast, live status, Stop button, Master Log badge.
  * - Band 2 (Stage):
- *     * Probe (Home): Run Probe / Stop Cast primary action, inline Conduit Probe prompt ->
- *       Top-3 candidate adapter buttons -> auto-opening Cast Feedback tab (Black screen /
- *       Loading / Casting) + automatic Master Log self-healing, and live Master Console.
- *     * Settings: all Direct Wi-Fi, manual lanes, ConduitCube IR workbench, and diagnostics
- *       tucked into 4 collapsed-by-default Datum accordions.
+ *     * Probe (Home): live OS Wi-Fi sync bar, Run Probe / Stop Cast primary action, inline
+ *       Conduit Probe prompt -> Top-3 candidate adapter buttons -> auto-opening Cast Feedback
+ *       tab (Black screen / Loading / Casting) + automatic Master Log self-healing, and live
+ *       Master Console.
+ *     * Settings: OS Wi-Fi switcher, LAN displays, manual lanes, ConduitCube IR workbench, and
+ *       diagnostics tucked into 4 collapsed-by-default Datum accordions.
  * - Band 3 (56dp Nav Bar): shared 2-slot CastNavBar (Probe | Settings).
  */
 class MainActivity : Activity() {
@@ -82,7 +83,6 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var destroyed = false
     private var activeDialog: Dialog? = null
-    private var connectingWifi = false
     private var probingNow = false
     private var feedbackProcessing = false
 
@@ -109,6 +109,8 @@ class MainActivity : Activity() {
     private lateinit var settingsPane: SettingsDebugPane
     private lateinit var navBarHost: LinearLayout
 
+    private lateinit var homeWifiDot: View
+    private lateinit var homeWifiText: TextView
     private lateinit var primaryActionBtn: TextView
     private lateinit var switchDisplayBtn: TextView
     private lateinit var conduitStageContainer: LinearLayout
@@ -121,10 +123,11 @@ class MainActivity : Activity() {
     private var activeLaunch: PreparedLaunch? = null
     private var pendingCaptureAction: PendingCaptureAction? = null
 
-    private var targets: List<WifiTarget> = emptyList()
     private var lanReceivers: List<LanReceiver> = emptyList()
     private var lastLanHost: String = ""
     private var lastLanPorts: Set<Int> = emptySet()
+    private var lastPhoneIp: String = ""
+    private var lastLinkSig: String = ""
 
     private fun uiAlive(): Boolean = !destroyed && !isDestroyed && !isFinishing
 
@@ -218,6 +221,11 @@ class MainActivity : Activity() {
             autoAppendToMasterLog("ABORT", "mode=${mode.label} reason=$reason")
         }
 
+        // Observe live OS Wi-Fi transitions (both WLAN and no-internet SoftAP dongles)
+        wifiManager.startObservingOsWifi { link ->
+            postUi { onOsWifiLinkSynced(link, fromCallback = true) }
+        }
+
         selectTab(activeTab)
         if (intent?.action == ACTION_OPEN_PICKER) {
             settingsPane.expandWifiAccordion()
@@ -227,8 +235,10 @@ class MainActivity : Activity() {
         settingsPane.refreshSinkButton(sinkServer.isRunning())
         settingsPane.refreshAirPlayConfig(airPlayStreamer.useQ3232Timestamps, airPlayStreamer.videoProfile)
         settingsPane.refreshCaptureSource(conduit.getCaptureSource())
+        settingsPane.refreshTsDiskCapture(SessionTimeline.tsDiskCaptureEnabled)
         inspectEncoders()
-        refreshActiveLink()
+        wifiManager.bindToActiveWifiForLan()
+        onOsWifiLinkSynced(wifiManager.inspectActiveWifiLink(), fromCallback = false)
         refreshHomeStage()
         appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "INIT", "EntropicCast ready — tap Run Probe to inspect a display"))
         requestMissingStartupPermissions()
@@ -244,9 +254,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        wifiManager.bindToActiveWifiForLan()
         refreshCastControls()
         refreshPrimaryButton()
-        refreshActiveLink()
+        onOsWifiLinkSynced(wifiManager.inspectActiveWifiLink(), fromCallback = false)
         settingsPane.refreshSinkButton(sinkServer.isRunning())
     }
 
@@ -264,7 +275,6 @@ class MainActivity : Activity() {
         captureHub.release()
         sinkServer.shutdown()
         lanScanner.shutdown()
-        wifiManager.unregisterScanReceiver()
         probeEngine.shutdown()
         airPlayStreamer.shutdown()
         testStreamServer.shutdown()
@@ -286,15 +296,15 @@ class MainActivity : Activity() {
         if (needed.isNotEmpty()) {
             requestPermissions(needed.distinct().toTypedArray(), REQ_WIFI_PERM)
         } else {
-            runBackgroundWifiDiscovery(silent = true)
+            runLanDiscoveryOnly(silent = true)
         }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        refreshActiveLink()
+        onOsWifiLinkSynced(wifiManager.inspectActiveWifiLink(), fromCallback = false)
         if (requestCode == REQ_WIFI_PERM && wifiManager.hasAllScanPermissions()) {
-            runBackgroundWifiDiscovery(silent = true)
+            runLanDiscoveryOnly(silent = true)
         }
     }
 
@@ -409,8 +419,48 @@ class MainActivity : Activity() {
     private fun buildProbeHomePane(): LinearLayout {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(10))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
+
+        // Row 0: Live OS Wi-Fi sync strip (single source of truth = Android OS Wi-Fi keychain)
+        val wifiStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+            background = DatumDrawables.flatPlate(this@MainActivity, DatumTokens.PLATE, DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        homeWifiDot = View(this).apply {
+            background = DatumDrawables.squarePip(this@MainActivity, DatumTokens.INK_SECONDARY)
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(8) }
+        }
+        homeWifiText = TextView(this).apply {
+            text = "Wi-Fi: checking OS..."
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val switchWifiBtn = TextView(this).apply {
+            text = "Switch Wi-Fi"
+            setTextColor(DatumTokens.SIGNAL)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = DatumDrawables.flatPlate(this@MainActivity, DatumTokens.WELL, DatumTokens.SIGNAL, DatumTokens.RADIUS_WELL_DP)
+            setOnClickListener { wifiManager.openOsWifiSettings(this@MainActivity) }
+        }
+        wifiStrip.addView(homeWifiDot)
+        wifiStrip.addView(homeWifiText)
+        wifiStrip.addView(switchWifiBtn)
+        root.addView(wifiStrip)
 
         // Row 1: Primary Run Probe / Stop Cast button + compact Switch display button
         val actionRow = LinearLayout(this).apply {
@@ -488,7 +538,7 @@ class MainActivity : Activity() {
         settingsPane.rootScroll.visibility = if (slot == CastNavSlot.SETTINGS) View.VISIBLE else View.GONE
         if (slot == CastNavSlot.SETTINGS) {
             refreshWorkbench()
-            refreshActiveLink()
+            onOsWifiLinkSynced(wifiManager.inspectActiveWifiLink(), fromCallback = false)
         }
         navBarHost.removeAllViews()
         navBarHost.addView(CastNavBar.build(this, activeTab) { selectTab(it) })
@@ -615,15 +665,30 @@ class MainActivity : Activity() {
 
     /**
      * One-tap Run Probe:
-     *  - Binds non-VPN Wi-Fi & checks VPN status.
-     *  - On SoftAP direct Wi-Fi (no internet + valid gateway IP), probes gateway directly.
+     *  - Syncs live to whichever Wi-Fi Android OS is connected to & binds process sockets to wlan0.
+     *  - If Wi-Fi is not connected, opens the OS Wi-Fi switcher directly.
+     *  - On SoftAP direct Wi-Fi (no internet + valid gateway IP), always probes the dongle gateway
+     *    unless the manual override IP is on the same /24 subnet (prevents stale previous-LAN IPs).
      *  - On Home WLAN, discovers LAN receivers first: 1 hit -> probes immediately; >1 or 0 hits -> Display Chooser.
      */
     private fun onRunProbeRequested() {
         SessionTimeline.setButton("RUN_PROBE")
-        refreshActiveLink()
         val lanBound = wifiManager.bindToActiveWifiForLan()
         val link = wifiManager.inspectActiveWifiLink()
+        onOsWifiLinkSynced(link, fromCallback = false)
+
+        if (!link.connected) {
+            appendLog(
+                ProbeLogEntry(
+                    System.currentTimeMillis(), ProbeLevel.WARN, "LINK",
+                    "No OS Wi-Fi connected — opening Android Wi-Fi settings"
+                )
+            )
+            Toast.makeText(this, "Connect to your TV's Wi-Fi or dongle in OS Settings", Toast.LENGTH_SHORT).show()
+            wifiManager.openOsWifiSettings(this)
+            return
+        }
+
         val vpn = wifiManager.isVpnActive()
         if (vpn) {
             appendLog(
@@ -643,7 +708,10 @@ class MainActivity : Activity() {
         val manualHost = settingsPane.getHostText()
         // Case 1: SoftAP / Direct Wi-Fi dongle (no internet, gateway is the dongle)
         if (!link.hasInternet && link.gatewayIp.isNotBlank()) {
-            val target = manualHost.ifBlank { link.gatewayIp }
+            val manualMatchesSubnet = manualHost.isNotBlank() &&
+                link.phoneIp.isNotBlank() &&
+                wifiManager.isSameSlash24(manualHost, link.phoneIp)
+            val target = if (manualMatchesSubnet) manualHost else link.gatewayIp
             settingsPane.setHostText(target)
             probeSpecificHost(target, label = link.ssid.ifBlank { target }, extraPorts = emptySet())
             return
@@ -662,7 +730,7 @@ class MainActivity : Activity() {
                 if (note == "LAN scan already running") return@postUi
                 lanReceivers = found
                 settingsPane.renderLanReceivers(found)
-                settingsPane.setWifiStatus(note)
+                settingsPane.setLanStatus(note)
                 if (!forceChooser && found.size == 1) {
                     val rx = found.first()
                     lastLanHost = rx.hostIp
@@ -690,9 +758,7 @@ class MainActivity : Activity() {
                                 probeSpecificHost(ip, label = ip, extraPorts = if (ip == lastLanHost) lastLanPorts else emptySet())
                             },
                             onOpenWifiSettings = {
-                                selectTab(CastNavSlot.SETTINGS)
-                                settingsPane.expandWifiAccordion()
-                                runBackgroundWifiDiscovery(silent = false)
+                                wifiManager.openOsWifiSettings(this)
                             }
                         )
                     )
@@ -959,16 +1025,16 @@ class MainActivity : Activity() {
     }
 
     private fun buildSettingsCallbacks(): SettingsDebugPane.Callbacks = object : SettingsDebugPane.Callbacks {
+        override fun onOpenOsWifiSettings() {
+            wifiManager.openOsWifiSettings(this@MainActivity)
+        }
+
         override fun onProbeManualIp(host: String) {
             probeSpecificHost(host, label = host, extraPorts = if (host == lastLanHost) lastLanPorts else emptySet())
         }
 
-        override fun onScanWifiAndLan() {
-            if (!wifiManager.hasAllScanPermissions()) {
-                requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
-            } else {
-                runBackgroundWifiDiscovery(silent = false)
-            }
+        override fun onScanLanReceivers() {
+            runLanDiscoveryOnly(silent = false)
         }
 
         override fun onPickLanReceiver(rx: LanReceiver) {
@@ -976,26 +1042,6 @@ class MainActivity : Activity() {
             lastLanPorts = rx.ports
             settingsPane.setHostText(rx.hostIp)
             probeSpecificHost(rx.hostIp, label = "${rx.name} (${rx.hostIp})", extraPorts = rx.ports)
-        }
-
-        override fun onPickWifiTarget(target: WifiTarget) {
-            if (target.securityLabel == "WEP" || target.securityLabel == "EAP") {
-                Toast.makeText(this@MainActivity, "${target.securityLabel} Wi-Fi is not supported for direct binding", Toast.LENGTH_SHORT).show()
-            } else if (target.requiresPassword) {
-                showTrackedDialog(
-                    WifiTargetRowView.showPasswordDialog(
-                        this@MainActivity, target, wifiManager.savedPasswordFor(target.ssid),
-                        onConnect = { pw -> connectToWifiTarget(target, pw) },
-                        onForget = {
-                            wifiManager.forgetPasswordFor(target.ssid)
-                            targets = wifiManager.readCachedTargets()
-                            settingsPane.renderWifiTargets(targets)
-                        }
-                    )
-                )
-            } else {
-                connectToWifiTarget(target, null)
-            }
         }
 
         override fun onToggleCaptureSource() {
@@ -1010,12 +1056,26 @@ class MainActivity : Activity() {
             refreshHomeStage()
         }
 
+        override fun onToggleTsDiskCapture() {
+            val next = !SessionTimeline.tsDiskCaptureEnabled
+            SessionTimeline.tsDiskCaptureEnabled = next
+            settingsPane.refreshTsDiskCapture(next)
+            appendLog(
+                ProbeLogEntry(
+                    System.currentTimeMillis(),
+                    ProbeLevel.INFO,
+                    "DIAG",
+                    "TS 2MB disk dump ${if (next) "ENABLED (/Downloads)" else "DISABLED (zero flash I/O jitter)"}"
+                )
+            )
+        }
+
         override fun onManualCastMode(mode: CastStreamHandler.Mode) {
             onManualLaneClicked(mode)
         }
 
         override fun onOpenHandshake() {
-            refreshActiveLink()
+            onOsWifiLinkSynced(wifiManager.inspectActiveWifiLink(), fromCallback = false)
             val h = settingsPane.getHostText()
             if (h.isEmpty() || h == "0.0.0.0" || h == "255.255.255.255" || h.any { it.isWhitespace() }) {
                 Toast.makeText(this@MainActivity, "Enter or select a valid target IP first", Toast.LENGTH_SHORT).show()
@@ -1135,7 +1195,8 @@ class MainActivity : Activity() {
         }
 
         override fun onRefreshLink() {
-            refreshActiveLink()
+            wifiManager.bindToActiveWifiForLan()
+            onOsWifiLinkSynced(wifiManager.inspectActiveWifiLink(), fromCallback = false)
         }
 
         override fun onSaveMasterLog() {
@@ -1145,8 +1206,8 @@ class MainActivity : Activity() {
     }
 
     private fun onManualLaneClicked(mode: CastStreamHandler.Mode) {
-        refreshActiveLink()
         wifiManager.bindToActiveWifiForLan()
+        onOsWifiLinkSynced(wifiManager.inspectActiveWifiLink(), fromCallback = false)
         if (castHandler.isRunning(mode) || castHandler.pendingMode() == mode) {
             SessionTimeline.setButton("${mode.label}:STOP")
             castHandler.stopMode(mode, "${mode.label} manual stop")
@@ -1177,49 +1238,17 @@ class MainActivity : Activity() {
         Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start refused", Toast.LENGTH_SHORT).show()
     }
 
-    private fun runBackgroundWifiDiscovery(silent: Boolean) {
+    private fun runLanDiscoveryOnly(silent: Boolean) {
         wifiManager.bindToActiveWifiForLan()
-        if (!silent) settingsPane.setWifiStatus("Scanning Wi-Fi + LAN receivers...")
+        if (!silent) settingsPane.setLanStatus("Scanning LAN receivers...")
         lanScanner.scan { foundLan, lanNote ->
             postUi {
                 if (lanNote != "LAN scan already running") {
                     lanReceivers = foundLan
                     settingsPane.renderLanReceivers(foundLan)
                 }
-                settingsPane.setWifiStatus(if (targets.isNotEmpty()) "${targets.size} SSID(s) · $lanNote" else lanNote)
+                settingsPane.setLanStatus(lanNote)
                 refreshPrimaryButton()
-            }
-        }
-        wifiManager.startScan { found, note ->
-            postUi {
-                targets = found
-                settingsPane.setWifiStatus(if (lanReceivers.isNotEmpty()) "$note · ${lanReceivers.size} LAN" else note)
-                if (!silent) {
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), if (note.startsWith("BLOCKED")) ProbeLevel.FAIL else ProbeLevel.INFO, "WIFI", note))
-                }
-                settingsPane.renderWifiTargets(found)
-            }
-        }
-    }
-
-    private fun connectToWifiTarget(t: WifiTarget, pw: String?) {
-        if (connectingWifi) {
-            Toast.makeText(this, "Wi-Fi binding already in progress", Toast.LENGTH_SHORT).show()
-            return
-        }
-        connectingWifi = true
-        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "LINK", "Binding without internet to ${t.ssid}..."))
-        wifiManager.connectAndBindWithoutInternet(t.ssid, pw) { ok, msg, gw ->
-            postUi {
-                connectingWifi = false
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "LINK", msg))
-                refreshActiveLink()
-                targets = wifiManager.readCachedTargets()
-                settingsPane.renderWifiTargets(targets)
-                if (ok && !gw.isNullOrBlank()) {
-                    settingsPane.setHostText(gw)
-                    probeSpecificHost(gw, label = "${t.ssid} ($gw)", extraPorts = emptySet())
-                }
             }
         }
     }
@@ -1235,17 +1264,83 @@ class MainActivity : Activity() {
         settingsPane.updateWorkbenchText(conduit.causalLedgerSummary())
     }
 
-    private fun refreshActiveLink() {
-        val link = wifiManager.inspectActiveWifiLink()
-        val text = buildString {
+    private fun onOsWifiLinkSynced(link: ActiveWifiLink, fromCallback: Boolean) {
+        val sig = "${link.connected}|${link.ssid}|${link.phoneIp}|${link.gatewayIp}|${link.hasInternet}"
+        val changed = sig != lastLinkSig
+        val subnetChanged = link.phoneIp.isNotBlank() &&
+            lastPhoneIp.isNotBlank() &&
+            !wifiManager.isSameSlash24(lastPhoneIp, link.phoneIp)
+        val currentManual = settingsPane.getHostText()
+        val manualStale = link.phoneIp.isNotBlank() &&
+            currentManual.isNotBlank() &&
+            !wifiManager.isSameSlash24(currentManual, link.phoneIp)
+
+        if (subnetChanged || manualStale) {
+            settingsPane.setHostText("")
+            lastLanHost = ""
+            lastLanPorts = emptySet()
+            lanReceivers = emptyList()
+            settingsPane.renderLanReceivers(emptyList())
+            settingsPane.setLanStatus("Wi-Fi switched — tap Run Probe or Scan LAN")
+            if (!castHandler.isBusy() && !probingNow) {
+                activeLaunch = null
+                lastConduitUi = conduit.clearCurrentTarget(link.ssid.ifBlank { "OS Wi-Fi synced" })
+                homeStage = HomeStage.IDLE
+                refreshHomeStage()
+                refreshWorkbench()
+                refreshPrimaryButton()
+            }
+        }
+
+        if (link.connected && !link.hasInternet && link.gatewayIp.isNotBlank() && settingsPane.getHostText().isBlank()) {
+            settingsPane.setHostText(link.gatewayIp)
+        }
+
+        // Update Home OS Wi-Fi strip
+        homeWifiDot.background = DatumDrawables.squarePip(
+            this,
+            if (link.connected) DatumTokens.PROVEN else DatumTokens.CAUTION
+        )
+        homeWifiText.text = when {
+            !link.connected -> "Wi-Fi: Not connected (tap Switch Wi-Fi)"
+            !link.hasInternet && link.gatewayIp.isNotBlank() ->
+                "Direct Wi-Fi: ${link.ssid} · ${link.gatewayIp}"
+            else ->
+                "WLAN: ${link.ssid} · ${link.phoneIp}"
+        }
+        homeWifiText.setTextColor(if (link.connected) DatumTokens.INK else DatumTokens.CAUTION)
+
+        // Update Settings OS Wi-Fi summary & Diagnostics link block
+        val osSummary = if (link.connected) {
+            val modeLabel = if (link.hasInternet) "WLAN (internet)" else "Direct SoftAP (no internet)"
+            "SSID: ${link.ssid} · $modeLabel\nPhone: ${link.phoneIp} · Gateway: ${link.gatewayIp.ifBlank { "-" }}"
+        } else {
+            "Not connected to Wi-Fi.\nTap Switch Wi-Fi in OS Settings to connect."
+        }
+        settingsPane.updateOsWifiSummary(osSummary)
+
+        val diagTextStr = buildString {
             appendLine("Wi-Fi: ${if (link.connected) link.ssid else "Not connected"} · Internet=${link.hasInternet}")
             appendLine("Phone: ${link.phoneIp.ifBlank { "-" }} · Gateway: ${link.gatewayIp.ifBlank { "-" }}")
             appendLine("Radio: ${link.linkSpeedMbps} Mbps · ${link.rssiDbm} dBm · ${link.frequencyMhz} MHz")
             append("Perms: fine=${wifiManager.hasFineLocation()} · nearby=${wifiManager.hasNearbyWifi()} · loc=${wifiManager.isLocationServiceEnabled()}")
         }
-        settingsPane.updateLinkInfo(text)
-        if (link.gatewayIp.isNotBlank() && !link.hasInternet && settingsPane.getHostText().isBlank()) {
-            settingsPane.setHostText(link.gatewayIp)
+        settingsPane.updateLinkInfo(diagTextStr)
+
+        if (changed) {
+            val hadPrevious = lastLinkSig.isNotBlank()
+            lastLinkSig = sig
+            if (link.phoneIp.isNotBlank()) lastPhoneIp = link.phoneIp
+            if (fromCallback || hadPrevious) {
+                val msg = if (link.connected) {
+                    val kind = if (link.hasInternet) "WLAN" else "Direct SoftAP"
+                    "OS Wi-Fi synced ($kind): ssid=${link.ssid} ip=${link.phoneIp} gw=${link.gatewayIp.ifBlank { "-" }}"
+                } else {
+                    "OS Wi-Fi disconnected"
+                }
+                SessionTimeline.state("WIFI_SYNC", msg)
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), if (link.connected) ProbeLevel.OK else ProbeLevel.WARN, "LINK", msg))
+            }
         }
     }
 

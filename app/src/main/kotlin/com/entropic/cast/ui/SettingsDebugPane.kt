@@ -1,6 +1,7 @@
 package com.entropic.cast.ui
 
 import android.content.Context
+import android.graphics.Color
 import android.graphics.Typeface
 import android.text.Editable
 import android.text.TextWatcher
@@ -14,7 +15,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.entropic.cast.conduit.CaptureSource
 import com.entropic.cast.model.ProbeLogEntry
-import com.entropic.cast.model.WifiTarget
 import com.entropic.cast.probe.LanReceiver
 import com.entropic.cast.stream.AirPlayVideoProfile
 import com.entropic.cast.stream.CastStreamHandler
@@ -25,17 +25,21 @@ import java.util.Locale
 /**
  * Tucked-away Settings / Debug workbench pane organized into 4 collapsed-by-default
  * ENTROPIC // DATUM accordions with smooth sticky-bottom auto-scroll on expand.
+ *
+ * Wi-Fi connections and saved credentials are owned solely by Android OS Settings;
+ * EntropicCast auto-syncs live to whichever Wi-Fi the OS connects to.
  */
 internal class SettingsDebugPane(
     private val context: Context,
     private val callbacks: Callbacks
 ) {
     interface Callbacks {
+        fun onOpenOsWifiSettings()
         fun onProbeManualIp(host: String)
-        fun onScanWifiAndLan()
+        fun onScanLanReceivers()
         fun onPickLanReceiver(rx: LanReceiver)
-        fun onPickWifiTarget(target: WifiTarget)
         fun onToggleCaptureSource()
+        fun onToggleTsDiskCapture()
         fun onManualCastMode(mode: CastStreamHandler.Mode)
         fun onOpenHandshake()
         fun onToggleSink()
@@ -67,11 +71,12 @@ internal class SettingsDebugPane(
     private val accordions = ArrayList<AccordionHandle>()
     private lateinit var wifiAccordion: AccordionHandle
 
+    private lateinit var osWifiSummaryText: TextView
     private lateinit var hostInput: EditText
-    private lateinit var wifiStatusText: TextView
+    private lateinit var lanStatusText: TextView
     private lateinit var lanListContainer: LinearLayout
-    private lateinit var wifiListContainer: LinearLayout
     private lateinit var captureSourceBtn: TextView
+    private lateinit var tsCaptureBtn: TextView
     private lateinit var sinkToggleBtn: TextView
     private lateinit var phaseASummary: TextView
     private lateinit var d1Btn: TextView
@@ -80,9 +85,8 @@ internal class SettingsDebugPane(
     private lateinit var linkInfoText: TextView
     private lateinit var encoderLabel: TextView
 
-    private var wifiQuery: String = ""
+    private var lanQuery: String = ""
     private var cachedLanReceivers: List<LanReceiver> = emptyList()
-    private var cachedWifiTargets: List<WifiTarget> = emptyList()
 
     init {
         rootScroll = ScrollView(context).apply {
@@ -102,17 +106,17 @@ internal class SettingsDebugPane(
             setPadding(context.dp(2), 0, 0, context.dp(2))
         })
         col.addView(TextView(context).apply {
-            text = "Expand a section below for Direct Wi-Fi, manual lanes, ConduitCube IR, or diagnostics."
+            text = "Wi-Fi is managed by Android OS Settings and auto-synced live."
             setTextColor(DatumTokens.INK_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(context.dp(2), 0, 0, context.dp(10))
         })
 
-        // 1. Displays & Direct Wi-Fi (SoftAP)
+        // 1. Displays & OS Wi-Fi
         wifiAccordion = addAccordion(
             col = col,
-            title = "Displays & Direct Wi-Fi",
-            subtitle = "LAN receivers, SoftAP Wi-Fi targets, manual IP & scan",
+            title = "Displays & OS Wi-Fi",
+            subtitle = "Switch OS Wi-Fi (shared keychain), scan LAN displays & manual IP",
             isFirst = true,
             content = buildDisplaysContent()
         )
@@ -139,7 +143,7 @@ internal class SettingsDebugPane(
         addAccordion(
             col = col,
             title = "Diagnostics & link",
-            subtitle = "TV screen markers, Wi-Fi link, H.264 encoder, Save Master Log",
+            subtitle = "TV screen markers, Wi-Fi link, H.264 encoder, TS dump & Save Master Log",
             isFirst = false,
             content = buildDiagnosticsContent()
         )
@@ -210,7 +214,7 @@ internal class SettingsDebugPane(
             DatumDrawables.selectionRow(
                 context = context,
                 bgColor = DatumTokens.GROUND,
-                topRuleColor = if (isFirst) DatumTokens.RULE else android.graphics.Color.TRANSPARENT
+                topRuleColor = if (isFirst) DatumTokens.RULE else Color.TRANSPARENT
             )
         } else {
             DatumDrawables.hairlineBorder(context, DatumTokens.PLATE, top = isFirst, bottom = true)
@@ -235,7 +239,31 @@ internal class SettingsDebugPane(
     private fun buildDisplaysContent(): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
 
-        addView(makeSubLabel("Target IP override"))
+        addView(makeSubLabel("Active OS Wi-Fi (auto-synced)"))
+        osWifiSummaryText = TextView(context).apply {
+            text = "Checking OS Wi-Fi..."
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(context.dp(10), context.dp(8), context.dp(10), context.dp(8))
+            background = DatumDrawables.recessedWell(context)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = context.dp(8) }
+        }
+        addView(osWifiSummaryText)
+
+        addView(
+            makeBtn("Switch Wi-Fi in OS Settings", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.SIGNAL) {
+                callbacks.onOpenOsWifiSettings()
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = context.dp(12) }
+        )
+
+        addView(makeSubLabel("Manual target IP override"))
         val ipRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -244,7 +272,7 @@ internal class SettingsDebugPane(
             ).apply { bottomMargin = context.dp(10) }
         }
         hostInput = EditText(context).apply {
-            hint = "Target IP (auto or manual)"
+            hint = "Target IP (auto-synced on Wi-Fi switch)"
             setHintTextColor(DatumTokens.INK_MUTED)
             setTextColor(DatumTokens.INK)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -258,7 +286,7 @@ internal class SettingsDebugPane(
             }
         }
         ipRow.addView(hostInput)
-        ipRow.addView(makeBtn("Probe IP", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.SIGNAL) {
+        ipRow.addView(makeBtn("Probe IP", DatumTokens.PLATE, DatumTokens.INK, DatumTokens.RULE_ACTIVE) {
             callbacks.onProbeManualIp(hostInput.text.toString().trim())
         })
         addView(ipRow)
@@ -280,7 +308,7 @@ internal class SettingsDebugPane(
             }
         }
         val searchInput = EditText(context).apply {
-            hint = "Filter displays & SSIDs..."
+            hint = "Filter LAN displays..."
             setHintTextColor(DatumTokens.INK_MUTED)
             setTextColor(DatumTokens.INK)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -300,42 +328,31 @@ internal class SettingsDebugPane(
         searchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                wifiQuery = s?.toString().orEmpty()
-                clearBtn.visibility = if (wifiQuery.isNotBlank()) View.VISIBLE else View.GONE
+                lanQuery = s?.toString().orEmpty()
+                clearBtn.visibility = if (lanQuery.isNotBlank()) View.VISIBLE else View.GONE
                 renderLanReceivers(cachedLanReceivers)
-                renderWifiTargets(cachedWifiTargets)
             }
             override fun afterTextChanged(s: Editable?) {}
         })
         searchWell.addView(searchInput)
         searchWell.addView(clearBtn)
         searchRow.addView(searchWell)
-        searchRow.addView(makeBtn("Scan", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.SIGNAL) {
-            callbacks.onScanWifiAndLan()
+        searchRow.addView(makeBtn("Scan LAN", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.SIGNAL) {
+            callbacks.onScanLanReceivers()
         })
         addView(searchRow)
 
-        wifiStatusText = TextView(context).apply {
+        lanStatusText = TextView(context).apply {
             text = "Idle"
             setTextColor(DatumTokens.INK_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.MONOSPACE
-            setPadding(context.dp(2), 0, 0, context.dp(8))
+            setPadding(context.dp(2), 0, 0, context.dp(6))
         }
-        addView(wifiStatusText)
+        addView(lanStatusText)
 
-        addView(makeSubLabel("On this Wi-Fi (LAN receivers)"))
-        lanListContainer = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = context.dp(10) }
-        }
+        lanListContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         addView(lanListContainer)
-
-        addView(makeSubLabel("Direct Wi-Fi displays (SoftAP)"))
-        wifiListContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        addView(wifiListContainer)
     }
 
     private fun buildManualLanesContent(): LinearLayout = LinearLayout(context).apply {
@@ -475,6 +492,13 @@ internal class SettingsDebugPane(
         }
         addView(encoderLabel)
 
+        tsCaptureBtn = makeBtn("TS 2MB disk dump: off (zero flash jitter)", DatumTokens.PLATE, DatumTokens.INK_SECONDARY) {
+            callbacks.onToggleTsDiskCapture()
+        }
+        addView(tsCaptureBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = context.dp(8) })
+
         addView(makeRow(
             makeBtn("Location settings", DatumTokens.PLATE, DatumTokens.CAUTION) { callbacks.onOpenLocationSettings() },
             makeBtn("Refresh link", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.SIGNAL) { callbacks.onRefreshLink() }
@@ -489,12 +513,24 @@ internal class SettingsDebugPane(
 
     fun getHostText(): String = hostInput.text.toString().trim()
     fun setHostText(ip: String) { hostInput.setText(ip) }
-    fun setWifiStatus(text: String) { wifiStatusText.text = text }
+    fun setLanStatus(text: String) { lanStatusText.text = text }
+    fun updateOsWifiSummary(text: String) { osWifiSummaryText.text = text }
     fun updateLinkInfo(text: String) { linkInfoText.text = text }
     fun updateEncoderInfo(text: String) { encoderLabel.text = text }
     fun getLinkInfoText(): CharSequence = linkInfoText.text
     fun getEncoderInfoText(): CharSequence = encoderLabel.text
     fun updateWorkbenchText(text: String) { conduitWorkbenchText.text = text }
+
+    fun refreshTsDiskCapture(enabled: Boolean) {
+        tsCaptureBtn.text = if (enabled) "TS 2MB disk dump: ON (writes /Downloads)" else "TS 2MB disk dump: off (zero flash jitter)"
+        tsCaptureBtn.setTextColor(if (enabled) DatumTokens.CAUTION else DatumTokens.INK_SECONDARY)
+        tsCaptureBtn.background = DatumDrawables.flatPlate(
+            context,
+            if (enabled) DatumTokens.WELL else DatumTokens.PLATE,
+            if (enabled) DatumTokens.CAUTION else DatumTokens.RULE,
+            DatumTokens.RADIUS_WELL_DP
+        )
+    }
 
     fun refreshCaptureSource(source: CaptureSource) {
         val isLive = source == CaptureSource.LIVE_SCREEN
@@ -563,7 +599,7 @@ internal class SettingsDebugPane(
     fun renderLanReceivers(receivers: List<LanReceiver>) {
         cachedLanReceivers = receivers
         lanListContainer.removeAllViews()
-        val q = wifiQuery.trim().lowercase(Locale.ROOT)
+        val q = lanQuery.trim().lowercase(Locale.ROOT)
         val shown = if (q.isEmpty()) receivers else receivers.filter {
             it.name.lowercase(Locale.ROOT).contains(q) ||
                 it.hostIp.lowercase(Locale.ROOT).contains(q) ||
@@ -571,7 +607,7 @@ internal class SettingsDebugPane(
         }
         if (shown.isEmpty()) {
             lanListContainer.addView(TextView(context).apply {
-                text = if (receivers.isEmpty()) "No LAN receivers found yet (tap Scan while on Wi-Fi)." else "No matching LAN receivers."
+                text = if (receivers.isEmpty()) "No LAN receivers found yet (tap Scan LAN while on Wi-Fi)." else "No matching LAN receivers."
                 setTextColor(DatumTokens.INK_MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setPadding(context.dp(4), context.dp(6), context.dp(4), context.dp(6))
@@ -613,31 +649,6 @@ internal class SettingsDebugPane(
                 setPadding(context.dp(8), 0, 0, 0)
             })
             lanListContainer.addView(row)
-        }
-    }
-
-    fun renderWifiTargets(targets: List<WifiTarget>) {
-        cachedWifiTargets = targets
-        wifiListContainer.removeAllViews()
-        val q = wifiQuery.trim().lowercase(Locale.ROOT)
-        val shown = if (q.isEmpty()) targets else targets.filter {
-            it.ssid.lowercase(Locale.ROOT).contains(q) ||
-                it.securityLabel.lowercase(Locale.ROOT).contains(q) ||
-                it.bandLabel.lowercase(Locale.ROOT).contains(q)
-        }
-        if (shown.isEmpty()) {
-            wifiListContainer.addView(TextView(context).apply {
-                text = if (targets.isEmpty()) "No SSIDs returned yet." else "No matching Wi-Fi SSIDs."
-                setTextColor(DatumTokens.INK_MUTED)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(context.dp(4), context.dp(6), context.dp(4), context.dp(6))
-            })
-            return
-        }
-        for (t in shown) {
-            wifiListContainer.addView(WifiTargetRowView.build(context, t) {
-                callbacks.onPickWifiTarget(t)
-            })
         }
     }
 

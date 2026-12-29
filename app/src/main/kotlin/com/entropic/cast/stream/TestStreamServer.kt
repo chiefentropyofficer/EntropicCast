@@ -4,12 +4,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.net.wifi.WifiManager
 import com.entropic.cast.capture.ScreenCaptureHub
 import com.entropic.cast.conduit.CastPipelineIR
 import com.entropic.cast.conduit.RangePolicy
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
+import com.entropic.cast.probe.CastProbeEngine
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -24,6 +26,8 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Local HTTP stream server serving live screen-capture & test-pattern streams
@@ -39,12 +43,15 @@ class TestStreamServer(
         ThreadPoolExecutor.AbortPolicy()
     )
     private val lifecycleLock = Any()
+    private val tsHandoffLock = ReentrantLock()
+    private val tsHandoffCond = tsHandoffLock.newCondition()
     private val serverGen = AtomicLong(0)
     private val running = AtomicBoolean(false)
     private val tsEncoderBusy = AtomicBoolean(false)
     private val clientFetchCount = AtomicLong(0L)
     private val activeClientSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
 
+    @Volatile private var activeTsSocket: Socket? = null
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var bindLatch: CountDownLatch? = null
     @Volatile private var activePipelineIr: CastPipelineIR? = null
@@ -77,7 +84,11 @@ class TestStreamServer(
         getLocalIpForTarget = { target -> getLocalIpAddressForTarget(target) },
         getClientFetchCount = { clientFetchCount.get() },
         hls = hls,
-        onLog = onLog
+        onLog = onLog,
+        refreshAvTransportUrl = { target ->
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wm != null) CastProbeEngine.refreshAvTransportControlUrl(wm, target, onLog) else null
+        }
     )
 
     fun isRunning(): Boolean = running.get()
@@ -168,6 +179,10 @@ class TestStreamServer(
         val clients = activeClientSockets.toList()
         activeClientSockets.clear()
         for (c in clients) runCatching { c.close() }
+        tsHandoffLock.withLock {
+            activeTsSocket = null
+            tsHandoffCond.signalAll()
+        }
         if (wasRunning) {
             log(ProbeLevel.INFO, "HTTP_SRV", "Stream server stopped")
         }
@@ -268,13 +283,16 @@ class TestStreamServer(
                             out.flush()
                             return
                         }
-                        if (!isHead && !tsEncoderBusy.compareAndSet(false, true)) {
-                            log(ProbeLevel.WARN, "MPEG_TS", "Rejecting concurrent $path request from $remote:$srcPort (encoder busy)")
-                            out.write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 2\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        if (!isHead && !acquireTsEncoderSlot(sock, "$remote:$srcPort", path, connId)) {
+                            log(ProbeLevel.WARN, "MPEG_TS", "Rejecting concurrent $path request from $remote:$srcPort (encoder busy after handoff timeout)")
+                            out.write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                             out.flush()
                             return
                         }
-                        if (!isHead) activeClientSockets.add(sock)
+                        if (!isHead) {
+                            activeTsSocket = sock
+                            activeClientSockets.add(sock)
+                        }
                         try {
                             TsStreamRunner.serve(
                                 sock = sock,
@@ -292,7 +310,11 @@ class TestStreamServer(
                         } finally {
                             if (!isHead) {
                                 activeClientSockets.remove(sock)
-                                tsEncoderBusy.set(false)
+                                tsHandoffLock.withLock {
+                                    if (activeTsSocket === sock) activeTsSocket = null
+                                    tsEncoderBusy.set(false)
+                                    tsHandoffCond.signalAll()
+                                }
                             }
                         }
                     }
@@ -305,6 +327,35 @@ class TestStreamServer(
         } finally {
             SessionTimeline.state("HTTP_CONN", "CLOSE remote=$remote srcPort=$srcPort", connId)
         }
+    }
+
+    /**
+     * Acquires the single live MPEG-TS hardware encoder slot.
+     * Many DLNA players (e.g. Android 4.1 Andowl, Samsung Tizen) close an initial probe GET
+     * and immediately open the playback GET 10-40 ms later while the prior MediaCodec.release()
+     * is still finishing. Supersedes any prior TS socket and waits up to 1.5s for clean handoff
+     * instead of returning an immediate 503 storm.
+     */
+    private fun acquireTsEncoderSlot(newSock: Socket, remote: String, path: String, connId: Int): Boolean {
+        if (tsEncoderBusy.compareAndSet(false, true)) return true
+        SessionTimeline.state("MPEG_TS_HANDOFF", "Waiting for prior TS encoder handoff for $remote ($path)", connId)
+        val deadlineMs = System.currentTimeMillis() + 1_500L
+        tsHandoffLock.withLock {
+            val prev = activeTsSocket
+            if (prev != null && prev !== newSock) {
+                runCatching { prev.close() }
+            }
+            while (running.get()) {
+                if (tsEncoderBusy.compareAndSet(false, true)) {
+                    SessionTimeline.state("MPEG_TS_HANDOFF", "Acquired TS encoder slot cleanly for $remote", connId)
+                    return true
+                }
+                val rem = deadlineMs - System.currentTimeMillis()
+                if (rem <= 0L) return false
+                runCatching { tsHandoffCond.await(minOf(rem, 100L), TimeUnit.MILLISECONDS) }
+            }
+        }
+        return false
     }
 
     private fun serveJpegPhoto(out: OutputStream, isHeadOnly: Boolean) {

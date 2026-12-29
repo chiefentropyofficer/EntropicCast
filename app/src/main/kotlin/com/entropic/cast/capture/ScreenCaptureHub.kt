@@ -16,8 +16,10 @@ import com.entropic.cast.log.SessionTimeline
  * ConduitCube candidate switches and self-heal passes.
  *
  * Avoids re-prompting Android 14-16's one-shot MediaProjection dialog between Candidate #1 -> #2 -> #3:
- *  - Parks the VirtualDisplay onto a 1x1 dummy SurfaceTexture when idle between candidates.
- *  - Atomically resizes and swaps to each lane's MediaCodec input Surface via VirtualDisplay.setSurface().
+ *  - Routes VirtualDisplay through [EglSurfacePacer] (zero-copy GPU OES blit) so hardware encoders
+ *    receive rock-steady 30 fps frames even on a motionless screen (fixing Qualcomm `encBufs=0`
+ *    stalls in DLNA MPEG-TS & HLS) while keeping AirPlay in immediate frame-wakeup mode (<1 ms copy).
+ *  - Transparently falls back to direct `VirtualDisplay.setSurface()` if EGL14 fails on exotic GPUs.
  *  - Starts ScreenCaptureService in foreground BEFORE getMediaProjection() (API 34-36 safe).
  */
 class ScreenCaptureHub(private val context: Context) {
@@ -27,9 +29,11 @@ class ScreenCaptureHub(private val context: Context) {
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var projectionCallback: MediaProjection.Callback? = null
+    private var eglPacer: EglSurfacePacer? = null
     private var idleTexture: SurfaceTexture? = null
     private var idleSurface: Surface? = null
     private var currentSurface: Surface? = null
+    private var currentUsedDirectFallback: Boolean = false
     private var currentRevokeListener: (() -> Unit)? = null
     @Volatile private var globalRevokeListener: (() -> Unit)? = null
     private var activeWidth: Int = 1280
@@ -46,7 +50,8 @@ class ScreenCaptureHub(private val context: Context) {
 
     /**
      * Acquires MediaProjection from a fresh consent [permission] and creates the reusable
-     * VirtualDisplay parked on an idle 1x1 Surface. Safe to call from a background thread.
+     * VirtualDisplay wired into [EglSurfacePacer] (or parked on an idle 1x1 Surface on fallback).
+     * Safe to call from a background thread.
      */
     fun startSession(permission: ScreenCapturePermission, connId: Int = 0): Boolean {
         release(connId)
@@ -89,8 +94,23 @@ class ScreenCaptureHub(private val context: Context) {
                     SessionTimeline.state("CAPTURE_VIS", "isVisible=$isVisible", connId)
                 }
             }
-            val tex = SurfaceTexture(0).apply { setDefaultBufferSize(16, 16) }
-            val parkSurf = Surface(tex)
+
+            val pacerCandidate = EglSurfacePacer(1280, 720)
+            val pacerStarted = pacerCandidate.start(connId)
+            val activePacer = if (pacerStarted && pacerCandidate.inputSurface != null) pacerCandidate else null
+            if (activePacer == null) {
+                pacerCandidate.release()
+            }
+
+            val tex = if (activePacer == null) SurfaceTexture(0).apply { setDefaultBufferSize(16, 16) } else null
+            val parkSurf = tex?.let { Surface(it) }
+            val initialVdSurface = activePacer?.inputSurface ?: parkSurf
+            if (initialVdSurface == null) {
+                runCatching { mp.stop() }
+                ScreenCaptureService.stop(context)
+                return false
+            }
+
             val dpi = context.resources.displayMetrics.densityDpi.coerceAtLeast(160)
             mp.registerCallback(cb, mainHandler)
             val vd = mp.createVirtualDisplay(
@@ -99,14 +119,15 @@ class ScreenCaptureHub(private val context: Context) {
                 720,
                 dpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                parkSurf,
+                initialVdSurface,
                 null,
                 mainHandler
             )
             if (vd == null) {
                 SessionTimeline.err("CAPTURE_HUB", "createVirtualDisplay() returned null", connId = connId)
-                runCatching { parkSurf.release() }
-                runCatching { tex.release() }
+                runCatching { activePacer?.release() }
+                runCatching { parkSurf?.release() }
+                runCatching { tex?.release() }
                 runCatching { mp.unregisterCallback(cb) }
                 runCatching { mp.stop() }
                 ScreenCaptureService.stop(context)
@@ -116,14 +137,17 @@ class ScreenCaptureHub(private val context: Context) {
                 projection = mp
                 virtualDisplay = vd
                 projectionCallback = cb
+                eglPacer = activePacer
                 idleTexture = tex
                 idleSurface = parkSurf
                 currentSurface = null
+                currentUsedDirectFallback = false
                 activeWidth = 1280
                 activeHeight = 720
                 activeDpi = dpi
             }
-            SessionTimeline.state("CAPTURE_HUB_START", "Shared VirtualDisplay ready (1280x720 dpi=$dpi)", connId)
+            val modeDesc = if (activePacer != null) "EGL14 zero-copy GPU pacer" else "direct VirtualDisplay fallback"
+            SessionTimeline.state("CAPTURE_HUB_START", "Shared VirtualDisplay ready (1280x720 dpi=$dpi mode=$modeDesc)", connId)
             true
         } catch (t: Throwable) {
             SessionTimeline.err("CAPTURE_HUB", "Failed starting shared capture hub", t, connId)
@@ -133,48 +157,110 @@ class ScreenCaptureHub(private val context: Context) {
     }
 
     /**
-     * Atomically redirects the active VirtualDisplay into [targetSurface] at [width]x[height].
-     * Returns false if the projection was revoked or not started.
+     * Redirects the live VirtualDisplay into [targetSurface] at [width]x[height] and [fps].
+     * When [steadyPacing] is true (DLNA TS/HLS), the GPU pacer emits steady [fps] frames even on
+     * static screens; when false (AirPlay), frames blit immediately on update with 100 ms keepalive.
      */
     fun attachOutputSurface(
         targetSurface: Surface,
         width: Int,
         height: Int,
+        fps: Int = 30,
+        steadyPacing: Boolean = true,
         connId: Int = 0,
         onRevoked: (() -> Unit)? = null
-    ): Boolean = synchronized(lock) {
-        val vd = virtualDisplay ?: return@synchronized false
-        if (projection == null) return@synchronized false
+    ): Boolean {
         val w = width.coerceAtLeast(320)
         val h = height.coerceAtLeast(240)
-        val dpi = activeDpi.coerceAtLeast(160)
-        runCatching {
+        val vd: VirtualDisplay
+        val pacer: EglSurfacePacer?
+        synchronized(lock) {
+            vd = virtualDisplay ?: return false
+            if (projection == null) return false
+            pacer = eglPacer
+            val dpi = activeDpi.coerceAtLeast(160)
             if (w != activeWidth || h != activeHeight) {
-                vd.resize(w, h, dpi)
+                runCatching { vd.resize(w, h, dpi) }
                 activeWidth = w
                 activeHeight = h
             }
-            vd.surface = targetSurface
-            currentSurface = targetSurface
-            currentRevokeListener = onRevoked
-            SessionTimeline.state("CAPTURE_ATTACH", "VirtualDisplay -> encoder surface ${w}x${h}", connId)
-            true
-        }.onFailure { t ->
-            SessionTimeline.err("CAPTURE_ATTACH", "Failed swapping VirtualDisplay surface", t, connId)
-        }.getOrDefault(false)
+            // Ensure VirtualDisplay feeds the pacer's OES surface if we previously fell back to direct
+            if (pacer != null && currentUsedDirectFallback) {
+                pacer.inputSurface?.takeIf { it.isValid }?.let { runCatching { vd.surface = it } }
+                currentUsedDirectFallback = false
+            }
+        }
+
+        if (pacer != null) {
+            val attached = pacer.attachOutput(
+                surface = targetSurface,
+                width = w,
+                height = h,
+                fps = fps,
+                steady = steadyPacing,
+                connId = connId
+            )
+            if (attached) {
+                synchronized(lock) {
+                    if (projection == null || virtualDisplay == null) {
+                        // Projection was revoked concurrently while attaching
+                        return false
+                    }
+                    currentSurface = targetSurface
+                    currentUsedDirectFallback = false
+                    currentRevokeListener = onRevoked
+                }
+                SessionTimeline.state(
+                    "CAPTURE_ATTACH",
+                    "GPU pacer -> encoder surface ${w}x${h}@${fps}fps steady=$steadyPacing",
+                    connId
+                )
+                return true
+            }
+            SessionTimeline.state("CAPTURE_ATTACH", "GPU pacer attach failed; falling back to direct VirtualDisplay surface", connId)
+        }
+
+        // Direct VirtualDisplay fallback (no EGL)
+        return synchronized(lock) {
+            val liveVd = virtualDisplay ?: return@synchronized false
+            if (projection == null) return@synchronized false
+            runCatching {
+                liveVd.surface = targetSurface
+                currentSurface = targetSurface
+                currentUsedDirectFallback = true
+                currentRevokeListener = onRevoked
+                SessionTimeline.state("CAPTURE_ATTACH", "VirtualDisplay direct -> encoder surface ${w}x${h}", connId)
+                true
+            }.onFailure { t ->
+                SessionTimeline.err("CAPTURE_ATTACH", "Failed swapping VirtualDisplay surface", t, connId)
+            }.getOrDefault(false)
+        }
     }
 
     /**
-     * Parks the VirtualDisplay back onto the idle 1x1 surface so the encoder can be safely
-     * stopped/released without tearing down MediaProjection.
+     * Detaches the encoder surface (synchronously destroying its EGLWindowSurface or parking
+     * VirtualDisplay on the idle surface) so the encoder can be safely stopped/released without
+     * tearing down MediaProjection.
      */
-    fun detachOutputSurface(targetSurface: Surface?, connId: Int = 0) = synchronized(lock) {
-        val vd = virtualDisplay ?: return@synchronized
-        if (targetSurface != null && currentSurface !== targetSurface) return@synchronized
-        currentSurface = null
-        currentRevokeListener = null
-        val park = idleSurface
-        if (park != null && park.isValid) {
+    fun detachOutputSurface(targetSurface: Surface?, connId: Int = 0) {
+        val pacer: EglSurfacePacer?
+        val usedDirect: Boolean
+        val vd: VirtualDisplay?
+        val park: Surface?
+        synchronized(lock) {
+            if (targetSurface != null && currentSurface !== targetSurface) return
+            pacer = eglPacer
+            usedDirect = currentUsedDirectFallback
+            vd = virtualDisplay
+            park = if (pacer != null) pacer.inputSurface else idleSurface
+            currentSurface = null
+            currentRevokeListener = null
+            currentUsedDirectFallback = false
+        }
+        if (pacer != null && !usedDirect) {
+            pacer.detachOutput(targetSurface)
+            SessionTimeline.state("CAPTURE_DETACH", "GPU pacer detached encoder surface", connId)
+        } else if (vd != null && park != null && park.isValid) {
             runCatching { vd.surface = park }
             SessionTimeline.state("CAPTURE_DETACH", "VirtualDisplay parked on idle surface", connId)
         }
@@ -188,23 +274,28 @@ class ScreenCaptureHub(private val context: Context) {
         val vd: VirtualDisplay?
         val mp: MediaProjection?
         val cb: MediaProjection.Callback?
+        val pacer: EglSurfacePacer?
         val parkSurf: Surface?
         val tex: SurfaceTexture?
         synchronized(lock) {
             vd = virtualDisplay
             mp = projection
             cb = projectionCallback
+            pacer = eglPacer
             parkSurf = idleSurface
             tex = idleTexture
             virtualDisplay = null
             projection = null
             projectionCallback = null
+            eglPacer = null
             idleSurface = null
             idleTexture = null
             currentSurface = null
+            currentUsedDirectFallback = false
             currentRevokeListener = null
         }
-        if (vd == null && mp == null) return
+        if (vd == null && mp == null && pacer == null) return
+        // Release VirtualDisplay BEFORE tearing down EglSurfacePacer's input SurfaceTexture!
         runCatching { vd?.release() }
         if (mp != null && cb != null) {
             runCatching { mp.unregisterCallback(cb) }
@@ -212,6 +303,7 @@ class ScreenCaptureHub(private val context: Context) {
         if (stopProjection) {
             runCatching { mp?.stop() }
         }
+        runCatching { pacer?.release() }
         runCatching { parkSurf?.release() }
         runCatching { tex?.release() }
         ScreenCaptureService.stop(context)

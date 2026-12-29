@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.Surface
 import com.entropic.cast.capture.ScreenCaptureHub
@@ -29,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Parameterized Live HLS segment producer supporting BOTH:
- *  - Real live screen capture via [ScreenCaptureHub] (VirtualDisplay -> MediaCodec Surface),
+ *  - Real live screen capture via [ScreenCaptureHub] (VirtualDisplay -> GPU pacer -> MediaCodec Surface),
  *  - Test-pattern canvas mode (when CaptureSource.TEST_PATTERN or no live capture hub).
  * Honors PackPlan segment duration (1s fast vs 2s cushioned) and start cushion (2 vs 4-6 segments).
  */
@@ -109,7 +110,7 @@ class HlsStreamProducer(
             log(ProbeLevel.INFO, "HLS", "Live-start: $cur/$minStart segment(s) ready - playlist withheld, receiver retries")
             return
         }
-        val windowSize = 5
+        val windowSize = 3
         val startSeq = (cur - windowSize + 1).coerceAtLeast(1)
         val segSec = activeSegmentSec.coerceIn(1, 4)
         val targetDur = segSec + 1
@@ -227,35 +228,65 @@ class HlsStreamProducer(
                     val width = videoPlan?.width ?: 1280
                     val height = videoPlan?.height ?: 720
                     val fps = videoPlan?.fps ?: 30
-                    val bitrate = videoPlan?.bitrateBps ?: 3_000_000
-                    val bitrateMode = videoPlan?.bitrateMode ?: MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                    val bitrate = videoPlan?.bitrateBps ?: 5_000_000
+                    val bitrateMode = videoPlan?.bitrateMode ?: MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
                     val wantScreen = (videoPlan == null || videoPlan.captureSource == CaptureSource.LIVE_SCREEN) &&
                         captureHub?.isActive() == true
                     val framesPerSegment = fps * segmentDurationSec
 
-                    val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                        setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, segmentDurationSec)
-                        setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
-                        setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
-                        videoPlan?.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
-                        videoPlan?.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
-                        if (wantScreen) {
-                            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, videoPlan?.repeatPreviousFrameAfterUs ?: 50_000L)
-                            setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+                    fun buildFormat(lowLatencyExtras: Boolean): MediaFormat =
+                        MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, segmentDurationSec)
+                            setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
+                            setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                            if (lowLatencyExtras) {
+                                setInteger(MediaFormat.KEY_LATENCY, 1)
+                                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                                setInteger(
+                                    MediaFormat.KEY_PROFILE,
+                                    videoPlan?.avcProfile ?: MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+                                )
+                                setInteger(
+                                    MediaFormat.KEY_LEVEL,
+                                    videoPlan?.avcLevel ?: MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                                )
+                            } else {
+                                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                                videoPlan?.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
+                                videoPlan?.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
+                            }
+                            if (wantScreen) {
+                                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, videoPlan?.repeatPreviousFrameAfterUs ?: 33_333L)
+                                setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+                            }
                         }
-                    }
-                    val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+
+                    var enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
                     codec = enc
-                    enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    try {
+                        enc.configure(buildFormat(lowLatencyExtras = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    } catch (_: Throwable) {
+                        runCatching { enc.release() }
+                        enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                        codec = enc
+                        enc.configure(buildFormat(lowLatencyExtras = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    }
                     val surf = enc.createInputSurface()
                     inputSurface = surf
                     enc.start()
 
                     val useRealScreen = if (wantScreen && captureHub != null) {
-                        val ok = captureHub.attachOutputSurface(surf, width, height) {
+                        val ok = captureHub.attachOutputSurface(
+                            targetSurface = surf,
+                            width = width,
+                            height = height,
+                            fps = fps,
+                            steadyPacing = true
+                        ) {
                             revoked.set(true)
                         }
                         attachedToHub = ok
@@ -266,7 +297,7 @@ class HlsStreamProducer(
                     log(
                         ProbeLevel.STEP,
                         "HLS",
-                        "Starting live HLS (${if (useRealScreen) "REAL SCREEN" else "test pattern"}, ${width}x${height}, ${segmentDurationSec}s segs, start=$activeStartSegments)..."
+                        "Starting live HLS (${if (useRealScreen) "REAL SCREEN" else "test pattern"}, ${width}x${height}, ${bitrate / 1000}k, ${segmentDurationSec}s segs, start=$activeStartSegments)..."
                     )
 
                     val bufferInfo = MediaCodec.BufferInfo()
@@ -282,7 +313,7 @@ class HlsStreamProducer(
                     var audioIndex = 0L
 
                     if (useRealScreen) {
-                        // Event-driven live-screen HLS segmenter: cuts cleanly on elapsed duration + IDR boundary
+                        // Steady-paced live-screen HLS segmenter: requests sync frame at segTargetMs and cuts cleanly on IDR
                         var segStream = ByteArrayOutputStream()
                         var muxer = MpegTsMuxer(
                             segStream,
@@ -292,8 +323,13 @@ class HlsStreamProducer(
                             initialCcAudio = globalCcAudio
                         ).apply { writePatAndPmt() }
                         var segStartMs = SystemClock.elapsedRealtime()
+                        var audioBaseMs = -1L
                         var segFrames = 0
+                        var syncRequestedForSeg = false
                         val segTargetMs = segmentDurationSec * 1000L
+                        val syncReqBundle = Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        }
 
                         fun finalizeSegment() {
                             if (segFrames <= 0) return
@@ -320,13 +356,20 @@ class HlsStreamProducer(
                             ).apply { writePatAndPmt() }
                             segStartMs = SystemClock.elapsedRealtime()
                             segFrames = 0
+                            syncRequestedForSeg = false
                         }
 
                         while (isCurrent()) {
                             val nowMs = SystemClock.elapsedRealtime()
-                            while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= nowMs) {
-                                muxer.writeSilentAudioFrame()
-                                audioIndex++
+                            if (audioBaseMs > 0L) {
+                                while (MpegTsMuxer.audioFrameDueMs(audioBaseMs, audioIndex) <= nowMs) {
+                                    muxer.writeSilentAudioFrame()
+                                    audioIndex++
+                                }
+                            }
+                            if (segFrames > 0 && !syncRequestedForSeg && (nowMs - segStartMs) >= (segTargetMs - 80L).coerceAtLeast(200L)) {
+                                syncRequestedForSeg = true
+                                runCatching { enc.setParameters(syncReqBundle) }
                             }
                             val outIndex = enc.dequeueOutputBuffer(bufferInfo, 25_000)
                             when {
@@ -340,10 +383,14 @@ class HlsStreamProducer(
                                         if (!isConfig) {
                                             val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                                             val elapsedSegMs = SystemClock.elapsedRealtime() - segStartMs
-                                            if (segFrames > 0 && ((isKey && elapsedSegMs >= segTargetMs) || elapsedSegMs >= segTargetMs + 1500L)) {
+                                            if (segFrames > 0 && ((isKey && elapsedSegMs >= (segTargetMs - 100L).coerceAtLeast(300L)) || elapsedSegMs >= segTargetMs + 1200L)) {
                                                 finalizeSegment()
                                             }
-                                            if (firstPtsUs < 0L) firstPtsUs = bufferInfo.presentationTimeUs
+                                            if (firstPtsUs < 0L) {
+                                                firstPtsUs = bufferInfo.presentationTimeUs
+                                                audioBaseMs = SystemClock.elapsedRealtime()
+                                                segStartMs = audioBaseMs
+                                            }
                                             val relUs = (bufferInfo.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
                                             val explicitPts = (relUs * 90L) / 1000L
                                             outBuf.position(bufferInfo.offset)

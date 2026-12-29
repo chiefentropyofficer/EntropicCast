@@ -97,9 +97,15 @@ object TsStreamRunner {
         val width = videoPlan?.width ?: 1280
         val height = videoPlan?.height ?: 720
         val fps = videoPlan?.fps ?: 30
-        val bitrate = videoPlan?.bitrateBps ?: 3_000_000
+        val rawBitrate = videoPlan?.bitrateBps ?: 5_000_000
+        // Keep legacy declared-length 4 Mbps CBR TS inside its 4 Mbps mux budget; allow full VBR on endless live TS
+        val bitrate = if (profile.declareLength) minOf(rawBitrate, 3_000_000) else rawBitrate
         val iFrameSec = videoPlan?.iFrameIntervalSec ?: 1
-        val bitrateMode = videoPlan?.bitrateMode ?: MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+        val bitrateMode = if (profile.declareLength) {
+            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+        } else {
+            videoPlan?.bitrateMode ?: MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+        }
         val wantScreen = (videoPlan == null || videoPlan.captureSource == CaptureSource.LIVE_SCREEN) &&
             captureHub?.isActive() == true
 
@@ -110,29 +116,60 @@ object TsStreamRunner {
         val revoked = AtomicBoolean(false)
 
         try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameSec)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
-                setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
-                videoPlan?.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
-                videoPlan?.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
-                if (wantScreen) {
-                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, videoPlan?.repeatPreviousFrameAfterUs ?: 50_000L)
-                    setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+            fun buildFormat(lowLatencyExtras: Boolean): MediaFormat =
+                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameSec)
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
+                    setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                    if (lowLatencyExtras) {
+                        setInteger(MediaFormat.KEY_LATENCY, 1)
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        setInteger(
+                            MediaFormat.KEY_PROFILE,
+                            videoPlan?.avcProfile ?: MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+                        )
+                        setInteger(
+                            MediaFormat.KEY_LEVEL,
+                            videoPlan?.avcLevel ?: MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                        )
+                    } else {
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        videoPlan?.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
+                        videoPlan?.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
+                    }
+                    if (wantScreen) {
+                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, videoPlan?.repeatPreviousFrameAfterUs ?: 33_333L)
+                        setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+                    }
                 }
-            }
-            val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+
+            var enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             codec = enc
-            enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                enc.configure(buildFormat(lowLatencyExtras = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (_: Throwable) {
+                runCatching { enc.release() }
+                enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                codec = enc
+                enc.configure(buildFormat(lowLatencyExtras = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             val surf = enc.createInputSurface()
             inputSurface = surf
             enc.start()
 
             val useRealScreen = if (wantScreen && captureHub != null) {
-                val ok = captureHub.attachOutputSurface(surf, width, height, connId) {
+                val ok = captureHub.attachOutputSurface(
+                    targetSurface = surf,
+                    width = width,
+                    height = height,
+                    fps = fps,
+                    steadyPacing = true,
+                    connId = connId
+                ) {
                     revoked.set(true)
                 }
                 attachedToHub = ok
@@ -154,6 +191,7 @@ object TsStreamRunner {
             val bufferInfo = MediaCodec.BufferInfo()
             val renderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
             val t0 = SystemClock.elapsedRealtime()
+            var audioStartMs = if (profile.declareLength) t0 else -1L
             var frameIndex = 0L
             var audioIndex = 0L
             var firstPtsUs = -1L
@@ -186,14 +224,16 @@ object TsStreamRunner {
                     frameIndex++
                 }
 
-                val audioNowMs = SystemClock.elapsedRealtime()
-                while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
-                    if (m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE > targetTotalBytes) {
-                        firstCloser.compareAndSet("unknown", "sender_EOF_declared_length")
-                        streaming = false; break
+                if (audioStartMs > 0L) {
+                    val audioNowMs = SystemClock.elapsedRealtime()
+                    while (MpegTsMuxer.audioFrameDueMs(audioStartMs, audioIndex) <= audioNowMs) {
+                        if (m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE > targetTotalBytes) {
+                            firstCloser.compareAndSet("unknown", "sender_EOF_declared_length")
+                            streaming = false; break
+                        }
+                        m.writeSilentAudioFrame()
+                        audioIndex++
                     }
-                    m.writeSilentAudioFrame()
-                    audioIndex++
                 }
                 if (!streaming) break
 
@@ -227,7 +267,10 @@ object TsStreamRunner {
                                 } else if (!profile.declareLength && !sawFirstIdr && !isKey && !isConfig) {
                                     // Live endless TS starts strictly on first IDR so TV decoders lock cleanly
                                 } else {
-                                    if (isKey) sawFirstIdr = true
+                                    if (isKey) {
+                                        sawFirstIdr = true
+                                        if (audioStartMs < 0L) audioStartMs = SystemClock.elapsedRealtime()
+                                    }
                                     outBuf.position(bufferInfo.offset)
                                     outBuf.limit(bufferInfo.offset + bufferInfo.size)
                                     val nalData = ByteArray(bufferInfo.size)

@@ -62,7 +62,7 @@ object ProbeFlowDialogs {
             text = when {
                 receivers.isNotEmpty() -> "${receivers.size} display(s) answered on this Wi-Fi. Tap one to run Stack Probe."
                 vpnActive -> "A VPN/firewall is active and may be blocking LAN discovery. Exclude EntropicCast or enter an IP below."
-                else -> "No TV answered SSDP/mDNS on this Wi-Fi. Enter a display IP or connect to a Direct Wi-Fi dongle in Settings."
+                else -> "No TV answered SSDP/mDNS on this Wi-Fi. Enter a display IP or switch Wi-Fi in OS Settings."
             }
             setTextColor(if (vpnActive && receivers.isEmpty()) DatumTokens.CAUTION else DatumTokens.INK_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -168,7 +168,7 @@ object ProbeFlowDialogs {
             gravity = Gravity.END
         }
         footer.addView(
-            makeFlatBtn(context, "Direct Wi-Fi (Settings)", DatumTokens.GROUND, DatumTokens.CAUTION, DatumTokens.RULE) {
+            makeFlatBtn(context, "Switch Wi-Fi (OS)", DatumTokens.GROUND, DatumTokens.CAUTION, DatumTokens.RULE) {
                 dialog.dismiss()
                 onOpenWifiSettings()
             },

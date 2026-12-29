@@ -72,6 +72,9 @@ object SessionTimeline {
     /** Optional structured hook for selective live console mirroring (wire/heal events). */
     @Volatile var onTimelineEventForUi: ((TimelineEvent) -> Unit)? = null
 
+    /** Opt-in diagnostic flag for writing 2 MB TS dumps to /Downloads (default OFF to avoid flash I/O jitter). */
+    @Volatile var tsDiskCaptureEnabled: Boolean = false
+
     fun init(context: Context) {
         appContext = context.applicationContext
         if (started.compareAndSet(false, true)) {
@@ -159,8 +162,9 @@ object SessionTimeline {
         return "len=$length hex=[$hex] text=[$txt]$suffix"
     }
 
-    /** Creates a per-connection 2 MB TS capture file matching the timeline connId via MediaStore (fallback: filesDir). */
+    /** Creates a per-connection 2 MB TS capture file when [tsDiskCaptureEnabled] is enabled (NOOP by default). */
     fun openTsCapture(connId: Int, profileId: String): TsCaptureSink {
+        if (!tsDiskCaptureEnabled) return TsCaptureSink.NOOP
         val ctx = appContext ?: return TsCaptureSink.NOOP
         val fileName = "EntropicCast_TS_${sessionId}_c${connId}_${profileId.replace('-', '_')}.ts"
         // Primary: scoped-storage MediaStore.Downloads (API 30+ safe)

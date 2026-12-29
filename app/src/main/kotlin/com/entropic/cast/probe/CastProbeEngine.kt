@@ -227,6 +227,13 @@ class CastProbeEngine(
                         openPorts.filter { portResults[it]?.verdict != PortVerdict.CLOSED_OR_REFUSED }
                     }
 
+                    val classicClearAirPlay = 7000 in verifiedOpenPorts &&
+                        7100 in verifiedOpenPorts &&
+                        port7100DirectXmlOk &&
+                        airPlayFacts.rtspResponded &&
+                        !airPlayFacts.sawAuthWall
+                    val effectiveAirPlayFairPlay = if (classicClearAirPlay) false else airPlayFacts.requiresFairPlay
+
                     val preSnap = SinkProbeSnapshot(
                         targetHost = host,
                         openPorts = verifiedOpenPorts,
@@ -251,7 +258,7 @@ class CastProbeEngine(
                         airPlayStreamHeight = airPlayFacts.height,
                         airPlayRefreshRate = airPlayFacts.refreshRate,
                         airPlayFeaturesHex = airPlayFacts.featuresHex,
-                        airPlayRequiresFairPlay = airPlayFacts.requiresFairPlay,
+                        airPlayRequiresFairPlay = effectiveAirPlayFairPlay,
                         airPlayHapPairable = airPlayFacts.hapPairable,
                         airPlayRtspResponded = airPlayFacts.rtspResponded,
                         port7100DirectXmlOk = port7100DirectXmlOk,
@@ -460,74 +467,8 @@ class CastProbeEngine(
         )
     }
 
-    private fun fetchXmlSummary(urlStr: String): UpnpMeta {
-        log(ProbeLevel.STEP, "DLNA", "Fetching $urlStr ...")
-        var conn: HttpURLConnection? = null
-        try {
-            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 2000
-                readTimeout = 2500
-                requestMethod = "GET"
-            }
-            conn = c
-            val code = c.responseCode
-            val dialAppUrl = c.getHeaderField("Application-URL")?.trim().orEmpty()
-            val stream = if (code in 200..299) c.inputStream else c.errorStream
-            val body = stream?.let { readLimitedUtf8(it, 32_000) }.orEmpty()
-            val udn = extractTag(body, "UDN").orEmpty()
-            val name = extractTag(body, "friendlyName")
-            val model = extractTag(body, "modelName")
-            val mfg = extractTag(body, "manufacturer")
-            val services = SERVICE_TYPE_RX
-                .findAll(body).map { it.groupValues[1].substringAfter(":service:") }.toList()
-            val avtControl = resolveServiceUrl(urlStr, body, ":service:AVTransport:", "controlURL")
-            val avtEvent = resolveServiceUrl(urlStr, body, ":service:AVTransport:", "eventSubURL")
-            val cmControl = resolveServiceUrl(urlStr, body, ":service:ConnectionManager:", "controlURL")
-            val dialSuffix = if (dialAppUrl.isNotBlank()) " | DIAL=$dialAppUrl" else ""
-            log(
-                if (code in 200..299) ProbeLevel.OK else ProbeLevel.WARN,
-                "DLNA",
-                "HTTP $code | name=${name ?: "?"} | mfg=${mfg ?: "?"} | model=${model ?: "?"} | services=${services.joinToString(",")}$dialSuffix"
-            )
-            return UpnpMeta(udn, name.orEmpty(), model.orEmpty(), mfg.orEmpty(), services, avtControl, avtEvent, cmControl, dialAppUrl)
-        } catch (err: Throwable) {
-            log(ProbeLevel.FAIL, "DLNA", "Failed fetching $urlStr: ${err.message}")
-            return UpnpMeta()
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
-    }
-
-    private fun resolveServiceUrl(locationUrl: String, xml: String, serviceNeedle: String, tag: String): String {
-        val raw = SERVICE_BLOCK_RX.findAll(xml)
-            .map { it.groupValues[1] }
-            .firstOrNull { it.contains(serviceNeedle, ignoreCase = true) }
-            ?.let { extractTag(it, tag) }
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() } ?: return ""
-        return runCatching { URL(URL(locationUrl), raw).toString() }.getOrDefault("")
-    }
-
-    private fun readLimitedUtf8(stream: java.io.InputStream, maxChars: Int): String =
-        stream.bufferedReader(Charsets.UTF_8).use { reader ->
-            val buf = CharArray(1024)
-            val sb = StringBuilder(minOf(maxChars, 1024))
-            while (sb.length < maxChars) {
-                val n = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
-                if (n <= 0) break
-                sb.append(buf, 0, n)
-            }
-            sb.toString()
-        }
-
-    private fun extractTag(xml: String, tag: String): String? =
-        Regex("<(?:[A-Za-z0-9_.-]+:)?$tag(?:\\s[^>]*)?>([^<]+)</(?:[A-Za-z0-9_.-]+:)?$tag>", RegexOption.IGNORE_CASE)
-            .find(xml)?.groupValues?.get(1)?.trim()
-            ?.replace("&amp;", "&")
-            ?.replace("&lt;", "<")
-            ?.replace("&gt;", ">")
-            ?.replace("&quot;", "\"")
-            ?.replace("&apos;", "'")
+    private fun fetchXmlSummary(urlStr: String): UpnpMeta =
+        fetchUpnpMetaFromUrl(urlStr, onLog)
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
@@ -544,5 +485,107 @@ class CastProbeEngine(
             8000, 8001, 8002, 8008, 8009, 8060, 8080, 8090,
             9000, 9080, 9197, 36669, 42030, 49152, 49153, 50000, 55000, 60099
         )
+
+        /**
+         * Fast ~1.3s SSDP + UPnP XML refresh for receivers whose UPnP HTTP port changes across
+         * sessions or app transitions (e.g. Android Cling / CyberLink ephemeral ports).
+         */
+        fun refreshAvTransportControlUrl(
+            wifiManager: WifiManager,
+            targetHost: String,
+            onLog: (ProbeLogEntry) -> Unit
+        ): String? {
+            val host = targetHost.trim()
+            if (host.isBlank()) return null
+            val ssdp = NetworkDiscovery.discoverSsdp(
+                wifiManager = wifiManager,
+                timeoutMs = 1300,
+                onLog = onLog,
+                unicastTargetHost = host
+            )
+            val locs = ssdp.filter { dev ->
+                dev.sourceIp.equals(host, ignoreCase = true) ||
+                    runCatching { URL(dev.location).host }.getOrNull().equals(host, ignoreCase = true)
+            }.map { it.location }.filter { it.startsWith("http") }.distinct()
+            for (loc in locs) {
+                val meta = fetchUpnpMetaFromUrl(loc, onLog)
+                if (meta.avTransportControlUrl.isNotBlank()) {
+                    return meta.avTransportControlUrl
+                }
+            }
+            return null
+        }
+
+        private fun fetchUpnpMetaFromUrl(urlStr: String, onLog: (ProbeLogEntry) -> Unit): UpnpMeta {
+            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "DLNA", "Fetching $urlStr ..."))
+            var conn: HttpURLConnection? = null
+            try {
+                val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 2000
+                    readTimeout = 2500
+                    requestMethod = "GET"
+                }
+                conn = c
+                val code = c.responseCode
+                val dialAppUrl = c.getHeaderField("Application-URL")?.trim().orEmpty()
+                val stream = if (code in 200..299) c.inputStream else c.errorStream
+                val body = stream?.let { readLimitedUtf8(it, 32_000) }.orEmpty()
+                val udn = extractTag(body, "UDN").orEmpty()
+                val name = extractTag(body, "friendlyName")
+                val model = extractTag(body, "modelName")
+                val mfg = extractTag(body, "manufacturer")
+                val services = SERVICE_TYPE_RX
+                    .findAll(body).map { it.groupValues[1].substringAfter(":service:") }.toList()
+                val avtControl = resolveServiceUrl(urlStr, body, ":service:AVTransport:", "controlURL")
+                val avtEvent = resolveServiceUrl(urlStr, body, ":service:AVTransport:", "eventSubURL")
+                val cmControl = resolveServiceUrl(urlStr, body, ":service:ConnectionManager:", "controlURL")
+                val dialSuffix = if (dialAppUrl.isNotBlank()) " | DIAL=$dialAppUrl" else ""
+                onLog(
+                    ProbeLogEntry(
+                        System.currentTimeMillis(),
+                        if (code in 200..299) ProbeLevel.OK else ProbeLevel.WARN,
+                        "DLNA",
+                        "HTTP $code | name=${name ?: "?"} | mfg=${mfg ?: "?"} | model=${model ?: "?"} | services=${services.joinToString(",")}$dialSuffix"
+                    )
+                )
+                return UpnpMeta(udn, name.orEmpty(), model.orEmpty(), mfg.orEmpty(), services, avtControl, avtEvent, cmControl, dialAppUrl)
+            } catch (err: Throwable) {
+                onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.FAIL, "DLNA", "Failed fetching $urlStr: ${err.message}"))
+                return UpnpMeta()
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+
+        private fun resolveServiceUrl(locationUrl: String, xml: String, serviceNeedle: String, tag: String): String {
+            val raw = SERVICE_BLOCK_RX.findAll(xml)
+                .map { it.groupValues[1] }
+                .firstOrNull { it.contains(serviceNeedle, ignoreCase = true) }
+                ?.let { extractTag(it, tag) }
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: return ""
+            return runCatching { URL(URL(locationUrl), raw).toString() }.getOrDefault("")
+        }
+
+        private fun readLimitedUtf8(stream: java.io.InputStream, maxChars: Int): String =
+            stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                val buf = CharArray(1024)
+                val sb = StringBuilder(minOf(maxChars, 1024))
+                while (sb.length < maxChars) {
+                    val n = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                    if (n <= 0) break
+                    sb.append(buf, 0, n)
+                }
+                sb.toString()
+            }
+
+        private fun extractTag(xml: String, tag: String): String? =
+            Regex("<(?:[A-Za-z0-9_.-]+:)?$tag(?:\\s[^>]*)?>([^<]+)</(?:[A-Za-z0-9_.-]+:)?$tag>", RegexOption.IGNORE_CASE)
+                .find(xml)?.groupValues?.get(1)?.trim()
+                ?.replace("&amp;", "&")
+                ?.replace("&lt;", "<")
+                ?.replace("&gt;", ">")
+                ?.replace("&quot;", "\"")
+                ?.replace("&apos;", "'")
     }
 }

@@ -28,6 +28,7 @@ data class AirPlayProbeFacts(
     val refreshRate: Double = 0.0,
     val featuresHex: String = "",
     val requiresFairPlay: Boolean = false,
+    val sawAuthWall: Boolean = false,
     val hapPairable: Boolean = false,
     val rtspResponded: Boolean = false,
     val streamXmlOk: Boolean = false
@@ -72,16 +73,18 @@ object StackProbeEnrichers {
         var height = 0
         var refreshRate = 0.0
         var requiresFairPlay = false
+        var sawAuthWall = false
         var hapPairable = false
         var rtspResponded = false
         var streamXmlOk = false
 
         val pkVal = mdnsTxt["pk"].orEmpty()
-        val etVal = mdnsTxt["et"].orEmpty()
+        val etParts = mdnsTxt["et"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
         val vvVal = mdnsTxt["vv"].orEmpty()
         if (pkVal.isNotBlank() || vvVal == "2") hapPairable = true
-        if ("3" in etVal.split(',') || "5" in etVal.split(',')) {
-            // Advertises FairPlay / MFi encryption types in RAOP TXT; confirm on wire below
+        val advertisesClearEt = "0" in etParts
+        if (("3" in etParts || "5" in etParts) && !advertisesClearEt) {
+            // Advertises FairPlay / MFi encryption types without et=0 clear fallback; confirm on wire below
             requiresFairPlay = true
         }
 
@@ -95,6 +98,7 @@ object StackProbeEnrichers {
             if (serverInfo.contains("403 Forbidden", true) ||
                 Regex("<key>fairPlay</key>\\s*<true\\s*/>", RegexOption.IGNORE_CASE).containsMatchIn(serverInfo)
             ) {
+                sawAuthWall = true
                 requiresFairPlay = true
             }
         }
@@ -109,7 +113,8 @@ object StackProbeEnrichers {
             if (serverHeader.isBlank()) {
                 HEADER_SERVER_RX.find(rtspOptions)?.groupValues?.get(1)?.trim()?.let { serverHeader = it }
             }
-            if (firstLine.contains("403") || rtspOptions.contains("403 Forbidden", true)) {
+            if (firstLine.contains("403") || firstLine.contains("470") || rtspOptions.contains("403 Forbidden", true)) {
+                sawAuthWall = true
                 requiresFairPlay = true
             }
             onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "AIRPLAY:$port", "RTSP OPTIONS -> ${firstLine.take(96)}"))
@@ -126,6 +131,7 @@ object StackProbeEnrichers {
                 HEADER_SERVER_RX.find(rtspInfo)?.groupValues?.get(1)?.trim()?.let { serverHeader = it }
             }
             if (firstLine.contains("403") || firstLine.contains("470")) {
+                sawAuthWall = true
                 requiresFairPlay = true
             }
             onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "AIRPLAY:$port", "RTSP GET /info -> ${firstLine.take(96)} (${rtspInfo.length}B)"))
@@ -138,11 +144,15 @@ object StackProbeEnrichers {
         if (streamXml.isNotBlank()) {
             val firstLine = streamXml.lineSequence().firstOrNull().orEmpty()
             streamXmlOk = firstLine.contains("200")
+            if (firstLine.contains("403") || firstLine.contains("470")) {
+                sawAuthWall = true
+                requiresFairPlay = true
+            }
             PLIST_WIDTH_RX.find(streamXml)?.groupValues?.get(1)?.toIntOrNull()?.let { width = it }
             PLIST_HEIGHT_RX.find(streamXml)?.groupValues?.get(1)?.toIntOrNull()?.let { height = it }
             PLIST_REFRESH_RX.find(streamXml)?.groupValues?.get(1)?.toDoubleOrNull()?.let { refreshRate = it }
-            // Classic unencrypted dongles return 200 OK XML on /stream.xml with no pk=
-            if (streamXmlOk && pkVal.isBlank() && !streamXml.contains("403")) {
+            // Wire truth beats spoofed mDNS TXT (many classic dongles advertise pk= + et=0,3,5 while serving clear /stream.xml)
+            if (streamXmlOk && !sawAuthWall) {
                 requiresFairPlay = false
             }
         }
@@ -152,7 +162,7 @@ object StackProbeEnrichers {
                 System.currentTimeMillis(),
                 ProbeLevel.INFO,
                 "AIRPLAY_PROBE",
-                "port=$port srv=${serverHeader.ifBlank { "?" }} rtsp=$rtspResponded xml200=$streamXmlOk geom=${width}x$height feat=${featuresHex.ifBlank { "?" }} hap=$hapPairable fairplay=$requiresFairPlay"
+                "port=$port srv=${serverHeader.ifBlank { "?" }} rtsp=$rtspResponded xml200=$streamXmlOk geom=${width}x$height feat=${featuresHex.ifBlank { "?" }} hap=$hapPairable fairplay=$requiresFairPlay authWall=$sawAuthWall"
             )
         )
         return AirPlayProbeFacts(
@@ -163,6 +173,7 @@ object StackProbeEnrichers {
             refreshRate = refreshRate,
             featuresHex = featuresHex,
             requiresFairPlay = requiresFairPlay,
+            sawAuthWall = sawAuthWall,
             hapPairable = hapPairable,
             rtspResponded = rtspResponded,
             streamXmlOk = streamXmlOk
