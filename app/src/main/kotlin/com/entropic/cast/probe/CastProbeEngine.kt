@@ -43,6 +43,7 @@ class CastProbeEngine(
     private val probing = AtomicBoolean(false)
     private val probeGen = AtomicLong(0)
     private val listening7236 = AtomicBoolean(false)
+    private val listenerGen = AtomicLong(0)
     private val vectorRef = AtomicReference(ReceiverVector())
     @Volatile private var probeFuture: Future<*>? = null
     @Volatile private var listenerSocket: ServerSocket? = null
@@ -222,21 +223,30 @@ class CastProbeEngine(
     }
 
     fun startWfdListener7236() {
+        val myGen: Long
         if (!listening7236.compareAndSet(false, true)) return
+        myGen = listenerGen.incrementAndGet()
         runCatching {
             executor.execute {
                 var ss: ServerSocket? = null
                 try {
+                    if (listenerGen.get() != myGen || !listening7236.get()) return@execute
                     val bound = ServerSocket().apply {
                         reuseAddress = true
                         bind(InetSocketAddress(7236))
                     }
                     ss = bound
-                    listenerSocket = bound
+                    synchronized(this) {
+                        if (listenerGen.get() != myGen || !listening7236.get()) {
+                            runCatching { bound.close() }
+                            return@execute
+                        }
+                        listenerSocket = bound
+                    }
                     onVectorUpdate(vectorRef.updateAndGet { it.copy(wfdDialIn7236 = PortVerdict.LISTENING) })
                     log(ProbeLevel.OK, "7236", "Listening on TCP 0.0.0.0:7236 for inbound WFD/RTSP dial-in")
 
-                    while (listening7236.get()) {
+                    while (listening7236.get() && listenerGen.get() == myGen) {
                         val client = runCatching { bound.accept() }.getOrNull() ?: break
                         val remote = client.inetAddress?.hostAddress ?: "unknown"
                         log(ProbeLevel.OK, "7236", "INBOUND DIAL-IN from $remote!")
@@ -258,29 +268,40 @@ class CastProbeEngine(
                         }
                     }
                 } catch (t: Throwable) {
-                    if (listening7236.get()) {
+                    if (listening7236.get() && listenerGen.get() == myGen) {
                         log(ProbeLevel.FAIL, "7236", "Bind/listen error: ${t.message}")
                         onVectorUpdate(vectorRef.updateAndGet { it.copy(wfdDialIn7236 = PortVerdict.CLOSED_OR_REFUSED) })
                     }
                 } finally {
-                    listening7236.set(false)
                     runCatching { ss?.close() }
-                    if (listenerSocket === ss) listenerSocket = null
+                    synchronized(this) {
+                        if (listenerGen.get() == myGen) {
+                            listening7236.set(false)
+                            if (listenerSocket === ss) listenerSocket = null
+                        }
+                    }
                 }
             }
         }.onFailure {
-            listening7236.set(false)
+            synchronized(this) {
+                if (listenerGen.get() == myGen) listening7236.set(false)
+            }
         }
     }
 
     fun stopAll() {
-        listening7236.set(false)
+        val ss: ServerSocket?
+        synchronized(this) {
+            listenerGen.incrementAndGet()
+            listening7236.set(false)
+            ss = listenerSocket
+            listenerSocket = null
+        }
         probeGen.incrementAndGet()
         probing.set(false)
         probeFuture?.cancel(true)
         probeFuture = null
-        runCatching { listenerSocket?.close() }
-        listenerSocket = null
+        runCatching { ss?.close() }
         log(ProbeLevel.INFO, "PROBE", "Stopped listener & probe.")
     }
 
@@ -442,7 +463,7 @@ class CastProbeEngine(
             conn = c
             val code = c.responseCode
             val stream = if (code in 200..299) c.inputStream else c.errorStream
-            val body = stream?.let { readLimitedUtf8(it, 8000) }.orEmpty()
+            val body = stream?.let { readLimitedUtf8(it, 32_000) }.orEmpty()
             val udn = extractTag(body, "UDN").orEmpty()
             val name = extractTag(body, "friendlyName")
             val model = extractTag(body, "modelName")
@@ -465,7 +486,12 @@ class CastProbeEngine(
     }
 
     private fun resolveAvTransportControlUrl(locationUrl: String, xml: String): String {
-        val raw = AVT_CONTROL_URL_RX.find(xml)?.groupValues?.get(1)?.trim() ?: return ""
+        val raw = SERVICE_BLOCK_RX.findAll(xml)
+            .map { it.groupValues[1] }
+            .firstOrNull { it.contains(":service:AVTransport:", ignoreCase = true) }
+            ?.let { extractTag(it, "controlURL") }
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: return ""
         return runCatching { URL(URL(locationUrl), raw).toString() }.getOrDefault("")
     }
 
@@ -482,8 +508,13 @@ class CastProbeEngine(
         }
 
     private fun extractTag(xml: String, tag: String): String? =
-        Regex("<$tag>([^<]+)</$tag>", RegexOption.IGNORE_CASE)
+        Regex("<(?:[A-Za-z0-9_.-]+:)?$tag(?:\\s[^>]*)?>([^<]+)</(?:[A-Za-z0-9_.-]+:)?$tag>", RegexOption.IGNORE_CASE)
             .find(xml)?.groupValues?.get(1)?.trim()
+            ?.replace("&amp;", "&")
+            ?.replace("&lt;", "<")
+            ?.replace("&gt;", ">")
+            ?.replace("&quot;", "\"")
+            ?.replace("&apos;", "'")
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
@@ -491,11 +522,8 @@ class CastProbeEngine(
 
     companion object {
         private const val SWEEP_TIMEOUT_MS = 700
-        private val SERVICE_TYPE_RX = Regex("<serviceType>([^<]+)</serviceType>")
-        private val AVT_CONTROL_URL_RX = Regex(
-            "<serviceType>[^<]*AVTransport:1[^<]*</serviceType>[\\s\\S]*?<controlURL>([^<]+)</controlURL>",
-            RegexOption.IGNORE_CASE
-        )
+        private val SERVICE_TYPE_RX = Regex("<(?:[A-Za-z0-9_.-]+:)?serviceType[^>]*>([^<]+)</(?:[A-Za-z0-9_.-]+:)?serviceType>", RegexOption.IGNORE_CASE)
+        private val SERVICE_BLOCK_RX = Regex("<(?:[A-Za-z0-9_.-]+:)?service\\b[^>]*>([\\s\\S]*?)</(?:[A-Za-z0-9_.-]+:)?service>", RegexOption.IGNORE_CASE)
         private val HEADER_SERVER_RX = Regex("^Server:\\s*(.+)$", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE))
         private val PLIST_FEATURES_RX = Regex("<key>features</key>\\s*<integer>([^<]+)</integer>", RegexOption.IGNORE_CASE)
         private val PLIST_WIDTH_RX = Regex("<key>width</key>\\s*<integer>(\\d+)</integer>", RegexOption.IGNORE_CASE)

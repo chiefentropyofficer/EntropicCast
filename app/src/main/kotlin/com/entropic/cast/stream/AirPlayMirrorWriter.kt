@@ -30,7 +30,7 @@ internal class AirPlayMirrorWriter(
     private val queue = ArrayDeque<Frame>()
     private var pendingVideoFrames = 0
     private var waitingForIdr = false
-    private var closing = false
+    @Volatile private var closing = false
     @Volatile private var failed = false
 
     val totalPacketsSent = AtomicLong(0L)

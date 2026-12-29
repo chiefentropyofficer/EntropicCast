@@ -41,6 +41,7 @@ class TestStreamServer(
     private val serverGen = AtomicLong(0)
     private val running = AtomicBoolean(false)
     private val tsEncoderBusy = AtomicBoolean(false)
+    private val activeClientSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var bindLatch: CountDownLatch? = null
@@ -156,6 +157,9 @@ class TestStreamServer(
             bindLatch?.countDown()
         }
         runCatching { ss?.close() }
+        val clients = activeClientSockets.toList()
+        activeClientSockets.clear()
+        for (c in clients) runCatching { c.close() }
         if (wasRunning) {
             log(ProbeLevel.INFO, "HTTP_SRV", "Stream server stopped")
         }
@@ -210,7 +214,7 @@ class TestStreamServer(
                     return
                 }
                 when {
-                    path == "/live.m3u8" -> hls.servePlaylist(out, connId)
+                    path == "/live.m3u8" -> hls.servePlaylist(out, connId, isHead)
                     path.startsWith("/segment_") -> hls.serveSegment(path, out, isHead, connId)
                     path == MuxProfile.MPEG_TS.streamPath -> {
                         if (!isHead && !tsEncoderBusy.compareAndSet(false, true)) {
@@ -219,6 +223,7 @@ class TestStreamServer(
                             out.flush()
                             return
                         }
+                        if (!isHead) activeClientSockets.add(sock)
                         try {
                             TsStreamRunner.serve(
                                 sock, out, isHead, "$remote:$srcPort", connId, MuxProfile.MPEG_TS,
@@ -227,11 +232,14 @@ class TestStreamServer(
                                 onLog = onLog
                             )
                         } finally {
-                            if (!isHead) tsEncoderBusy.set(false)
+                            if (!isHead) {
+                                activeClientSockets.remove(sock)
+                                tsEncoderBusy.set(false)
+                            }
                         }
                     }
                     path == "/photo.jpg" -> serveJpegPhoto(out, isHead)
-                    else -> serveIndexPage(out)
+                    else -> serveIndexPage(out, isHead)
                 }
             }
         } catch (t: Throwable) {
@@ -267,13 +275,20 @@ class TestStreamServer(
         return baos.toByteArray()
     }
 
-    private fun serveIndexPage(out: OutputStream) {
+    private fun serveIndexPage(out: OutputStream, isHeadOnly: Boolean) {
         val html = "<html><body><h2>EntropicCast Stream Server</h2><p><a href='/live.m3u8'>HLS Playlist</a></p></body></html>"
         val bytes = html.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
-        out.write(bytes)
+        if (!isHeadOnly) out.write(bytes)
         out.flush()
+    }
+
+    private fun isRfc1918(addr: ByteArray): Boolean {
+        if (addr.size != 4) return false
+        val b0 = addr[0].toInt() and 0xFF
+        val b1 = addr[1].toInt() and 0xFF
+        return b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
     }
 
     private fun getLocalIpAddress(): String = runCatching {
@@ -281,9 +296,8 @@ class TestStreamServer(
         for (intf in interfaces) {
             if (intf.isLoopback || !intf.isUp) continue
             for (addr in intf.inetAddresses) {
-                if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) {
-                    val host = addr.hostAddress ?: continue
-                    if (host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.")) return@runCatching host
+                if (!addr.isLoopbackAddress && addr is java.net.Inet4Address && isRfc1918(addr.address)) {
+                    return@runCatching addr.hostAddress ?: continue
                 }
             }
         }
@@ -300,9 +314,8 @@ class TestStreamServer(
             if (intf.isLoopback || !intf.isUp) continue
             for (ia in intf.interfaceAddresses) {
                 val a = ia.address ?: continue
-                if (a !is java.net.Inet4Address || a.isLoopbackAddress) continue
+                if (a !is java.net.Inet4Address || a.isLoopbackAddress || !isRfc1918(a.address)) continue
                 val host = a.hostAddress ?: continue
-                if (!host.startsWith("192.168.") && !host.startsWith("10.") && !host.startsWith("172.")) continue
                 if (fallback == null) fallback = host
                 val rawPrefix = ia.networkPrefixLength.toInt()
                 val prefix = if (rawPrefix in 1..30) rawPrefix else 24

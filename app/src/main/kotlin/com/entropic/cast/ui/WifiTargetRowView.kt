@@ -261,7 +261,7 @@ object WifiTargetRowView {
         dialog.setContentView(sheet)
         DatumAnchors.anchorDialogBelowSpine(dialog, context, wrapHeight = true, bottomAnchored = true)
         dialog.window?.apply {
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
             decorView.setOnApplyWindowInsetsListener { v, insets ->
                 val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
                 v.setPadding(0, 0, 0, imeBottom)

@@ -47,11 +47,13 @@ class CastLauncher(
                 )
             }
             adapter.recipes[CastSlot.PACK]?.muxProfile != null -> {
-                val ctrlUrl = glovebox.avTransportControlUrl.ifBlank { adapter.compiledParams["controlUrl"] }
+                val ctrlUrl = adapter.compiledParams["controlUrl"]?.takeIf { it.isNotBlank() }
+                    ?: glovebox.avTransportControlUrl.takeIf { it.isNotBlank() }
                 startDlna(host, MuxProfile.MPEG_TS.modeKey, CastStreamHandler.Mode.MPEGTS, ctrlUrl)
             }
             adapter.compiledParams["path"] == "/live.m3u8" -> {
-                val ctrlUrl = glovebox.avTransportControlUrl.ifBlank { adapter.compiledParams["controlUrl"] }
+                val ctrlUrl = adapter.compiledParams["controlUrl"]?.takeIf { it.isNotBlank() }
+                    ?: glovebox.avTransportControlUrl.takeIf { it.isNotBlank() }
                 startDlna(host, "hls", CastStreamHandler.Mode.HLS, ctrlUrl)
             }
             else -> {
@@ -171,9 +173,9 @@ class CastLauncher(
                     r.stop(); mn.stop()
                     return@Thread
                 }
-                val sessionRef = arrayOfNulls<AirPlaySession>(1)
+                val sessionRef = java.util.concurrent.atomic.AtomicReference<AirPlaySession?>(null)
                 val link = mirrorClient.start(host, latencyMs = mirrorLatencyMs) { reason ->
-                    sessionRef[0]?.onTransportLost(reason)
+                    sessionRef.get()?.onTransportLost(reason)
                 }
                 if (link == null) {
                     r.stop(); mn.stop()
@@ -183,7 +185,7 @@ class CastLauncher(
                 }
                 mirror = link
                 val session = AirPlaySession(handler, rtspClient, udpStreamer, r, mn, mirrorClient, link, useQ3232, videoProfile)
-                sessionRef[0] = session
+                sessionRef.set(session)
                 if (!handler.activate(ticket, session)) {
                     mirrorClient.stop(link); r.stop(); mn.stop()
                     if (ticket.stillValid) rtspClient.disconnect()
@@ -271,12 +273,16 @@ private class AirPlaySession(
     @Volatile private var lastStopReason: String = "session_ended"
     @Volatile private var watchdogThread: Thread? = null
 
-    private fun closeMirrorOnce() {
+    private fun closeMirrorOnly() {
         if (mirrorClosed.compareAndSet(false, true)) {
             mirrorClient.stop(mirror)
-            // Fail-safe order: only send RTSP TEARDOWN after TCP 7100 is closed.
-            sendAbortOnce(lastStopReason)
         }
+    }
+
+    private fun closeMirrorOnce() {
+        closeMirrorOnly()
+        // Fail-safe order: only send RTSP TEARDOWN after TCP 7100 is closed.
+        sendAbortOnce(lastStopReason)
     }
 
     private fun sendAbortOnce(reason: String) {
@@ -308,7 +314,7 @@ private class AirPlaySession(
                     capture = capture,
                     useQ3232Override = useQ3232,
                     videoProfileOverride = videoProfile,
-                    onCloseTransport = ::closeMirrorOnce,
+                    onCloseTransport = ::closeMirrorOnly,
                     onStopped = { reason ->
                         lastStopReason = reason
                         closeMirrorOnce()

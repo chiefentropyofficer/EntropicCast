@@ -884,7 +884,9 @@ class MainActivity : Activity() {
             },
             makeActionButton("Probe", DatumTokens.PLATE, DatumTokens.INK) {
                 refreshActiveLink()
-                probeEngine.runFullProbe(hostInput.text.toString().trim())
+                val h = hostInput.text.toString().trim()
+                updateConduitUi(conduit.clearCurrentTarget(h))
+                probeEngine.runFullProbe(h, forceRestart = true)
             }
         ))
 
@@ -1046,17 +1048,21 @@ class MainActivity : Activity() {
 
     private fun inspectEncoders() {
         val best = CodecToolbox.discoverVideoEncoders(CodecToolbox.MIME_AVC, 1280, 720).firstOrNull()
-        encoderLabel.text = if (best != null) "H.264 HW: ${best.name} (hw=${best.isHardware}, lowLat=${best.isLowLatency})"
-        else "H.264: no encoder reported by MediaCodecList"
+        encoderLabel.text = if (best != null) {
+            val tag = if (best.isHardware) "HW" else "SW"
+            "H.264 $tag: ${best.name} (hw=${best.isHardware}, lowLat=${best.isLowLatency})"
+        } else "H.264: no encoder reported by MediaCodecList"
     }
 
     private fun runWifiScan() {
         wifiStatusText.text = "Scanning Wi-Fi + LAN receivers..."
         lanScanner.scan { foundLan, lanNote ->
             postUi {
-                lanReceivers = foundLan
-                renderLanReceivers()
-                if (targets.isNotEmpty()) wifiStatusText.text = "${targets.size} SSID(s) · $lanNote"
+                if (lanNote != "LAN scan already running") {
+                    lanReceivers = foundLan
+                    renderLanReceivers()
+                }
+                wifiStatusText.text = if (targets.isNotEmpty()) "${targets.size} SSID(s) · $lanNote" else lanNote
             }
         }
         wifiManager.startScan { found, note ->
@@ -1073,7 +1079,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refreshActiveLink()
-        if (requestCode == REQ_WIFI_PERM && wifiManager.hasFineLocation()) runWifiScan()
+        if (requestCode == REQ_WIFI_PERM && wifiManager.hasAllScanPermissions()) runWifiScan()
     }
 
     private fun renderLanReceivers() {
@@ -1158,7 +1164,9 @@ class MainActivity : Activity() {
         }
         for (t in shown) {
             wifiListContainer.addView(WifiTargetRowView.build(this, t) {
-                if (t.requiresPassword) {
+                if (t.securityLabel == "WEP" || t.securityLabel == "EAP") {
+                    Toast.makeText(this, "${t.securityLabel} Wi-Fi is not supported for direct binding", Toast.LENGTH_SHORT).show()
+                } else if (t.requiresPassword) {
                     showTrackedDialog(
                         WifiTargetRowView.showPasswordDialog(
                             this, t, wifiManager.savedPasswordFor(t.ssid),
@@ -1186,7 +1194,10 @@ class MainActivity : Activity() {
             postUi {
                 connectingWifi = false
                 appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "LINK", msg))
-                if (ok && !gw.isNullOrBlank()) hostInput.setText(gw)
+                if (ok && !gw.isNullOrBlank()) {
+                    hostInput.setText(gw)
+                    updateConduitUi(conduit.clearCurrentTarget("${t.ssid} ($gw)"))
+                }
                 refreshActiveLink()
                 targets = wifiManager.readCachedTargets()
                 renderWifiTargets()

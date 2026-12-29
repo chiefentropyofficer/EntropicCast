@@ -76,7 +76,7 @@ class HlsStreamProducer(
         }
     }
 
-    fun servePlaylist(out: OutputStream, connId: Int = 0) {
+    fun servePlaylist(out: OutputStream, connId: Int = 0, isHeadOnly: Boolean = false) {
         val cur = hlsSeq
         if (cur < LIVE_START_SEGMENTS) {
             val header = "HTTP/1.1 503 Service Unavailable\r\n" +
@@ -113,7 +113,7 @@ class HlsStreamProducer(
             "Connection: close\r\n\r\n"
         SessionTimeline.tx("HTTP_RESP", "playlist startSeq=$startSeq cur=$cur headers=[$header]", connId)
         out.write(header.toByteArray(Charsets.US_ASCII))
-        out.write(bytes)
+        if (!isHeadOnly) out.write(bytes)
         out.flush()
         log(ProbeLevel.OK, "HLS", "Served live.m3u8 (startSeq=$startSeq, cur=$cur)")
     }

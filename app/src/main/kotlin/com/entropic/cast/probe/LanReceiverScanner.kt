@@ -41,6 +41,8 @@ class LanReceiverScanner(
     }
     private val scanning = AtomicBoolean(false)
     private val scanGen = AtomicLong(0L)
+    @Volatile private var activeStopper: Thread? = null
+    @Volatile private var activeNsdCleanup: (() -> Unit)? = null
 
     fun scan(timeoutMs: Long = 3500L, onResult: (List<LanReceiver>, String) -> Unit) {
         if (!scanning.compareAndSet(false, true)) {
@@ -60,7 +62,14 @@ class LanReceiverScanner(
                         if (ip.isEmpty()) continue
                         val entry = found.getOrPut(ip) { MutableReceiver(ip) }
                         if (dev.location.startsWith("http")) {
-                            runCatching { URL(dev.location).port }.getOrNull()?.takeIf { it > 0 }?.let { entry.ports += it }
+                            runCatching {
+                                val u = URL(dev.location)
+                                when {
+                                    u.port > 0 -> u.port
+                                    u.protocol.equals("https", ignoreCase = true) -> 443
+                                    else -> 80
+                                }
+                            }.getOrNull()?.let { entry.ports += it }
                             if (entry.ssdpLocation.isEmpty()) {
                                 entry.ssdpLocation = dev.location
                                 val friendly = fetchFriendlyName(dev.location)
@@ -87,6 +96,7 @@ class LanReceiverScanner(
                     log(ProbeLevel.INFO, "LAN_SCAN", note)
                     onResult(list, note)
                 } catch (t: Throwable) {
+                    if (scanGen.get() != myGen) return@execute
                     log(ProbeLevel.WARN, "LAN_SCAN", "LAN scan error: ${t.message}")
                     onResult(emptyList(), "LAN scan error: ${t.message}")
                 } finally {
@@ -102,6 +112,10 @@ class LanReceiverScanner(
     fun shutdown() {
         scanGen.incrementAndGet()
         scanning.set(false)
+        activeNsdCleanup?.invoke()
+        activeNsdCleanup = null
+        activeStopper?.interrupt()
+        activeStopper = null
         executor.shutdownNow()
     }
 
@@ -186,7 +200,9 @@ class LanReceiverScanner(
                 override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
                     log(ProbeLevel.WARN, "LAN_SCAN", "NSD discovery failed for $serviceType (err=$errorCode)")
                 }
-                override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+                override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {
+                    log(ProbeLevel.WARN, "LAN_SCAN", "NSD stop discovery failed for $serviceType (err=$errorCode)")
+                }
                 override fun onDiscoveryStopped(serviceType: String?) {}
                 override fun onServiceLost(serviceInfo: NsdServiceInfo?) {}
                 override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
@@ -203,11 +219,23 @@ class LanReceiverScanner(
             }.getOrDefault(false)
             if (started) listeners += listener
         }
+        val cleaned = AtomicBoolean(false)
+        val cleanup = {
+            if (cleaned.compareAndSet(false, true)) {
+                for (l in listeners) runCatching { nsd.stopServiceDiscovery(l) }
+            }
+        }
+        activeNsdCleanup = cleanup
         val stopper = Thread({
             runCatching { Thread.sleep(timeoutMs) }
-            for (l in listeners) runCatching { nsd.stopServiceDiscovery(l) }
+            cleanup()
+            if (scanGen.get() == myGen) {
+                activeNsdCleanup = null
+                activeStopper = null
+            }
             done.countDown()
         }, "lan-nsd-stop").apply { isDaemon = true }
+        activeStopper = stopper
         stopper.start()
         return done
     }

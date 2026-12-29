@@ -68,7 +68,7 @@ class CastConduitCoordinator(
             airPlayRequiresFairPlay = snap.airPlayRequiresFairPlay,
             port7100DirectXmlOk = snap.port7100DirectXmlOk,
             castTls8009Open = snap.castTls8009Open,
-            hasHwAvcEncoder = enc != null,
+            hasHwAvcEncoder = enc?.isHardware == true,
             encoderName = enc?.name.orEmpty(),
             encoderMaxWidth = enc?.maxWidth ?: 1280,
             encoderMaxHeight = enc?.maxHeight ?: 720,

@@ -123,23 +123,31 @@ class WifiTargetManager(private val context: Context) {
 
     fun findActiveWifiNetwork(): Network? {
         boundNetwork?.let { return it }
+        connectivityManager.activeNetwork?.let { active ->
+            val caps = connectivityManager.getNetworkCapabilities(active)
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return active
+        }
         @Suppress("DEPRECATION")
         val all = runCatching { connectivityManager.allNetworks }.getOrDefault(emptyArray())
         for (net in all) {
             val caps = connectivityManager.getNetworkCapabilities(net) ?: continue
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return net
         }
-        val active = connectivityManager.activeNetwork ?: return null
-        val caps = connectivityManager.getNetworkCapabilities(active) ?: return null
-        return if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) active else null
+        return null
     }
 
     @SuppressLint("MissingPermission")
     fun inspectActiveWifiLink(): ActiveWifiLink {
         val net = findActiveWifiNetwork()
-        val info: WifiInfo? = runCatching { wifiManager.connectionInfo }.getOrNull()
         val lp = net?.let { connectivityManager.getLinkProperties(it) }
         val caps = net?.let { connectivityManager.getNetworkCapabilities(it) }
+        val capsWifi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            caps?.transportInfo as? WifiInfo
+        } else {
+            null
+        }
+        @Suppress("DEPRECATION")
+        val info: WifiInfo? = capsWifi ?: runCatching { wifiManager.connectionInfo }.getOrNull()
 
         val ssidRaw = info?.ssid?.removePrefix("\"")?.removeSuffix("\"").orEmpty()
         val ssid = if (ssidRaw.isBlank() || ssidRaw == "<unknown ssid>") "(hidden/unknown)" else ssidRaw
@@ -177,6 +185,7 @@ class WifiTargetManager(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun readCachedTargets(): List<WifiTarget> {
         if (!hasFineLocation()) return emptyList()
+        @Suppress("DEPRECATION")
         val connectedSsid = runCatching {
             wifiManager.connectionInfo?.ssid?.removePrefix("\"")?.removeSuffix("\"")
         }.getOrNull()?.takeIf { it != "<unknown ssid>" }.orEmpty()
@@ -194,7 +203,7 @@ class WifiTargetManager(private val context: Context) {
             .map { sr ->
                 val ssid = sr.SSID.orEmpty().trim()
                 val sec = securityLabel(sr.capabilities.orEmpty())
-                val secured = sec != "OPEN"
+                val secured = sec != "OPEN" && sec != "OWE"
                 WifiTarget(
                     ssid = ssid,
                     bssid = sr.BSSID.orEmpty(),
@@ -210,8 +219,8 @@ class WifiTargetManager(private val context: Context) {
 
     @Suppress("DEPRECATION")
     fun startScan(onResults: (targets: List<WifiTarget>, statusNote: String) -> Unit) {
-        if (!hasFineLocation()) {
-            onResults(emptyList(), "BLOCKED: ACCESS_FINE_LOCATION not granted (required even on Android 13-16)")
+        if (!hasAllScanPermissions()) {
+            onResults(emptyList(), "BLOCKED: Wi-Fi scan permissions not granted (Location + Nearby Wi-Fi on Android 13-16)")
             return
         }
         if (!isLocationServiceEnabled()) {
@@ -255,7 +264,8 @@ class WifiTargetManager(private val context: Context) {
     private fun isWpa3Only(ssid: String): Boolean {
         if (!hasFineLocation()) return false
         val sr = runCatching { wifiManager.scanResults }.getOrDefault(emptyList())
-            .firstOrNull { it.SSID.orEmpty().trim() == ssid } ?: return false
+            .filter { it.SSID.orEmpty().trim() == ssid }
+            .maxByOrNull { it.level } ?: return false
         val upper = sr.capabilities.orEmpty().uppercase(Locale.ROOT)
         return "SAE" in upper && "PSK" !in upper
     }
@@ -402,10 +412,12 @@ class WifiTargetManager(private val context: Context) {
     private fun securityLabel(caps: String): String {
         val upper = caps.uppercase(Locale.ROOT)
         return when {
+            "EAP" in upper -> "EAP"
             "SAE" in upper -> "WPA3"
-            "WPA2" in upper -> "WPA2"
-            "WPA" in upper -> "WPA"
+            "WPA2" in upper || "RSN" in upper -> "WPA2"
+            "WPA" in upper || "PSK" in upper -> "WPA"
             "WEP" in upper -> "WEP"
+            "OWE" in upper -> "OWE"
             else -> "OPEN"
         }
     }

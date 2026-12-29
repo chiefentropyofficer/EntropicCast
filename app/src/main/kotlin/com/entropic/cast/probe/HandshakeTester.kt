@@ -35,6 +35,7 @@ object HandshakeTester {
         context: Context,
         targetHost: String,
         dlnaPort: Int = 60099,
+        isCancelled: () -> Boolean = { false },
         onLine: (String) -> Unit,
         onComplete: (savedName: String, fullReport: String) -> Unit
     ) {
@@ -55,12 +56,12 @@ object HandshakeTester {
 
         if (host.isEmpty()) {
             emit("[FAIL] No target IP provided.")
-            val saved = saveToDownloads(context, "entropiccast_handshake_${tsFile}.txt", buf.toString())
-            onComplete(saved, buf.toString())
+            onComplete("FAILED: empty host", buf.toString())
             return
         }
 
         // --- 1. DLNA / UPnP ---
+        if (isCancelled()) return
         val effDlnaPort = if (dlnaPort in 1..65535) dlnaPort else 60099
         emit("--- [1] DLNA / UPnP (http://$host:$effDlnaPort/) ---")
         val dlnaServices = probeDlnaAndSoap(host, effDlnaPort, ::emit)
@@ -70,6 +71,7 @@ object HandshakeTester {
         emit("")
 
         // --- 2. AirPlay Control (7000) ---
+        if (isCancelled()) return
         emit("--- [2] AirPlay Control (port 7000) ---")
         rawRequest(host, 7000, "GET /server-info HTTP/1.1\r\nHost: $host:7000\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n", "GET /server-info", ::emit)
         rawRequest(host, 7000, "GET /playback-info HTTP/1.1\r\nHost: $host:7000\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n", "GET /playback-info", ::emit)
@@ -78,6 +80,7 @@ object HandshakeTester {
         emit("")
 
         // --- 3. AirPlay Mirroring (7100) ---
+        if (isCancelled()) return
         emit("--- [3] AirPlay Mirroring (port 7100) ---")
         rawRequest(host, 7100, "GET /stream.xml HTTP/1.1\r\nHost: $host:7100\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n", "GET /stream.xml", ::emit)
         rawRequest(host, 7100, "GET /server-info HTTP/1.1\r\nHost: $host:7100\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n", "GET /server-info", ::emit)
@@ -85,11 +88,13 @@ object HandshakeTester {
         emit("")
 
         // --- 4. Dongle HTTP Portal (80) ---
+        if (isCancelled()) return
         emit("--- [4] Dongle Portal (port 80) ---")
         rawRequest(host, 80, "GET / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n", "GET /", ::emit, maxBytes = 600)
         emit("")
         emit("=== END HANDSHAKE DIAGNOSTIC ===")
 
+        if (isCancelled()) return
         val fileName = "entropiccast_handshake_${tsFile}.txt"
         val saved = saveToDownloads(context, fileName, buf.toString())
         if (saved.startsWith("FAILED")) {

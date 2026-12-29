@@ -143,7 +143,7 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
             ProbeLevel.INFO, "MODE",
             "Registry clear (${if (toStop != null) "previous cast stopped" else "nothing was running"}) - ${mode.label} starting ($reason)"
         )
-        if (toStop != null) onActiveModeChanged?.invoke(null)
+        if (toStop != null) notifyModeChanged()
         return ticket
     }
 
@@ -167,7 +167,7 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
             return false
         }
         emit(ProbeLevel.OK, "MODE", "${stream.mode.label} is now the single active cast")
-        onActiveModeChanged?.invoke(stream.mode)
+        notifyModeChanged()
         return true
     }
 
@@ -182,7 +182,7 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
         }
         if (cleared) {
             emit(ProbeLevel.WARN, "MODE", "${ticket.mode.label} start abandoned: $reason")
-            onActiveModeChanged?.invoke(null)
+            notifyModeChanged()
         }
     }
 
@@ -207,7 +207,7 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
         }
         if (cancelledPending) emit(ProbeLevel.INFO, "MODE", "Cancelled pending ${mode.label} start ($reason)")
         stopDetached(toStop, reason)
-        if (cancelledPending || toStop != null) onActiveModeChanged?.invoke(null)
+        if (cancelledPending || toStop != null) notifyModeChanged()
     }
 
     /** MASTER KILL SWITCH: cuts every cast the handler knows about, live or pending. */
@@ -222,7 +222,12 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
         }
         cancelledPending?.let { emit(ProbeLevel.INFO, "MODE", "Cancelling pending ${it.label} start ($reason)") }
         stopDetached(toStop, reason)
-        if (cancelledPending != null || toStop != null) onActiveModeChanged?.invoke(null)
+        if (cancelledPending != null || toStop != null) notifyModeChanged()
+    }
+
+    private fun notifyModeChanged() {
+        val cur = synchronized(lock) { liveStream?.mode }
+        onActiveModeChanged?.invoke(cur)
     }
 
     // ------------------------------------------------------------ internals

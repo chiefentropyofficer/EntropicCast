@@ -120,12 +120,15 @@ class AirPlayTimingResponder(
         var backoffMs = 100L
         repeat(attempts) {
             if (!shouldContinue()) return null
+            var sock: DatagramSocket? = null
             try {
-                return DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(port))
-                }
+                val ds = DatagramSocket(null)
+                sock = ds
+                ds.reuseAddress = true
+                ds.bind(InetSocketAddress(port))
+                return ds
             } catch (e: SocketException) {
+                runCatching { sock?.close() }
                 log(ProbeLevel.WARN, "AIRTIMING",
                     "$role port $port bind failed (${e.message}); retry in $backoffMs ms")
                 var remaining = backoffMs
@@ -135,6 +138,9 @@ class AirPlayTimingResponder(
                     remaining -= step
                 }
                 backoffMs *= 2
+            } catch (t: Throwable) {
+                runCatching { sock?.close() }
+                throw t
             }
         }
         return null

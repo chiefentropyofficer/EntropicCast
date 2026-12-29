@@ -199,7 +199,7 @@ class ClassicMirrorClient(
                 }
                 if (endState == 4) break
             }
-            if (read == 0) return null
+            if (read == 0 || endState != 4) return null
             val text = head.toString("ISO-8859-1")
             val lines = text.split("\r\n")
             val status = lines.firstOrNull { it.isNotBlank() } ?: return null

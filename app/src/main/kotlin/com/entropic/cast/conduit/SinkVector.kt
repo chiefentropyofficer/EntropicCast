@@ -40,6 +40,7 @@ enum class CastCapToken {
     UPNP_AVTRANSPORT_READY,
     ENC_VBR_READY,
     ENC_CBR_READY,
+    ENC_HLS_CBR_READY,
     ENC_720P,
     ENC_1080P,
     ENC_BASELINE,

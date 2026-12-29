@@ -125,23 +125,30 @@ object SessionTimeline {
         val ctx = appContext ?: return TsCaptureSink.NOOP
         val fileName = "EntropicCast_TS_${sessionId}_c${connId}_${profileId.replace('-', '_')}.ts"
         // Primary: scoped-storage MediaStore.Downloads (API 30+ safe)
-        val mediaSink = runCatching {
+        val mediaSink = run {
             val resolver = ctx.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, "video/mp2t")
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-            }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
-            val out = resolver.openOutputStream(uri, "w")
-            if (out == null) {
-                runCatching { resolver.delete(uri, null, null) }
+            var insertedUri: android.net.Uri? = null
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "video/mp2t")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@run null
+                insertedUri = uri
+                val out = resolver.openOutputStream(uri, "w")
+                if (out == null) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    null
+                } else {
+                    state("TS_CAPTURE", "Saving first ${MAX_TS_CAPTURE_BYTES}B to /Downloads/$fileName", connId)
+                    TsCaptureSink("/Downloads/$fileName", out, MAX_TS_CAPTURE_BYTES, connId)
+                }
+            } catch (_: Throwable) {
+                insertedUri?.let { runCatching { resolver.delete(it, null, null) } }
                 null
-            } else {
-                state("TS_CAPTURE", "Saving first ${MAX_TS_CAPTURE_BYTES}B to /Downloads/$fileName", connId)
-                TsCaptureSink("/Downloads/$fileName", out, MAX_TS_CAPTURE_BYTES, connId)
             }
-        }.getOrNull()
+        }
         if (mediaSink != null) return mediaSink
 
         // Fallback: app-private storage
@@ -173,17 +180,24 @@ object SessionTimeline {
                     val dropped = droppedEvents.getAndSet(0L)
                     val text = buildString(batch.size * 128) {
                         if (dropped > 0L) {
-                            append(monotonicMs() - monoOriginMs)
-                            append(" | WARN | TIMELINE | dropped=")
-                            append(dropped)
-                            append(" events (queue full)\n")
+                            val tMs = monotonicMs() - monoOriginMs
+                            val wall = synchronized(wallFmt) { wallFmt.format(Date()) }
+                            append(tMs).append(" | ")
+                                .append(wall).append(" | ")
+                                .append(sessionId).append(" | ")
+                                .append(activeButton).append(" | ")
+                                .append("c0 | WARN | TIMELINE | dropped=")
+                                .append(dropped)
+                                .append(" events (queue full or write failed)\n")
                         }
                         for (line in batch) {
                             append(line)
                             append('\n')
                         }
                     }
-                    LogManager.appendRawBatch(ctx, text)
+                    if (!LogManager.appendRawBatch(ctx, text)) {
+                        droppedEvents.addAndGet(batch.size.toLong() + dropped)
+                    }
                 }
                 batch.clear()
             } catch (_: InterruptedException) {

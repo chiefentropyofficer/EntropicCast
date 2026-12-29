@@ -55,12 +55,15 @@ class AirPlayRtspClient(
 
         var sock: Socket? = null
         try {
-            sock = Socket().apply {
-                connect(InetSocketAddress(host, port), 2500)
-                soTimeout = SO_TIMEOUT_MS
-                tcpNoDelay = true
+            val s = Socket()
+            sock = s
+            synchronized(stateLock) {
+                activeSocket = s
             }
-            val wire = RtspWire(sock)
+            s.connect(InetSocketAddress(host, port), 2500)
+            s.soTimeout = SO_TIMEOUT_MS
+            s.tcpNoDelay = true
+            val wire = RtspWire(s)
 
             synchronized(stateLock) {
                 cseq = 1

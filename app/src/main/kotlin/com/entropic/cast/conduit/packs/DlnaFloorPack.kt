@@ -73,7 +73,7 @@ object DlnaFloorPack : ReceiverPack {
                 description = "1280x720@30 segmented H.264 stream for HLS viewing.",
                 priority = 65,
                 requires = { v, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && v.hasHwAvcEncoder },
-                provides = setOf(CastCapToken.ENC_VBR_READY, CastCapToken.ENC_720P),
+                provides = setOf(CastCapToken.ENC_HLS_CBR_READY, CastCapToken.ENC_720P),
                 params = mapOf("lane" to "hls"),
                 weightPoints = 20,
                 realizationRatio = 0.55
@@ -102,7 +102,7 @@ object DlnaFloorPack : ReceiverPack {
                 title = "Live HLS Segments",
                 description = "2s MPEG-TS segments with sliding live.m3u8 playlist.",
                 priority = 65,
-                requires = { _, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && CastCapToken.ENC_VBR_READY in caps },
+                requires = { _, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && CastCapToken.ENC_HLS_CBR_READY in caps },
                 provides = setOf(CastCapToken.PACK_HLS_READY),
                 params = mapOf("lane" to "hls", "path" to "/live.m3u8"),
                 weightPoints = 15,

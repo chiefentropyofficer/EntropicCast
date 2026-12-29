@@ -101,14 +101,14 @@ class DlnaMonitor(
             executor.execute {
                 val targetKey = "$targetHost:$ctrlPort"
                 if (queriedHost != targetKey) {
-                    queriedHost = targetKey
-                    postSoapLogged(
+                    val protoOk = postSoapLogged(
                         "http://$targetHost:$ctrlPort/ConnectionManager/control",
                         "urn:schemas-upnp-org:service:ConnectionManager:1#GetProtocolInfo",
                         soapEnvelope("urn:schemas-upnp-org:service:ConnectionManager:1", "GetProtocolInfo", ""),
                         "GetProtocolInfo",
                         connId
-                    )
+                    ).ok
+                    if (protoOk) queriedHost = targetKey
                 }
                 if (sessionGen.get() != myGen || !monitoring.get()) return@execute
                 startEventSubscription(targetHost, ctrlPort, localIp, connId, myGen)
@@ -227,16 +227,22 @@ class DlnaMonitor(
                         val input = BufferedInputStream(sock.getInputStream(), 2048)
                         val resp = StringBuilder()
                         var sid: String? = null
+                        var is2xx = false
+                        var firstLine = true
                         while (true) {
                             val line = readAsciiLine(input) ?: break
                             if (line.isEmpty()) break
+                            if (firstLine) {
+                                firstLine = false
+                                is2xx = line.contains(" 200") || Regex("^HTTP/\\d\\.\\d\\s+2\\d\\d\\b").containsMatchIn(line)
+                            }
                             resp.append(line).append(" | ")
                             if (line.startsWith("SID:", ignoreCase = true)) {
                                 sid = line.substringAfter(':').trim()
                             }
                         }
                         synchronized(lifecycleLock) {
-                            if (sid != null && sessionGen.get() == myGen) {
+                            if (is2xx && sid != null && sessionGen.get() == myGen) {
                                 subscriptionSid = sid
                                 subscriptionHost = targetHost
                                 subscriptionPort = targetPort
@@ -259,24 +265,33 @@ class DlnaMonitor(
                 val reqLine = readAsciiLine(input) ?: return
                 val headers = StringBuilder()
                 var contentLength = 0
+                var chunked = false
                 while (true) {
                     val line = readAsciiLine(input) ?: break
                     if (line.isEmpty()) break
                     headers.append(line).append(" | ")
                     if (line.startsWith("Content-Length:", ignoreCase = true)) {
                         contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                    } else if (line.startsWith("Transfer-Encoding:", ignoreCase = true) &&
+                        line.contains("chunked", ignoreCase = true)
+                    ) {
+                        chunked = true
                     }
                 }
-                val body = if (contentLength in 1..65535) {
-                    val buf = ByteArray(contentLength)
-                    var read = 0
-                    while (read < contentLength) {
-                        val n = input.read(buf, read, contentLength - read)
-                        if (n <= 0) break
-                        read += n
+                val body = when {
+                    chunked -> readChunkedBody(input, 65535)
+                    contentLength in 1..65535 -> {
+                        val buf = ByteArray(contentLength)
+                        var read = 0
+                        while (read < contentLength) {
+                            val n = input.read(buf, read, contentLength - read)
+                            if (n <= 0) break
+                            read += n
+                        }
+                        String(buf, 0, read, Charsets.UTF_8)
                     }
-                    String(buf, 0, read, Charsets.UTF_8)
-                } else ""
+                    else -> ""
+                }
                 SessionTimeline.rx("UPNP_NOTIFY", "req=$reqLine hdr=[$headers] body=$body", connId)
                 s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 s.getOutputStream().flush()
@@ -284,6 +299,26 @@ class DlnaMonitor(
                 SessionTimeline.err("UPNP_NOTIFY", "NOTIFY read failed", t, connId)
             }
         }
+    }
+
+    private fun readChunkedBody(input: InputStream, maxBytes: Int): String {
+        val out = ByteArrayOutputStream(minOf(maxBytes, 4096))
+        while (out.size() < maxBytes) {
+            val sizeLine = readAsciiLine(input)?.substringBefore(';')?.trim() ?: break
+            val size = sizeLine.toIntOrNull(16) ?: break
+            if (size <= 0) break
+            var rem = size
+            val buf = ByteArray(minOf(rem, 2048))
+            while (rem > 0) {
+                val n = input.read(buf, 0, minOf(buf.size, rem))
+                if (n <= 0) return out.toString("UTF-8")
+                val keep = minOf(n, maxBytes - out.size())
+                if (keep > 0) out.write(buf, 0, keep)
+                rem -= n
+            }
+            readAsciiLine(input) // trailing CRLF
+        }
+        return out.toString("UTF-8")
     }
 
     private fun readAsciiLine(input: InputStream): String? {

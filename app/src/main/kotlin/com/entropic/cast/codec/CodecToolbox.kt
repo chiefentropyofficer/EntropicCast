@@ -40,7 +40,7 @@ object CodecToolbox {
             if (isHw) score += 1000
             if (isVendor) score += 200
             if (isLowLat) score += 120
-            if (vCaps.supportedWidths.upper >= width && vCaps.supportedHeights.upper >= height) {
+            if (runCatching { vCaps.isSizeSupported(width, height) }.getOrDefault(false)) {
                 score += 80
             }
 

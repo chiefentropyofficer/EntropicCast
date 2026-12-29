@@ -28,8 +28,8 @@ object HandshakeConsoleDialog {
         val mainHandler = Handler(Looper.getMainLooper())
         val dialog = Dialog(context)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        var dismissed = false
-        dialog.setOnDismissListener { dismissed = true }
+        val dismissed = java.util.concurrent.atomic.AtomicBoolean(false)
+        dialog.setOnDismissListener { dismissed.set(true) }
 
         val panel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -136,17 +136,18 @@ object HandshakeConsoleDialog {
                 context = appCtx,
                 targetHost = targetHost,
                 dlnaPort = dlnaPort,
+                isCancelled = { dismissed.get() },
                 onLine = { line ->
                     mainHandler.post {
-                        if (dismissed || !dialog.isShowing) return@post
+                        if (dismissed.get() || !dialog.isShowing) return@post
                         sb.appendLine(line)
                         consoleText.text = sb.toString()
-                        scroll.post { if (!dismissed) scroll.fullScroll(View.FOCUS_DOWN) }
+                        scroll.post { if (!dismissed.get()) scroll.fullScroll(View.FOCUS_DOWN) }
                     }
                 },
                 onComplete = { savedName, report ->
                     mainHandler.post {
-                        if (dismissed || !dialog.isShowing) return@post
+                        if (dismissed.get() || !dialog.isShowing) return@post
                         fullReport = report
                         val failed = savedName.startsWith("FAILED")
                         statusBadge.text = if (failed) "Error" else "Saved"

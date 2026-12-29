@@ -250,11 +250,15 @@ object LogManager {
     fun readMasterLogSnippet(context: Context, maxLines: Int = 100): String {
         return runCatching {
             val file = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), MASTER_LOG_FILENAME)
-            if (file.exists() && file.canRead()) {
-                file.readLines().takeLast(maxLines).joinToString("\n")
-            } else {
-                val intFile = File(context.filesDir, MASTER_LOG_FILENAME)
-                if (intFile.exists()) intFile.readLines().takeLast(maxLines).joinToString("\n") else "No master log file found yet."
+            val target = if (file.exists() && file.canRead()) file else File(context.filesDir, MASTER_LOG_FILENAME)
+            if (!target.exists()) return@runCatching "No master log file found yet."
+            java.io.RandomAccessFile(target, "r").use { raf ->
+                val len = raf.length()
+                val start = (len - 65_536L).coerceAtLeast(0L)
+                raf.seek(start)
+                val buf = ByteArray((len - start).toInt())
+                raf.readFully(buf)
+                String(buf, Charsets.UTF_8).lineSequence().toList().takeLast(maxLines).joinToString("\n")
             }
         }.getOrDefault("Error reading master log snippet.")
     }

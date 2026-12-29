@@ -287,16 +287,25 @@ class AuditRunner(
 
     private fun sendVideo(out: OutputStream) {
         val w = 1280; val h = 720
+        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val supportsBaseline31 = runCatching {
+            val caps = codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            caps.profileLevels.any {
+                it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline &&
+                    it.level >= MediaCodecInfo.CodecProfileLevel.AVCLevel31
+            }
+        }.getOrDefault(false)
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-            setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31)
+            if (supportsBaseline31) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31)
+            }
             setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             setInteger(MediaFormat.KEY_LATENCY, 1)
         }
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         var surface: Surface? = null
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -361,7 +370,7 @@ class AuditRunner(
                             if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                                 val nal = AirPlayPacketFramer.lengthPrefixNals(nals)
                                 if (nal.isNotEmpty()) {
-                                    val enc = SystemClock.elapsedRealtime() * 1000 - info.presentationTimeUs
+                                    val enc = (System.nanoTime() / 1000L) - info.presentationTimeUs
                                     encSum += enc; encMax = maxOf(encMax, enc)
                                     if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0) maxIdr = maxOf(maxIdr, nal.size)
                                     val t0 = SystemClock.elapsedRealtime()

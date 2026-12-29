@@ -174,18 +174,28 @@ object TsStreamRunner {
                                     val nalData = ByteArray(bufferInfo.size)
                                     outBuf.get(nalData)
                                     runCatching {
-                                        if (isKey) m.writePatAndPmt()
-                                        m.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
-                                        if (profile.declareLength) {
-                                            val desired = profile.targetBytesForElapsedMs(SystemClock.elapsedRealtime() - t0)
-                                            while (m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE <= desired &&
-                                                m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE <= targetTotalBytes
-                                            ) {
+                                        val estTsPackets = (nalData.size + 14 + 183) / 184 + (if (isKey) 2 else 0) + 1
+                                        val estTsBytes = estTsPackets * MpegTsMuxer.TS_PACKET_SIZE
+                                        if (profile.declareLength && m.totalBytesSent + estTsBytes > targetTotalBytes) {
+                                            while (m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE <= targetTotalBytes) {
                                                 m.writeNullPacket()
                                             }
-                                            if (m.totalBytesSent >= targetTotalBytes) {
-                                                firstCloser.compareAndSet("unknown", "sender_EOF_declared_length")
-                                                streaming = false
+                                            firstCloser.compareAndSet("unknown", "sender_EOF_declared_length")
+                                            streaming = false
+                                        } else {
+                                            if (isKey) m.writePatAndPmt()
+                                            m.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
+                                            if (profile.declareLength) {
+                                                val desired = profile.targetBytesForElapsedMs(SystemClock.elapsedRealtime() - t0)
+                                                while (m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE <= desired &&
+                                                    m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE <= targetTotalBytes
+                                                ) {
+                                                    m.writeNullPacket()
+                                                }
+                                                if (m.totalBytesSent >= targetTotalBytes) {
+                                                    firstCloser.compareAndSet("unknown", "sender_EOF_declared_length")
+                                                    streaming = false
+                                                }
                                             }
                                         }
                                         countingOut.flush()
