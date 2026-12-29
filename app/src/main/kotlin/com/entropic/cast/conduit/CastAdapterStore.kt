@@ -6,7 +6,7 @@ import java.io.File
 
 /**
  * Atomic on-disk store for sealed Primary adapters, .prev rollbacks, and the receiver index.
- * Lives strictly under app-private context.filesDir/conduit/ (no external storage, no raw SSIDs/IPs).
+ * Lives strictly under app-private context.filesDir/conduit/ (no external storage, no raw SSIDs).
  */
 object CastAdapterStore {
     private const val ROOT_DIR = "conduit"
@@ -81,9 +81,11 @@ object CastAdapterStore {
         }.getOrNull() ?: return null
         if (restored.schemaVersion < ResolvedCastAdapter.CURRENT_SCHEMA_VERSION) return null
         if (restored.fingerprint != fingerprint || !restored.scorecard.sightGatePassed) return null
+        val prevPrimaryText = if (primary.isFile && primary.length() >= 16L) primary.readText(Charsets.UTF_8) else null
         val updated = restored.copy(source = "rollback")
         val ok = atomicWriteText(primary, updated.toJson().toString(2))
         if (ok) {
+            if (prevPrimaryText != null) atomicWriteText(prev, prevPrimaryText)
             updateIndexLocked(context, updated)
             updated
         } else {

@@ -80,7 +80,7 @@ object BinaryPlist {
             cursor += encoded[i].size
         }
         for (i in offsets.indices) {
-            for (s in 8 * (offsetSize - 1) downTo 0 step 8) out.write((offsets[i] shr s) and 0xFF)
+            for (s in 8 * (offsetSize - 1) downTo 0 step 8) out.write(((offsets[i].toLong() shr s) and 0xFFL).toInt())
         }
         val offsetTableOffset = cursor
         // Trailer (32 bytes): 5 unused bytes, sortVersion, offsetIntSize,

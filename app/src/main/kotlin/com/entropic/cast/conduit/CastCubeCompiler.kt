@@ -43,6 +43,12 @@ object CastCubeCompiler {
                 errors += "Missing recipe for ${slot.label}"
                 continue
             }
+            if (r.slot != slot) {
+                errors += "Recipe ${r.id} belongs to ${r.slot.shortTag}, not ${slot.shortTag}"
+            }
+            if (r.id == "TRUST_REFUSE_DRM_WALL") {
+                errors += "Blocked by DRM/auth wall"
+            }
             for (prev in chosen) {
                 if (r.id in prev.conflictsWith || prev.id in r.conflictsWith) {
                     errors += "Conflict: ${prev.title} <-> ${r.title}"
@@ -89,7 +95,9 @@ object CastCubeCompiler {
                     params.putAll(r.params)
                     prioSum += r.priority
                     r.latencyClass?.let { lc ->
-                        if (lc.rank < latency.rank) latency = lc
+                        if (lc == LatencyClass.BLOCKED || (latency != LatencyClass.BLOCKED && lc.rank < latency.rank)) {
+                            latency = lc
+                        }
                     }
                 }
                 val scorecard = computeScorecard(list, latency, sightGatePassed = false)

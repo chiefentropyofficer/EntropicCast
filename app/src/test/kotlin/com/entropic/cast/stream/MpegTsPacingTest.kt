@@ -72,7 +72,7 @@ fun main() {
 
     // ------------------------------------------ 4. Cross-segment carry, sub-tick exact
     val a = MpegTsMuxer(java.io.ByteArrayOutputStream())
-    repeat(60) { a.writeSilentAudioFrame() } // one 2 s segment
+    repeat(60) { a.writeSilentAudioFrame() } // ~1.39 s of AAC frames (44.1 kHz)
     val b = MpegTsMuxer(java.io.ByteArrayOutputStream(), initialAudioPtsF = a.currentAudioPtsF)
     b.writeSilentAudioFrame() // first frame of the next segment
     val expected61 = 61L * MpegTsMuxer.AUDIO_PTS_STEP_F / MpegTsMuxer.AUDIO_PTS_DEN

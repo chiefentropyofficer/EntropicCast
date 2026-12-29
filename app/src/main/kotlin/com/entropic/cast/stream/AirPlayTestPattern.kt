@@ -59,8 +59,8 @@ internal object AirPlayTestPattern {
         paint.color = Color.parseColor("#7DA678")
         paint.textSize = 28f
         canvas.drawText(
-            if (isClassicMirror) "1280x720 @ 30 FPS | HW: c2.qti.avc.encoder | TCP 7100 CLASSIC MIRROR"
-            else "1280x720 @ 30 FPS | HW: c2.qti.avc.encoder | UDP Port: $targetPort",
+            if (isClassicMirror) "${w}x${h} @ 30 FPS | TCP 7100 CLASSIC MIRROR"
+            else "${w}x${h} @ 30 FPS | UDP Port: $targetPort",
             70f,
             400f,
             paint

@@ -97,21 +97,28 @@ internal class ConsoleLogController(
                         detail.ifBlank { if (ok) "Master log saved" else "Log save failed" },
                         Toast.LENGTH_SHORT
                     ).show()
-                    mainHandler.postDelayed({
-                        if (!isAlive()) return@postDelayed
+                    resetBadgeRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val r = Runnable {
+                        if (!isAlive()) return@Runnable
                         badge.text = "Log idle"
                         badge.setTextColor(DatumTokens.INK_SECONDARY)
                         badge.background = DatumDrawables.flatPlate(
                             appContext, DatumTokens.WELL, DatumTokens.INK_SECONDARY, DatumTokens.RADIUS_WELL_DP
                         )
-                    }, 2500)
+                    }
+                    resetBadgeRunnable = r
+                    mainHandler.postDelayed(r, 2500)
                 }
             }
         }
     }
 
+    private var resetBadgeRunnable: Runnable? = null
+
     fun clear() {
         mainHandler.removeCallbacks(flushRunnable)
+        resetBadgeRunnable?.let { mainHandler.removeCallbacks(it) }
+        resetBadgeRunnable = null
         flushScheduled = false
         pendingDiagText = null
         pendingDiagScroll = null

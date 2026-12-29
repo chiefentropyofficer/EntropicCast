@@ -79,12 +79,12 @@ class AirPlayTimingResponder(
             controlSocket = control
             running.set(true)
         }
-        thread(name = "airplay-timing-udp") { serveLoop(timing, "TIMING") }
+        thread(name = "airplay-timing-udp", isDaemon = true) { serveLoop(timing, "TIMING") }
         if (control != null) {
-            thread(name = "airplay-control-udp") { serveLoop(control, "CONTROL") }
+            thread(name = "airplay-control-udp", isDaemon = true) { serveLoop(control, "CONTROL") }
         }
         log(ProbeLevel.OK, "AIRTIMING",
-            "Responder up: timing=$timingPort control=${controlPort?.toString() ?: "none"}")
+            "Responder up: timing=$timingPort control=${if (control != null) controlPort else "none"}")
         return true
     }
 
@@ -242,7 +242,7 @@ class AirPlayTimingResponder(
         val r = ByteArray(replyLen)
         r[0] = 0x24.toByte()   // LI=0, VN=4, mode=4 (server)
         r[1] = 0x01.toByte()   // stratum: primary
-        r[2] = 0x02.toByte()   // poll interval (3 s)
+        r[2] = 0x02.toByte()   // poll interval (2^2 = 4 s)
         r[3] = 0x00.toByte()   // precision
         r[12] = 0x41.toByte(); r[13] = 0x49.toByte()   // reference ID: AIRP
         r[14] = 0x52.toByte(); r[15] = 0x50.toByte()

@@ -12,23 +12,6 @@ import com.entropic.cast.ui.datum.DatumTokens
  * EntropicCast theme facade backed directly by canonical ENTROPIC // DATUM tokens.
  */
 object EntropicCastTheme {
-    val BG: Int = DatumTokens.GROUND
-    val SURFACE: Int = DatumTokens.PLATE
-    val SURFACE_ELEVATED: Int = DatumTokens.PLATE_HOVER
-    val BORDER: Int = DatumTokens.RULE
-    val BORDER_ACTIVE: Int = DatumTokens.RULE_ACTIVE
-    val SHELL_BG: Int = DatumTokens.WELL
-
-    val SIGNAL: Int = DatumTokens.SIGNAL
-    val SIGNAL_WASH: Int = DatumTokens.SIGNAL_WASH
-    val AMBER: Int = DatumTokens.CAUTION
-    val EMERALD: Int = DatumTokens.PROVEN
-    val CRIMSON: Int = DatumTokens.STOP
-
-    val TEXT_PRIMARY: Int = DatumTokens.INK
-    val TEXT_SECONDARY: Int = DatumTokens.INK_SECONDARY
-    val TEXT_MUTED: Int = DatumTokens.INK_MUTED
-
     val FONT_MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
     fun makeBadge(context: Context, label: String, fgColor: Int, bgColor: Int): TextView =

@@ -193,6 +193,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        refreshCastButtons()
         refreshActiveLink()
         refreshSinkButton()
     }
@@ -366,6 +367,10 @@ class MainActivity : Activity() {
             makeActionButton("Handshake", DatumTokens.PLATE, DatumTokens.INK) {
                 refreshActiveLink()
                 val h = hostInput.text.toString().trim()
+                if (h.isEmpty() || h == "0.0.0.0" || h == "255.255.255.255" || h.any { it.isWhitespace() }) {
+                    Toast.makeText(this, "Enter or select a valid target IP first", Toast.LENGTH_SHORT).show()
+                    return@makeActionButton
+                }
                 val vec = conduit.currentVector()
                 val discoveredPort = if (vec != null && vec.targetHost == h && vec.avTransportControlUrl.isNotBlank()) {
                     runCatching {
@@ -509,7 +514,7 @@ class MainActivity : Activity() {
             val q32 = airPlayStreamer.useQ3232Timestamps
             val profile = airPlayStreamer.videoProfile
             val tsLabel = if (q32) "q3232" else "bootUs"
-            phaseASummary.text = "Next AirPlay run: $tsLabel + 7000+7100 · ${profile.label}"
+            phaseASummary.text = "Next manual AirPlay run: $tsLabel + 7000+7100 · ${profile.label}"
             d1Btn.text = "D1 timestamp: $tsLabel"
             d1Btn.setTextColor(if (q32) DatumTokens.CAUTION else DatumTokens.INK)
             d1Btn.background = DatumDrawables.flatPlate(
@@ -609,7 +614,7 @@ class MainActivity : Activity() {
             background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.GROUND, bottom = true)
         }
         conduitStatusText = TextView(this).apply {
-            text = "Not probed yet — tap Probe on a target"
+            text = "Not probed yet — tap a LAN receiver or Probe on Log tab"
             setTextColor(DatumTokens.INK_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE

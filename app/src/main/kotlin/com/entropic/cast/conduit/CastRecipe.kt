@@ -220,12 +220,16 @@ data class ResolvedCastAdapter(
             val pObj = o.optJSONObject("compiled_params") ?: JSONObject()
             val params = LinkedHashMap<String, String>()
             pObj.keys().forEach { k -> params[k] = pObj.optString(k) }
+            if (recipes.isEmpty()) return@runCatching null
+            val adapterKey = o.optString("adapter_key", "")
+            val fingerprint = o.optString("fingerprint", "")
+            if (adapterKey.isBlank() || fingerprint.isBlank()) return@runCatching null
             val lcName = o.optString("latency_class", LatencyClass.VIEWING_FLOOR.name)
             val lc = LatencyClass.entries.firstOrNull { it.name == lcName } ?: LatencyClass.VIEWING_FLOOR
             ResolvedCastAdapter(
                 schemaVersion = o.optInt("schema_version", 0),
-                adapterKey = o.optString("adapter_key", ""),
-                fingerprint = o.optString("fingerprint", ""),
+                adapterKey = adapterKey,
+                fingerprint = fingerprint,
                 sealedAtMs = o.optLong("sealed_at_ms", 0L),
                 source = o.optString("source", "sight_gate"),
                 sink = SinkVector.fromJson(sinkObj),

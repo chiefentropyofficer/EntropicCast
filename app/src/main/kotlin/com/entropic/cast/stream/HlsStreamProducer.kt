@@ -120,10 +120,17 @@ class HlsStreamProducer(
 
     fun serveSegment(path: String, out: OutputStream, isHeadOnly: Boolean, connId: Int = 0) {
         val match = SEGMENT_RX.find(path)
-        val num = match?.groupValues?.get(1)?.toIntOrNull() ?: hlsSeq
+        val num = match?.groupValues?.get(1)?.toIntOrNull()
+        if (num == null) {
+            val header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            SessionTimeline.tx("HTTP_RESP", "seg=invalid path=$path headers=[$header]", connId)
+            out.write(header.toByteArray(Charsets.US_ASCII))
+            out.flush()
+            return
+        }
         var waited = 0
         var bytes = hlsSegments[num]
-        while (bytes == null && isServerRunning() && waited++ < 30) {
+        while (bytes == null && num >= hlsSeq - 30 && isServerRunning() && waited++ < 30) {
             runCatching { Thread.sleep(100) }
             bytes = hlsSegments[num]
         }

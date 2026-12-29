@@ -11,7 +11,7 @@ import java.io.ByteArrayOutputStream
  *   - 0..3:  payload size
  *   - 4..5:  payload type (0 = video AVCC, 1 = avcC codec data, 2 = heartbeat)
  *   - 6..7:  option (0x1e for heartbeat, 6 otherwise)
- *   - 8..15: 64-bit LE timestamp (microseconds)
+ *   - 8..15: 64-bit LE timestamp (microseconds or NTP Q32.32)
  */
 internal object AirPlayPacketFramer {
     const val HEADER_SIZE = 128

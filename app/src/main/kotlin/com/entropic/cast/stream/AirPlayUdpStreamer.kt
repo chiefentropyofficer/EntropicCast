@@ -470,7 +470,8 @@ class AirPlayUdpStreamer(
 
                 if (!useRealScreen && !run.stopFlag.get()) {
                     val elapsed = SystemClock.elapsedRealtime() - tStart
-                    val sleepTime = (33L - elapsed).coerceAtLeast(1L)
+                    val frameMs = (1000L / profile.fps.coerceAtLeast(1)).coerceAtLeast(1L)
+                    val sleepTime = (frameMs - elapsed).coerceAtLeast(1L)
                     runCatching { Thread.sleep(sleepTime) }
                 }
             }

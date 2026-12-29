@@ -95,7 +95,7 @@ object WifiTargetRowView {
         card.addView(infoCol)
 
         val actionLabel = when {
-            target.isConnected -> "Bound"
+            target.isConnected -> "Active"
             target.requiresPassword && target.hasSavedPassword -> "Saved"
             target.requiresPassword -> "Locked"
             else -> "Open"
