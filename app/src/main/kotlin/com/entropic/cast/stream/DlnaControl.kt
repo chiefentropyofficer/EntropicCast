@@ -8,7 +8,7 @@ import java.util.concurrent.ExecutorService
 
 /**
  * DLNA/UPnP AVTransport cast controller (SetAVTransportURI, Play, Stop, DIDL metadata).
- * Extracted from TestStreamServer (Spec v5 D7) to keep every source file under 500 lines.
+ * Extracted from TestStreamServer (Spec v5 D7) for modularity and readability (aiming for ~500 lines as a guideline, not a hard limit).
  */
 class DlnaControl(
     private val executor: ExecutorService,

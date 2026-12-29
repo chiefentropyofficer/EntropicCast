@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Live HLS 2-second segment generator and HTTP playlist/segment responder.
- * Extracted from TestStreamServer (Spec v5 D7) to keep every source file under 500 lines.
+ * Extracted from TestStreamServer (Spec v5 D7) for modularity and readability (aiming for ~500 lines as a guideline, not a hard limit).
  */
 class HlsStreamProducer(
     private val executor: ExecutorService,

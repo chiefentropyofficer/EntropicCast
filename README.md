@@ -20,7 +20,7 @@ EntropicCast is part of the Entropic suite:
 | Rootless, public Android SDK, API 30–36, targeting 36 | Works on an ordinary phone |
 | Pure Kotlin and the standard library | Small, readable, fully ours |
 | One app module and process, buildable in CodeAssist on Galaxy A27 | The phone is the workshop |
-| Files under 500 lines | Easy to read and maintain |
+| Keep files focused (~500 lines as a goal, not a hard limit) | Easy to read and maintain without blocking complete work |
 | No cracking FairPlay or HDCP | We work through open doors |
 | Standard formats where they exist | Testable against other tools |
 | Receiver companion (`EntropicSink-Lite`) in its own repo | Each side stays simple |
