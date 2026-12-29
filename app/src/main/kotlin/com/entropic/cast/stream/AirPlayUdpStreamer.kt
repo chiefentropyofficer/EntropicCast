@@ -125,6 +125,7 @@ class AirPlayUdpStreamer(
         var lastHeartbeatMs = 0L
         var heartbeatsSent = 0L
         var buffersLogged = 0
+        var ptsOffsetLogs = 0
         var windowMaxWriteMs = 0L
         var sessionMaxWriteMs = 0L
         var stopReason = "user_stop"
@@ -292,6 +293,18 @@ class AirPlayUdpStreamer(
                                 // AirPlay stream clock: microseconds since boot - what the
                                 // mirroring receivers convert as presentation time.
                                 val frameTsUs = SystemClock.elapsedRealtime() * 1000
+                                if (ptsOffsetLogs < 5) {
+                                    ptsOffsetLogs++
+                                    val ptsNs = bufferInfo.presentationTimeUs * 1_000L
+                                    val monoNs = System.nanoTime()
+                                    val skewUs = frameTsUs - bufferInfo.presentationTimeUs
+                                    val monoMinusPtsMs = (monoNs - ptsNs) / 1_000_000L
+                                    SessionTimeline.state(
+                                        "ENC_PTS_OFFSET",
+                                        "#$ptsOffsetLogs ptsUs=${bufferInfo.presentationTimeUs} bootUs=$frameTsUs skewUs=$skewUs monoMinusPtsMs=$monoMinusPtsMs",
+                                        connId
+                                    )
+                                }
                                 val nals = AirPlayPacketFramer.splitAnnexBNals(accessUnit)
 
                                 // Fallback if csd-0/csd-1 were not emitted on INFO_OUTPUT_FORMAT_CHANGED.
