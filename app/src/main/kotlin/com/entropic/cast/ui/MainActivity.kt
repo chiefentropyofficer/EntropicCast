@@ -23,6 +23,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.entropic.cast.codec.CodecToolbox
+import com.entropic.cast.conduit.CastConduitCoordinator
+import com.entropic.cast.conduit.ConduitUiSnapshot
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import com.entropic.cast.model.ReceiverVector
@@ -30,6 +32,8 @@ import com.entropic.cast.model.WifiTarget
 import com.entropic.cast.net.WifiTargetManager
 import com.entropic.cast.probe.AirPlayRtspClient
 import com.entropic.cast.probe.CastProbeEngine
+import com.entropic.cast.probe.LanReceiver
+import com.entropic.cast.probe.LanReceiverScanner
 import com.entropic.cast.sink.LoopbackSinkServer
 import com.entropic.cast.stream.AirPlayUdpStreamer
 import com.entropic.cast.stream.CastLauncher
@@ -64,6 +68,8 @@ class MainActivity : Activity() {
     private lateinit var airPlayStreamer: AirPlayUdpStreamer
     private lateinit var sinkServer: LoopbackSinkServer
     private lateinit var audit: com.entropic.cast.diag.AuditRunner
+    private lateinit var conduit: CastConduitCoordinator
+    private lateinit var lanScanner: LanReceiverScanner
 
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
@@ -81,15 +87,20 @@ class MainActivity : Activity() {
     private lateinit var encoderLabel: TextView
     private lateinit var sinkToggleBtn: TextView
     private lateinit var wifiStatusText: TextView
+    private lateinit var lanListContainer: LinearLayout
     private lateinit var wifiListContainer: LinearLayout
+    private lateinit var conduitStatusText: TextView
     private lateinit var diagText: TextView
     private lateinit var diagScroll: ScrollView
 
     private var activeTab: CastNavSlot = CastNavSlot.CAST
     private var markersExpanded: Boolean = false
     private var phaseAExpanded: Boolean = false
+    private var conduitExpanded: Boolean = false
     private var wifiQuery: String = ""
     private var targets: List<WifiTarget> = emptyList()
+    private var lanReceivers: List<LanReceiver> = emptyList()
+    private var pendingConduitCast: Boolean = false
 
     private class CastButton(val view: TextView, val label: String, val accent: Int)
     private val castButtons = HashMap<CastStreamHandler.Mode, CastButton>()
@@ -133,10 +144,17 @@ class MainActivity : Activity() {
             onMasterLog = { tag, msg -> autoAppendToMasterLog(tag, msg) },
             onProbeLog = { entry -> postUi { appendLog(entry) } }
         )
+        conduit = CastConduitCoordinator(this) { entry -> postUi { appendLog(entry) } }
+        lanScanner = LanReceiverScanner(this, wifiManager.wifiManager) { entry -> postUi { appendLog(entry) } }
         probeEngine = CastProbeEngine(
             wifiManager = wifiManager.wifiManager,
             onLog = { entry -> postUi { appendLog(entry) } },
-            onVectorUpdate = { v -> postUi { updateVectorUi(v) } }
+            onVectorUpdate = { v -> postUi { updateVectorUi(v) } },
+            onSinkSnapshot = { snap ->
+                val link = wifiManager.inspectActiveWifiLink()
+                val ui = conduit.onProbeSnapshot(snap, link)
+                postUi { updateConduitUi(ui) }
+            }
         )
         sinkServer = LoopbackSinkServer(this) { entry -> postUi { appendLog(entry) } }
 
@@ -179,6 +197,7 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacksAndMessages(null)
         castHandler.stopAll("app closing")
         sinkServer.shutdown()
+        lanScanner.shutdown()
         wifiManager.unregisterScanReceiver()
         probeEngine.shutdown()
         airPlayStreamer.shutdown()
@@ -363,7 +382,14 @@ class MainActivity : Activity() {
 
         // Collapsible TV screen markers section (collapsed by default + auto-scroll on expand)
         val markersWrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val markersContent = TvScreenMarkerBar.build(this) { entry -> appendLog(entry) }.apply {
+        val markersContent = TvScreenMarkerBar.build(
+            context = this,
+            onLog = { entry -> appendLog(entry) },
+            onMarkerRecorded = { stateName, kb ->
+                val detail = if (kb.isNotBlank()) "kb=$kb" else stateName
+                conduit.onVisualFeedback(stateName, detail)?.let { updateConduitUi(it) }
+            }
+        ).apply {
             visibility = if (markersExpanded) View.VISIBLE else View.GONE
             setPadding(dp(10), dp(10), dp(10), dp(10))
         }
@@ -545,6 +571,114 @@ class MainActivity : Activity() {
         phaseAWrapper.addView(phaseAContent)
         col.addView(phaseAWrapper)
 
+        // Collapsible ConduitCube solver controls (Phase D)
+        val conduitWrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val conduitContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (conduitExpanded) View.VISIBLE else View.GONE
+            setPadding(dp(10), dp(10), dp(10), dp(12))
+            background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.GROUND, bottom = true)
+        }
+        conduitStatusText = TextView(this).apply {
+            text = "Not probed yet — tap Probe on a target"
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = DatumDrawables.recessedWell(this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        conduitContent.addView(conduitStatusText)
+        val autoCastBtn = makeActionButton("Auto-cast top candidate", DatumTokens.PLATE, DatumTokens.PROVEN, DatumTokens.PROVEN) {
+            launchConduitCandidate()
+        }
+        val sealBtn = makeActionButton("Seal current", DatumTokens.PLATE, DatumTokens.INK) {
+            val snap = conduit.sealCurrentManual()
+            if (snap != null) {
+                updateConduitUi(snap)
+                Toast.makeText(this, "Sealed adapter for ${snap.label}", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Probe a target first", Toast.LENGTH_SHORT).show()
+            }
+        }
+        conduitContent.addView(makeActionRow(autoCastBtn, sealBtn))
+        val rollbackBtn = makeActionButton("Rollback .prev", DatumTokens.PLATE, DatumTokens.CAUTION) {
+            val snap = conduit.rollbackPrevious()
+            if (snap != null) {
+                updateConduitUi(snap)
+                Toast.makeText(this, "Restored .prev adapter", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "No .prev rollback saved", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val resetBtn = makeActionButton("Reset chamber", DatumTokens.PLATE, DatumTokens.INK_SECONDARY) {
+            val snap = conduit.resetChamber()
+            if (snap != null) {
+                updateConduitUi(snap)
+                Toast.makeText(this, "Cleared quarantines", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Probe a target first", Toast.LENGTH_SHORT).show()
+            }
+        }
+        conduitContent.addView(makeActionRow(rollbackBtn, resetBtn))
+
+        val conduitArrow = TextView(this).apply {
+            text = if (conduitExpanded) "▾" else "▸"
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(dp(18), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val conduitHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.PLATE, bottom = true)
+            setOnClickListener {
+                conduitExpanded = !conduitExpanded
+                conduitContent.visibility = if (conduitExpanded) View.VISIBLE else View.GONE
+                conduitArrow.text = if (conduitExpanded) "▾" else "▸"
+                background = if (conduitExpanded) {
+                    DatumDrawables.selectionRow(this@MainActivity, DatumTokens.GROUND)
+                } else {
+                    DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.PLATE, bottom = true)
+                }
+                if (conduitExpanded) {
+                    conduitWrapper.post {
+                        val availH = scroll.height - scroll.paddingTop - scroll.paddingBottom
+                        if (conduitWrapper.height <= availH) {
+                            val bottomTarget = (scroll.paddingTop + conduitWrapper.bottom + scroll.paddingBottom - scroll.height).coerceAtLeast(0)
+                            if (bottomTarget > scroll.scrollY) scroll.smoothScrollTo(0, bottomTarget)
+                        } else {
+                            scroll.smoothScrollTo(0, conduitWrapper.top.coerceAtLeast(0))
+                        }
+                    }
+                }
+            }
+        }
+        val conduitText = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        conduitText.addView(TextView(this).apply {
+            text = "ConduitCube solver"
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+        })
+        conduitText.addView(TextView(this).apply {
+            text = "Ranked adapters, Sight Gate seal, rollback & quarantine"
+            setTextColor(DatumTokens.INK_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        })
+        conduitHeader.addView(conduitArrow)
+        conduitHeader.addView(conduitText)
+        conduitWrapper.addView(conduitHeader)
+        conduitWrapper.addView(conduitContent)
+        col.addView(conduitWrapper)
+
         scroll.addView(col)
         return scroll
     }
@@ -621,10 +755,36 @@ class MainActivity : Activity() {
         val listScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
+        val listRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val lanHeader = TextView(this).apply {
+            text = "On this Wi-Fi (LAN receivers)"
+            setTextColor(DatumTokens.INK_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            setPadding(dp(14), dp(10), dp(14), dp(6))
+            background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.GROUND, bottom = true)
+        }
+        lanListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val softApHeader = TextView(this).apply {
+            text = "Direct Wi-Fi displays (SoftAP)"
+            setTextColor(DatumTokens.INK_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            setPadding(dp(14), dp(12), dp(14), dp(6))
+            background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.GROUND, top = true, bottom = true)
+        }
         wifiListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        listScroll.addView(wifiListContainer)
+        listRoot.addView(lanHeader)
+        listRoot.addView(lanListContainer)
+        listRoot.addView(softApHeader)
+        listRoot.addView(wifiListContainer)
+        listScroll.addView(listRoot)
         root.addView(listScroll)
         return root
     }
@@ -844,7 +1004,9 @@ class MainActivity : Activity() {
             appendLine("Radio: ${link.linkSpeedMbps} Mbps · ${link.rssiDbm} dBm · ${link.frequencyMhz} MHz")
             append("Perms: fine=${wifiManager.hasFineLocation()} · nearby=${wifiManager.hasNearbyWifi()} · loc=${wifiManager.isLocationServiceEnabled()}")
         }
-        if (link.gatewayIp.isNotBlank() && hostInput.text.isNullOrBlank()) hostInput.setText(link.gatewayIp)
+        if (link.gatewayIp.isNotBlank() && !link.hasInternet && hostInput.text.isNullOrBlank()) {
+            hostInput.setText(link.gatewayIp)
+        }
     }
 
     private fun inspectEncoders() {
@@ -854,13 +1016,21 @@ class MainActivity : Activity() {
     }
 
     private fun runWifiScan() {
-        wifiStatusText.text = "Scanning..."
+        wifiStatusText.text = "Scanning Wi-Fi + LAN receivers..."
+        lanScanner.scan { foundLan, lanNote ->
+            postUi {
+                lanReceivers = foundLan
+                renderLanReceivers()
+                if (targets.isNotEmpty()) wifiStatusText.text = "${targets.size} SSID(s) · $lanNote"
+            }
+        }
         wifiManager.startScan { found, note ->
             postUi {
                 targets = found
-                wifiStatusText.text = note
+                wifiStatusText.text = if (lanReceivers.isNotEmpty()) "$note · ${lanReceivers.size} LAN" else note
                 appendLog(ProbeLogEntry(System.currentTimeMillis(), if (note.startsWith("BLOCKED")) ProbeLevel.FAIL else ProbeLevel.INFO, "WIFI", note))
                 renderWifiTargets()
+                renderLanReceivers()
             }
         }
     }
@@ -869,6 +1039,66 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refreshActiveLink()
         if (requestCode == REQ_WIFI_PERM && wifiManager.hasFineLocation()) runWifiScan()
+    }
+
+    private fun renderLanReceivers() {
+        lanListContainer.removeAllViews()
+        val q = wifiQuery.trim().lowercase(Locale.ROOT)
+        val shown = if (q.isEmpty()) lanReceivers else lanReceivers.filter {
+            it.name.lowercase(Locale.ROOT).contains(q) ||
+                it.hostIp.lowercase(Locale.ROOT).contains(q) ||
+                it.services.any { s -> s.lowercase(Locale.ROOT).contains(q) }
+        }
+        if (shown.isEmpty()) {
+            lanListContainer.addView(TextView(this).apply {
+                text = if (lanReceivers.isEmpty()) "No LAN receivers found yet (tap Scan while on Wi-Fi)." else "No matching LAN receivers."
+                setTextColor(DatumTokens.INK_MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+            })
+            return
+        }
+        for (rx in shown) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.PLATE, bottom = true)
+                setOnClickListener {
+                    hostInput.setText(rx.hostIp)
+                    selectTab(CastNavSlot.CAST)
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "LAN_SCAN", "Selected ${rx.name} (${rx.hostIp}) [${rx.services.joinToString(",")}] — probing..."))
+                    probeEngine.runFullProbe(rx.hostIp)
+                }
+            }
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            textCol.addView(TextView(this).apply {
+                text = rx.name
+                setTextColor(DatumTokens.INK)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = EntropicCastTheme.FONT_MEDIUM
+            })
+            textCol.addView(TextView(this).apply {
+                val svcText = rx.services.joinToString(" · ").ifBlank { "UPnP" }
+                text = "${rx.hostIp}  ·  $svcText"
+                setTextColor(DatumTokens.INK_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                fontFeatureSettings = "tnum"
+            })
+            row.addView(textCol)
+            row.addView(TextView(this).apply {
+                text = "Use"
+                setTextColor(DatumTokens.PROVEN)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = EntropicCastTheme.FONT_MEDIUM
+                setPadding(dp(10), dp(4), dp(2), dp(4))
+            })
+            lanListContainer.addView(row)
+        }
     }
 
     private fun renderWifiTargets() {
@@ -927,6 +1157,45 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updateConduitUi(ui: ConduitUiSnapshot) {
+        if (!::conduitStatusText.isInitialized) return
+        conduitStatusText.text = buildString {
+            appendLine("Target: ${ui.label.ifBlank { "none" }} (${ui.fingerprint.ifBlank { "-" }})")
+            appendLine("Candidate ${ui.selectedRank}/${ui.candidateCount}: ${ui.activeSummary}")
+            append("Sealed: ${ui.sealedSummary} · Quarantined: ${ui.quarantinedCount}${if (ui.hasPrev) " · .prev OK" else ""}")
+        }
+    }
+
+    private fun launchConduitCandidate() {
+        val (cand, _) = conduit.currentCandidate() ?: run {
+            Toast.makeText(this, "Probe a target first to solve adapters", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val host = hostInput.text.toString().trim()
+        if (host.isEmpty() || host == "0.0.0.0" || host == "255.255.255.255" || host.any { it.isWhitespace() }) {
+            Toast.makeText(this, "Enter or select a valid target IP first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (cand.laneKey() == "airplay") {
+            val mpMgr = getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
+            if (mpMgr == null) {
+                Toast.makeText(this, "MediaProjection unavailable", Toast.LENGTH_SHORT).show()
+                return
+            }
+            pendingConduitCast = true
+            @Suppress("DEPRECATION")
+            startActivityForResult(mpMgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+            return
+        }
+        val (_, box) = conduit.currentCandidate() ?: return
+        conduit.markLaunching(cand)
+        val ok = castLauncher.startAdapter(
+            cand, host, box, capture = null,
+            onTransientCooldown = { reason, detail -> conduit.recordTransientCooldown(reason, detail) }
+        )
+        Toast.makeText(this, if (ok) "Launching ${cand.shortLabel()}" else "Start refused", Toast.LENGTH_SHORT).show()
+    }
+
     private fun updateVectorUi(v: ReceiverVector) {
         val hit = v.openPorts.isNotEmpty() || v.ssdpLocations.isNotEmpty() || v.mdnsReplies.isNotEmpty()
         statusDot.background = DatumDrawables.squarePip(this, if (hit) DatumTokens.PROVEN else DatumTokens.CAUTION)
@@ -948,14 +1217,25 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_MEDIA_PROJECTION) return
+        val useConduit = pendingConduitCast
+        pendingConduitCast = false
         if (resultCode == RESULT_OK && data != null) {
             val perm = com.entropic.cast.capture.ScreenCapturePermission(resultCode, data)
-            val accepted = castLauncher.startCast(
-                CastStreamHandler.Mode.AIRPLAY,
-                hostInput.text.toString().trim(),
-                linkInfoText.text.toString(),
-                perm
-            )
+            val host = hostInput.text.toString().trim()
+            val accepted = if (useConduit) {
+                val pair = conduit.currentCandidate()
+                if (pair != null) {
+                    conduit.markLaunching(pair.first)
+                    castLauncher.startAdapter(
+                        pair.first, host, pair.second, perm,
+                        onTransientCooldown = { reason, detail -> conduit.recordTransientCooldown(reason, detail) }
+                    )
+                } else {
+                    castLauncher.startCast(CastStreamHandler.Mode.AIRPLAY, host, linkInfoText.text.toString(), perm)
+                }
+            } else {
+                castLauncher.startCast(CastStreamHandler.Mode.AIRPLAY, host, linkInfoText.text.toString(), perm)
+            }
             Toast.makeText(
                 this,
                 if (accepted) "Starting AirPlay screen mirroring..." else "AirPlay start already pending",

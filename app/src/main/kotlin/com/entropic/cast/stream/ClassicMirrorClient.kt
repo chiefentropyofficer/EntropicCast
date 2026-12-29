@@ -29,6 +29,7 @@ class ClassicMirrorClient(
     fun start(
         host: String,
         port: Int = MIRROR_PORT,
+        latencyMs: Int = LATENCY_MS,
         onClosed: ((reason: String) -> Unit)? = null
     ): MirrorLink? {
         val sock = Socket()
@@ -51,7 +52,7 @@ class ClassicMirrorClient(
                 log(ProbeLevel.WARN, "AIRMIRROR", "GET /stream.xml on $host:$port -> no reply (7100 handler may be inactive — RTSP 7000 required)")
             }
 
-            val body = buildStreamPlist(deviceIdLong(), newSessionId(), LATENCY_MS)
+            val body = buildStreamPlist(deviceIdLong(), newSessionId(), latencyMs.coerceIn(30, 500))
             sock.getOutputStream().write(buildPostStreamRequest(host, port, deviceIdHex, body))
             sock.getOutputStream().flush()
             val postReply = readHttpResponse(sock.getInputStream())

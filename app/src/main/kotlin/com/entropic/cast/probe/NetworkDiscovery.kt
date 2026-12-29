@@ -108,8 +108,12 @@ object NetworkDiscovery {
         var joined = false
         val mdnsGroup = InetAddress.getByName("224.0.0.251")
         try {
-            val q1 = buildDnsPtrQuery("_airplay._tcp.local")
-            val q2 = buildDnsPtrQuery("_raop._tcp.local")
+            val queries = listOf(
+                buildDnsPtrQuery("_airplay._tcp.local"),
+                buildDnsPtrQuery("_raop._tcp.local"),
+                buildDnsPtrQuery("_googlecast._tcp.local"),
+                buildDnsPtrQuery("_entropicsink._tcp.local")
+            )
 
             val sock: DatagramSocket = runCatching {
                 MulticastSocket(null).apply {
@@ -129,9 +133,8 @@ object NetworkDiscovery {
             sock.use { s ->
                 try {
                     s.soTimeout = 500
-                    s.send(DatagramPacket(q1, q1.size, mdnsGroup, 5353))
-                    s.send(DatagramPacket(q2, q2.size, mdnsGroup, 5353))
-                    onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "mDNS", "Queried _airplay._tcp.local & _raop._tcp.local (${if (joined) "multicast:5353" else "unicast:ephemeral"})"))
+                    for (q in queries) s.send(DatagramPacket(q, q.size, mdnsGroup, 5353))
+                    onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "mDNS", "Queried _airplay, _raop, _googlecast, _entropicsink (${if (joined) "multicast:5353" else "unicast:ephemeral"})"))
 
                     val buf = ByteArray(2048)
                     val deadline = System.currentTimeMillis() + timeoutMs

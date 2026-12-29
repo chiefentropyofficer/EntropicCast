@@ -29,12 +29,13 @@ class DlnaControl(
         dlnaMonitor.shutdown()
     }
 
-    fun sendDlnaStop(targetHost: String, targetPort: Int = 60099) {
+    fun sendDlnaStop(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) {
         dlnaMonitor.stopMonitoring()
+        val ctrlUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/control"
         runCatching {
             executor.execute {
                 dlnaMonitor.postSoapLogged(
-                    "http://$targetHost:$targetPort/AVTransport/control",
+                    ctrlUrl,
                     "urn:schemas-upnp-org:service:AVTransport:1#Stop",
                     STOP_SOAP,
                     "Stop"
@@ -47,6 +48,7 @@ class DlnaControl(
         targetHost: String,
         targetPort: Int = 60099,
         mode: String = "hls",
+        controlUrlOverride: String? = null,
         onDone: (Boolean, String) -> Unit
     ) {
         runCatching {
@@ -93,7 +95,7 @@ class DlnaControl(
                 val resExtraAttrs = tsProfile?.didlResSizeAndDurationAttrs().orEmpty()
                 val port = getLocalPort()
                 val streamUrl = "http://$phoneIp:$port$path"
-                val ctrlUrl = "http://$targetHost:$targetPort/AVTransport/control"
+                val ctrlUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/control"
 
                 log(ProbeLevel.STEP, "DLNA_CAST", "Initiating DLNA test cast (mode=$mode) -> $ctrlUrl ($streamUrl)")
                 val didl = """&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="entropic_1" parentID="0" restricted="1"&gt;&lt;dc:title&gt;EntropicCast Live&lt;/dc:title&gt;&lt;upnp:class&gt;$itemClass&lt;/upnp:class&gt;&lt;res protocolInfo="$dlnaProfile"$resExtraAttrs&gt;$streamUrl&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"""

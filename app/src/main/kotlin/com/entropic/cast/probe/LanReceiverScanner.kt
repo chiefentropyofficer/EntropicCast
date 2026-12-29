@@ -1,0 +1,220 @@
+package com.entropic.cast.probe
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import com.entropic.cast.model.ProbeLevel
+import com.entropic.cast.model.ProbeLogEntry
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+data class LanReceiver(
+    val hostIp: String,
+    val name: String,
+    val services: Set<String>,
+    val ssdpLocation: String = "",
+    val detail: String = ""
+)
+
+/**
+ * Discovers existing casting receivers on the currently connected WLAN
+ * (Samsung TVs, Mi Box / Android TV, Fire TV, DLNA renderers, AirPlay, EntropicSink)
+ * using SSDP M-SEARCH + Android NsdManager (mDNS).
+ */
+class LanReceiverScanner(
+    private val context: Context,
+    private val wifiManager: WifiManager,
+    private val onLog: (ProbeLogEntry) -> Unit
+) {
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "lan-rx-scan").apply { isDaemon = true }
+    }
+    private val scanning = AtomicBoolean(false)
+    private val scanGen = AtomicLong(0L)
+
+    fun scan(timeoutMs: Long = 3500L, onResult: (List<LanReceiver>, String) -> Unit) {
+        if (!scanning.compareAndSet(false, true)) {
+            onResult(emptyList(), "LAN scan already running")
+            return
+        }
+        val myGen = scanGen.incrementAndGet()
+        runCatching {
+            executor.execute {
+                val found = ConcurrentHashMap<String, MutableReceiver>()
+                try {
+                    val nsdDone = runNsdDiscovery(found, timeoutMs, myGen)
+                    val ssdp = NetworkDiscovery.discoverSsdp(wifiManager, timeoutMs = 2600, onLog = onLog)
+                    for (dev in ssdp) {
+                        if (scanGen.get() != myGen) return@execute
+                        val ip = dev.sourceIp.trim()
+                        if (ip.isEmpty()) continue
+                        val entry = found.getOrPut(ip) { MutableReceiver(ip) }
+                        if (dev.location.startsWith("http") && entry.ssdpLocation.isEmpty()) {
+                            entry.ssdpLocation = dev.location
+                            val friendly = fetchFriendlyName(dev.location)
+                            if (friendly.isNotBlank() && entry.name.isBlank()) entry.name = friendly
+                        }
+                        when {
+                            dev.st.contains("AVTransport", true) || dev.st.contains("MediaRenderer", true) ->
+                                entry.services += "DLNA"
+                            dev.st.contains("dial-multiscreen", true) ->
+                                entry.services += "DIAL"
+                            entry.services.isEmpty() ->
+                                entry.services += "UPnP"
+                        }
+                        if (entry.detail.isBlank() && dev.server.isNotBlank()) entry.detail = dev.server.take(48)
+                    }
+                    nsdDone.await(1500L, TimeUnit.MILLISECONDS)
+                    if (scanGen.get() != myGen) return@execute
+                    val list = found.values
+                        .map { it.toImmutable() }
+                        .sortedWith(compareBy<LanReceiver> { it.name.lowercase(Locale.ROOT) }.thenBy { it.hostIp })
+                    val note = if (list.isEmpty()) "No LAN receivers found on current Wi-Fi"
+                    else "${list.size} LAN receiver(s) on current Wi-Fi"
+                    log(ProbeLevel.INFO, "LAN_SCAN", note)
+                    onResult(list, note)
+                } catch (t: Throwable) {
+                    log(ProbeLevel.WARN, "LAN_SCAN", "LAN scan error: ${t.message}")
+                    onResult(emptyList(), "LAN scan error: ${t.message}")
+                } finally {
+                    if (scanGen.get() == myGen) scanning.set(false)
+                }
+            }
+        }.onFailure {
+            scanning.set(false)
+            onResult(emptyList(), "LAN scan unavailable")
+        }
+    }
+
+    fun shutdown() {
+        scanGen.incrementAndGet()
+        scanning.set(false)
+        executor.shutdownNow()
+    }
+
+    private fun runNsdDiscovery(
+        found: ConcurrentHashMap<String, MutableReceiver>,
+        timeoutMs: Long,
+        myGen: Long
+    ): CountDownLatch {
+        val done = CountDownLatch(1)
+        val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        if (nsd == null) {
+            done.countDown()
+            return done
+        }
+        val serviceTypes = listOf(
+            "_googlecast._tcp." to "Cast",
+            "_airplay._tcp." to "AirPlay",
+            "_entropicsink._tcp." to "EntropicSink"
+        )
+        val listeners = ArrayList<NsdManager.DiscoveryListener>()
+        for ((type, label) in serviceTypes) {
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(serviceType: String?) {}
+                override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+                override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+                override fun onDiscoveryStopped(serviceType: String?) {}
+                override fun onServiceLost(serviceInfo: NsdServiceInfo?) {}
+                override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
+                    if (serviceInfo == null || scanGen.get() != myGen) return
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        nsd.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(info: NsdServiceInfo?, errorCode: Int) {}
+                            override fun onServiceResolved(info: NsdServiceInfo?) {
+                                if (info == null || scanGen.get() != myGen) return
+                                @Suppress("DEPRECATION")
+                                val ip = info.host?.hostAddress?.trim().orEmpty()
+                                if (ip.isEmpty()) return
+                                val entry = found.getOrPut(ip) { MutableReceiver(ip) }
+                                entry.services += label
+                                val svcName = info.serviceName.orEmpty().trim()
+                                if (svcName.isNotBlank() && (entry.name.isBlank() || label == "Cast" || label == "EntropicSink")) {
+                                    entry.name = svcName
+                                }
+                                if (entry.detail.isBlank()) entry.detail = "${info.serviceType} :${info.port}"
+                                log(ProbeLevel.OK, "LAN_SCAN", "$label: ${entry.name.ifBlank { ip }} ($ip:${info.port})")
+                            }
+                        })
+                    }
+                }
+            }
+            val started = runCatching {
+                nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)
+                true
+            }.getOrDefault(false)
+            if (started) listeners += listener
+        }
+        val stopper = Thread({
+            runCatching { Thread.sleep(timeoutMs) }
+            for (l in listeners) runCatching { nsd.stopServiceDiscovery(l) }
+            done.countDown()
+        }, "lan-nsd-stop").apply { isDaemon = true }
+        stopper.start()
+        return done
+    }
+
+    private fun fetchFriendlyName(urlStr: String): String {
+        var conn: HttpURLConnection? = null
+        return try {
+            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 1500
+                readTimeout = 1500
+                requestMethod = "GET"
+            }
+            conn = c
+            val stream: InputStream? = if (c.responseCode in 200..299) c.inputStream else null
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { r ->
+                val buf = CharArray(1024)
+                val sb = StringBuilder(1024)
+                while (sb.length < 4096) {
+                    val n = r.read(buf, 0, minOf(buf.size, 4096 - sb.length))
+                    if (n <= 0) break
+                    sb.append(buf, 0, n)
+                }
+                sb.toString()
+            }.orEmpty()
+            FRIENDLY_NAME_RX.find(body)?.groupValues?.get(1)?.trim()
+                ?: MODEL_NAME_RX.find(body)?.groupValues?.get(1)?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    private fun log(level: ProbeLevel, tag: String, msg: String) {
+        onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, msg))
+    }
+
+    private class MutableReceiver(
+        val hostIp: String,
+        @Volatile var name: String = "",
+        val services: MutableSet<String> = ConcurrentHashMap.newKeySet(),
+        @Volatile var ssdpLocation: String = "",
+        @Volatile var detail: String = ""
+    ) {
+        fun toImmutable() = LanReceiver(
+            hostIp = hostIp,
+            name = name.ifBlank { hostIp },
+            services = services.toSortedSet(),
+            ssdpLocation = ssdpLocation,
+            detail = detail
+        )
+    }
+
+    companion object {
+        private val FRIENDLY_NAME_RX = Regex("<friendlyName>([^<]+)</friendlyName>", RegexOption.IGNORE_CASE)
+        private val MODEL_NAME_RX = Regex("<modelName>([^<]+)</modelName>", RegexOption.IGNORE_CASE)
+    }
+}

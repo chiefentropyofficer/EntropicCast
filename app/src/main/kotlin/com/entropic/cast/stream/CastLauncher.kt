@@ -2,6 +2,9 @@ package com.entropic.cast.stream
 
 import android.os.SystemClock
 import com.entropic.cast.capture.ScreenCapturePermission
+import com.entropic.cast.conduit.CastSlot
+import com.entropic.cast.conduit.CompiledCastAdapter
+import com.entropic.cast.conduit.SinkGlovebox
 import com.entropic.cast.diag.AuditRunner
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
@@ -21,6 +24,43 @@ class CastLauncher(
     private val onMasterLog: (tag: String, message: String) -> Unit,
     private val onProbeLog: (ProbeLogEntry) -> Unit
 ) {
+    /** Launches a ConduitCube-compiled adapter using the exact same race-free handler path. */
+    fun startAdapter(
+        adapter: CompiledCastAdapter,
+        host: String,
+        glovebox: SinkGlovebox,
+        capture: ScreenCapturePermission? = null,
+        onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null
+    ): Boolean {
+        val lane = adapter.laneKey()
+        return when {
+            lane == "airplay" -> {
+                val vidProfile = adapter.recipes[CastSlot.VIDEO]?.videoProfile ?: udpStreamer.videoProfile
+                val useQ32 = adapter.recipes[CastSlot.PACK]?.useQ3232Timestamps ?: udpStreamer.useQ3232Timestamps
+                startAirPlay(
+                    host = host,
+                    capture = capture,
+                    useQ3232Override = useQ32,
+                    videoProfileOverride = vidProfile,
+                    mirrorLatencyMs = glovebox.mirrorLatencyMs,
+                    onTransientCooldown = onTransientCooldown
+                )
+            }
+            adapter.recipes[CastSlot.PACK]?.muxProfile != null -> {
+                val ctrlUrl = glovebox.avTransportControlUrl.ifBlank { adapter.compiledParams["controlUrl"] }
+                startDlna(host, MuxProfile.MPEG_TS.modeKey, CastStreamHandler.Mode.MPEGTS, ctrlUrl)
+            }
+            adapter.compiledParams["path"] == "/live.m3u8" -> {
+                val ctrlUrl = glovebox.avTransportControlUrl.ifBlank { adapter.compiledParams["controlUrl"] }
+                startDlna(host, "hls", CastStreamHandler.Mode.HLS, ctrlUrl)
+            }
+            else -> {
+                handler.emit(ProbeLevel.WARN, "CONDUIT_EXEC", "Unsupported adapter lane '$lane'")
+                false
+            }
+        }
+    }
+
     /** True when a start was authorized; false = the handler refused (same-mode start already pending). */
     fun startCast(
         mode: CastStreamHandler.Mode,
@@ -43,12 +83,19 @@ class CastLauncher(
         return true
     }
 
-    private fun startAirPlay(host: String, capture: ScreenCapturePermission?): Boolean {
+    private fun startAirPlay(
+        host: String,
+        capture: ScreenCapturePermission?,
+        useQ3232Override: Boolean? = null,
+        videoProfileOverride: AirPlayVideoProfile? = null,
+        mirrorLatencyMs: Int = 90,
+        onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null
+    ): Boolean {
         if (!validateTargetHost(host, "AIRPLAY")) return false
         val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return false
         val mirrorClient = ClassicMirrorClient(onProbeLog)
-        val useQ3232 = udpStreamer.useQ3232Timestamps
-        val videoProfile = udpStreamer.videoProfile
+        val useQ3232 = useQ3232Override ?: udpStreamer.useQ3232Timestamps
+        val videoProfile = videoProfileOverride ?: udpStreamer.videoProfile
         Thread({
             var responder: AirPlayTimingResponder? = null
             var mirrorNtp: AirPlayTimingResponder? = null
@@ -103,6 +150,9 @@ class CastLauncher(
                 if (!(res.success && res.serverUdpPort > 0)) {
                     r.stop(); mn.stop()
                     val isRefused = res.summary.contains("ECONNREFUSED", ignoreCase = true)
+                    if (isRefused) {
+                        onTransientCooldown?.invoke("ECONNREFUSED_7000", "after $rtspAttempt attempt(s)")
+                    }
                     handler.abandon(
                         ticket,
                         if (isRefused) {
@@ -118,7 +168,7 @@ class CastLauncher(
                     return@Thread
                 }
                 val sessionRef = arrayOfNulls<AirPlaySession>(1)
-                val link = mirrorClient.start(host) { reason ->
+                val link = mirrorClient.start(host, latencyMs = mirrorLatencyMs) { reason ->
                     sessionRef[0]?.onTransportLost(reason)
                 }
                 if (link == null) {
@@ -145,14 +195,19 @@ class CastLauncher(
         return true
     }
 
-    private fun startDlna(host: String, modeKey: String, mode: CastStreamHandler.Mode): Boolean {
+    private fun startDlna(
+        host: String,
+        modeKey: String,
+        mode: CastStreamHandler.Mode,
+        controlUrlOverride: String? = null
+    ): Boolean {
         if (!validateTargetHost(host, "CAST")) return false
         val ticket = handler.beginStart(mode, "${mode.label} start") ?: return false
         Thread({
             try {
                 Thread.sleep(400)
                 if (!ticket.stillValid) return@Thread
-                val session = DlnaSession(mode, streamServer, host)
+                val session = DlnaSession(mode, streamServer, host, controlUrlOverride)
                 if (!handler.activate(ticket, session)) return@Thread
                 session.start(modeKey) { ok, msg ->
                     if (session.wasKilled()) return@start
@@ -331,7 +386,8 @@ private class AirPlaySession(
 private class DlnaSession(
     override val mode: CastStreamHandler.Mode,
     private val server: TestStreamServer,
-    private val targetHost: String
+    private val targetHost: String,
+    private val controlUrlOverride: String? = null
 ) : CastStreamHandler.ManagedStream {
     private val killed = AtomicBoolean(false)
     private val abortSent = AtomicBoolean(false)
@@ -351,7 +407,7 @@ private class DlnaSession(
 
     fun start(modeKey: String, onDone: (Boolean, String) -> Unit) {
         if (killed.get()) return // stop() already ran before start(): never come alive
-        server.pushDlnaTestCast(targetHost, mode = modeKey, onDone = onDone)
+        server.pushDlnaTestCast(targetHost, mode = modeKey, controlUrlOverride = controlUrlOverride, onDone = onDone)
     }
 
     override fun stop() {
@@ -362,7 +418,7 @@ private class DlnaSession(
 
     override fun sendAbortToReceiver(reason: String) {
         if (abortSent.compareAndSet(false, true)) {
-            server.sendDlnaStop(targetHost) // cut the receiver side too, not just our HTTP server
+            server.sendDlnaStop(targetHost, controlUrlOverride = controlUrlOverride) // cut the receiver side too, not just our HTTP server
         }
     }
 

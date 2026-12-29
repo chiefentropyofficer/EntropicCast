@@ -1,0 +1,239 @@
+package com.entropic.cast.conduit
+
+import com.entropic.cast.conduit.packs.AirPlayClassicPack
+import com.entropic.cast.conduit.packs.DlnaFloorPack
+import com.entropic.cast.conduit.packs.UniversalLinkPack
+import com.entropic.cast.stream.AirPlayVideoProfile
+import com.entropic.cast.stream.MuxProfile
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Atomic constructor recipe for one slot in the 7-slot casting DAG.
+ */
+data class CastRecipe(
+    val id: String,
+    val slot: CastSlot,
+    val packId: String,
+    val title: String,
+    val description: String,
+    val priority: Int,
+    val requires: (SinkVector, Set<CastCapToken>) -> Boolean,
+    val provides: Set<CastCapToken> = emptySet(),
+    val conflictsWith: Set<String> = emptySet(),
+    val params: Map<String, String> = emptyMap(),
+    val weightPoints: Int = 10,
+    val realizationRatio: Double = 1.0,
+    val latencyClass: LatencyClass? = null,
+    val videoProfile: AirPlayVideoProfile? = null,
+    val muxProfile: MuxProfile? = null,
+    val useQ3232Timestamps: Boolean? = null
+)
+
+interface ReceiverPack {
+    val packId: String
+    val label: String
+    fun matches(vec: SinkVector): Boolean
+    fun recipesForSlot(slot: CastSlot, vec: SinkVector): List<CastRecipe>
+}
+
+object CastRecipeRegistry {
+    private val packs: List<ReceiverPack> = listOf(
+        UniversalLinkPack,
+        AirPlayClassicPack,
+        DlnaFloorPack
+    )
+
+    fun activePacksFor(vec: SinkVector): List<ReceiverPack> =
+        packs.filter { it.matches(vec) }
+
+    fun candidatesForSlot(slot: CastSlot, vec: SinkVector): List<CastRecipe> {
+        val seen = LinkedHashMap<String, CastRecipe>()
+        for (p in activePacksFor(vec)) {
+            for (r in p.recipesForSlot(slot, vec)) {
+                seen.putIfAbsent(r.id, r)
+            }
+        }
+        return seen.values.sortedByDescending { it.priority }
+    }
+
+    fun findById(id: String, vec: SinkVector): CastRecipe? =
+        CastSlot.ordered.firstNotNullOfOrNull { s -> candidatesForSlot(s, vec).firstOrNull { it.id == id } }
+}
+
+data class SubsystemScoreEntry(
+    val slot: CastSlot,
+    val recipeId: String,
+    val recipeTitle: String,
+    val potentialPoints: Int,
+    val actualPoints: Int,
+    val status: String,
+    val detail: String
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("slot", slot.name)
+        put("recipe_id", recipeId)
+        put("title", recipeTitle)
+        put("potential", potentialPoints)
+        put("actual", actualPoints)
+        put("status", status)
+        put("detail", detail)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): SubsystemScoreEntry = SubsystemScoreEntry(
+            slot = CastSlot.fromName(o.optString("slot")) ?: CastSlot.LINK,
+            recipeId = o.optString("recipe_id", ""),
+            recipeTitle = o.optString("title", ""),
+            potentialPoints = o.optInt("potential", 0),
+            actualPoints = o.optInt("actual", 0),
+            status = o.optString("status", "COMPILED"),
+            detail = o.optString("detail", "")
+        )
+    }
+}
+
+data class CapabilityScorecard(
+    val potentialTotal: Int,
+    val actualTotal: Int,
+    val percentage: Int,
+    val sightGatePassed: Boolean,
+    val latencyClass: LatencyClass,
+    val entries: List<SubsystemScoreEntry>
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("potential_total", potentialTotal)
+        put("actual_total", actualTotal)
+        put("percentage", percentage)
+        put("sight_gate_passed", sightGatePassed)
+        put("latency_class", latencyClass.name)
+        put("entries", JSONArray().apply { entries.forEach { put(it.toJson()) } })
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): CapabilityScorecard {
+            val arr = o.optJSONArray("entries")
+            val list = ArrayList<SubsystemScoreEntry>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { list += SubsystemScoreEntry.fromJson(it) }
+                }
+            }
+            val lcName = o.optString("latency_class", LatencyClass.VIEWING_FLOOR.name)
+            val lc = LatencyClass.entries.firstOrNull { it.name == lcName } ?: LatencyClass.VIEWING_FLOOR
+            return CapabilityScorecard(
+                potentialTotal = o.optInt("potential_total", 100),
+                actualTotal = o.optInt("actual_total", 0),
+                percentage = o.optInt("percentage", 0),
+                sightGatePassed = o.optBoolean("sight_gate_passed", false),
+                latencyClass = lc,
+                entries = list
+            )
+        }
+    }
+}
+
+/**
+ * In-memory solver candidate before persistence / Sight Gate sealing.
+ */
+data class CompiledCastAdapter(
+    val adapterKey: String,
+    val fingerprint: String,
+    val recipes: Map<CastSlot, CastRecipe>,
+    val compiledParams: Map<String, String>,
+    val prioritySum: Int,
+    val latencyClass: LatencyClass,
+    val scorecard: CapabilityScorecard
+) {
+    val chosenRecipeIds: Map<CastSlot, String>
+        get() = recipes.mapValues { it.value.id }
+
+    fun laneKey(): String = compiledParams["lane"].orEmpty()
+
+    fun shortLabel(): String {
+        val talk = recipes[CastSlot.TALK]?.id.orEmpty()
+        val video = recipes[CastSlot.VIDEO]?.videoProfile?.label ?: recipes[CastSlot.VIDEO]?.title.orEmpty()
+        val ts = compiledParams["tsMode"]?.let { " · $it" }.orEmpty()
+        return "${latencyClass.label}: $video$ts (${scorecard.percentage}%) [$talk]"
+    }
+
+    fun toResolved(vec: SinkVector, source: String, sightGatePassed: Boolean): ResolvedCastAdapter =
+        ResolvedCastAdapter(
+            schemaVersion = ResolvedCastAdapter.CURRENT_SCHEMA_VERSION,
+            adapterKey = adapterKey,
+            fingerprint = fingerprint,
+            sealedAtMs = System.currentTimeMillis(),
+            source = source,
+            sink = vec,
+            chosenRecipeIds = chosenRecipeIds,
+            compiledParams = compiledParams,
+            latencyClass = latencyClass,
+            scorecard = scorecard.copy(sightGatePassed = sightGatePassed)
+        )
+}
+
+/**
+ * Immutable sealed adapter persisted to files/conduit/sinks/<fp>/conduit-adapter.json.
+ */
+data class ResolvedCastAdapter(
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
+    val adapterKey: String,
+    val fingerprint: String,
+    val sealedAtMs: Long,
+    val source: String, // "sight_gate" | "manual" | "rollback"
+    val sink: SinkVector,
+    val chosenRecipeIds: Map<CastSlot, String>,
+    val compiledParams: Map<String, String>,
+    val latencyClass: LatencyClass,
+    val scorecard: CapabilityScorecard
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", schemaVersion)
+        put("adapter_key", adapterKey)
+        put("fingerprint", fingerprint)
+        put("sealed_at_ms", sealedAtMs)
+        put("source", source)
+        put("sink", sink.toJson())
+        put("chosen_recipes", JSONObject().apply {
+            chosenRecipeIds.forEach { (slot, id) -> put(slot.name, id) }
+        })
+        put("compiled_params", JSONObject().apply {
+            compiledParams.forEach { (k, v) -> put(k, v) }
+        })
+        put("latency_class", latencyClass.name)
+        put("scorecard", scorecard.toJson())
+    }
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1
+
+        fun fromJson(o: JSONObject): ResolvedCastAdapter? = runCatching {
+            val sinkObj = o.optJSONObject("sink") ?: return@runCatching null
+            val scObj = o.optJSONObject("scorecard") ?: return@runCatching null
+            val rObj = o.optJSONObject("chosen_recipes") ?: JSONObject()
+            val recipes = LinkedHashMap<CastSlot, String>()
+            rObj.keys().forEach { k ->
+                val slot = CastSlot.fromName(k) ?: return@forEach
+                val id = rObj.optString(k)
+                if (id.isNotBlank()) recipes[slot] = id
+            }
+            val pObj = o.optJSONObject("compiled_params") ?: JSONObject()
+            val params = LinkedHashMap<String, String>()
+            pObj.keys().forEach { k -> params[k] = pObj.optString(k) }
+            val lcName = o.optString("latency_class", LatencyClass.VIEWING_FLOOR.name)
+            val lc = LatencyClass.entries.firstOrNull { it.name == lcName } ?: LatencyClass.VIEWING_FLOOR
+            ResolvedCastAdapter(
+                schemaVersion = o.optInt("schema_version", 0),
+                adapterKey = o.optString("adapter_key", ""),
+                fingerprint = o.optString("fingerprint", ""),
+                sealedAtMs = o.optLong("sealed_at_ms", 0L),
+                source = o.optString("source", "sight_gate"),
+                sink = SinkVector.fromJson(sinkObj),
+                chosenRecipeIds = recipes,
+                compiledParams = params,
+                latencyClass = lc,
+                scorecard = CapabilityScorecard.fromJson(scObj)
+            )
+        }.getOrNull()
+    }
+}

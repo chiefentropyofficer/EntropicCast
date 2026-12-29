@@ -21,7 +21,11 @@ import com.entropic.cast.ui.datum.DatumTokens
  */
 object TvScreenMarkerBar {
 
-    fun build(context: Context, onLog: (ProbeLogEntry) -> Unit): View {
+    fun build(
+        context: Context,
+        onLog: (ProbeLogEntry) -> Unit,
+        onMarkerRecorded: ((stateName: String, kb: String) -> Unit)? = null
+    ): View {
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = DatumDrawables.hairlineBorder(context, DatumTokens.GROUND, bottom = true)
@@ -88,6 +92,7 @@ object TvScreenMarkerBar {
                         val detail = "state=$stateName$kbPart button=${SessionTimeline.activeButton}"
                         SessionTimeline.user("TV_SCREEN", detail)
                         onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "TV_SCREEN", detail))
+                        onMarkerRecorded?.invoke(stateName, kb)
                         Toast.makeText(context, "Marked: $label$kbPart", Toast.LENGTH_SHORT).show()
                     }
                 }

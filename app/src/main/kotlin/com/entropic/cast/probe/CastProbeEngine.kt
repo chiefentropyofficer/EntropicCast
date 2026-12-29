@@ -1,6 +1,7 @@
 package com.entropic.cast.probe
 
 import android.net.wifi.WifiManager
+import com.entropic.cast.conduit.SinkProbeSnapshot
 import com.entropic.cast.model.PortProbeResult
 import com.entropic.cast.model.PortVerdict
 import com.entropic.cast.model.ProbeLevel
@@ -25,14 +26,16 @@ import java.util.concurrent.atomic.AtomicReference
  * Real receiver probe engine:
  *  1. Starts TCP 7236 listener (WFD/RTSP inbound dial-in)
  *  2. Runs real SSDP M-SEARCH and fetches every returned LOCATION XML
- *  3. Runs real mDNS AirPlay/RAOP query
+ *  3. Runs real mDNS AirPlay/RAOP/GoogleCast/EntropicSink query
  *  4. Sweeps known casting/dongle TCP ports on the gateway/target IP
  *  5. Sends real HTTP GET requests to every open port and prints raw status/headers/body snippet
+ *  6. Performs stateless read-only AirPlay 7000 capability check (never SETUP/RECORD)
  */
 class CastProbeEngine(
     private val wifiManager: WifiManager,
     private val onLog: (ProbeLogEntry) -> Unit,
-    private val onVectorUpdate: (ReceiverVector) -> Unit
+    private val onVectorUpdate: (ReceiverVector) -> Unit,
+    private val onSinkSnapshot: ((SinkProbeSnapshot) -> Unit)? = null
 ) {
     private val executor = Executors.newFixedThreadPool(8) { r ->
         Thread(r, "cast-probe").apply { isDaemon = true }
@@ -62,9 +65,17 @@ class CastProbeEngine(
 
                     val ssdp = NetworkDiscovery.discoverSsdp(wifiManager, onLog = onLog)
                     val locs = ssdp.map { it.location }.filter { it.startsWith("http") }.distinct()
+                    var upnpMeta = UpnpMeta()
                     for (loc in locs) {
                         if (probeGen.get() != myGen) return@submit
-                        fetchXmlSummary(loc)
+                        val m = fetchXmlSummary(loc)
+                        if (upnpMeta.udn.isBlank() && m.udn.isNotBlank()) upnpMeta = m
+                        else if (upnpMeta.avTransportControlUrl.isBlank() && m.avTransportControlUrl.isNotBlank()) {
+                            upnpMeta = upnpMeta.copy(
+                                avTransportControlUrl = m.avTransportControlUrl,
+                                services = (upnpMeta.services + m.services).distinct()
+                            )
+                        }
                     }
                     if (probeGen.get() != myGen) return@submit
 
@@ -72,6 +83,9 @@ class CastProbeEngine(
                     if (probeGen.get() != myGen) return@submit
 
                     val openPorts = ArrayList<Int>()
+                    val portResults = LinkedHashMap<Int, PortProbeResult>()
+                    var airPlayFacts = AirPlayProbeFacts()
+                    var port7100DirectXmlOk = false
                     if (host.isNotBlank()) {
                         log(ProbeLevel.STEP, "SCAN", "Sweeping ${SWEEP_PORTS.size} casting/control ports on $host ...")
                         val futures: List<Pair<Int, Future<Boolean>>> = SWEEP_PORTS.map { p ->
@@ -95,7 +109,14 @@ class CastProbeEngine(
                             for (p in openPorts) {
                                 if (probeGen.get() != myGen) return@submit
                                 val path = if (p == 7000 || p == 7100) "/info" else "/"
-                                probeHttpRaw(host, p, path)
+                                portResults[p] = probeHttpRaw(host, p, path)
+                            }
+                            if (7000 in openPorts && probeGen.get() == myGen) {
+                                airPlayFacts = probeAirPlayReadOnly(host)
+                            }
+                            if (7100 in openPorts && probeGen.get() == myGen) {
+                                val xml7100 = probeHttpRaw(host, 7100, "/stream.xml")
+                                port7100DirectXmlOk = xml7100.summary.contains("200 OK", ignoreCase = true)
                             }
                         }
                     } else {
@@ -113,6 +134,28 @@ class CastProbeEngine(
                         )
                     }
                     onVectorUpdate(updated)
+                    onSinkSnapshot?.invoke(
+                        SinkProbeSnapshot(
+                            targetHost = host,
+                            openPorts = openPorts,
+                            portResults = portResults,
+                            ssdpLocations = locs,
+                            mdnsReplies = mdns,
+                            upnpUdn = upnpMeta.udn,
+                            upnpFriendlyName = upnpMeta.friendlyName,
+                            upnpModelName = upnpMeta.modelName,
+                            upnpServices = upnpMeta.services,
+                            avTransportControlUrl = upnpMeta.avTransportControlUrl,
+                            airPlayServerHeader = airPlayFacts.serverHeader,
+                            airPlayStreamWidth = airPlayFacts.width,
+                            airPlayStreamHeight = airPlayFacts.height,
+                            airPlayRefreshRate = airPlayFacts.refreshRate,
+                            airPlayFeaturesHex = airPlayFacts.featuresHex,
+                            airPlayRequiresFairPlay = airPlayFacts.requiresFairPlay,
+                            port7100DirectXmlOk = port7100DirectXmlOk,
+                            castTls8009Open = 8009 in openPorts
+                        )
+                    )
                     log(ProbeLevel.OK, "DONE", "=== PROBE COMPLETE: $summary ===")
                 } finally {
                     if (probeGen.get() == myGen) {
@@ -246,7 +289,97 @@ class CastProbeEngine(
         }
     }
 
-    private fun fetchXmlSummary(urlStr: String) {
+    private data class UpnpMeta(
+        val udn: String = "",
+        val friendlyName: String = "",
+        val modelName: String = "",
+        val services: List<String> = emptyList(),
+        val avTransportControlUrl: String = ""
+    )
+
+    private data class AirPlayProbeFacts(
+        val serverHeader: String = "",
+        val width: Int = 0,
+        val height: Int = 0,
+        val refreshRate: Double = 0.0,
+        val featuresHex: String = "",
+        val requiresFairPlay: Boolean = false
+    )
+
+    private fun probeAirPlayReadOnly(host: String): AirPlayProbeFacts {
+        var serverHeader = ""
+        var featuresHex = ""
+        var width = 0
+        var height = 0
+        var refreshRate = 0.0
+        var requiresFairPlay = false
+
+        val serverInfo = fetchRawSingleShot(
+            host, 7000,
+            "GET /server-info HTTP/1.1\r\nHost: $host:7000\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n"
+        )
+        if (serverInfo.isNotBlank()) {
+            HEADER_SERVER_RX.find(serverInfo)?.groupValues?.get(1)?.trim()?.let { serverHeader = it }
+            PLIST_FEATURES_RX.find(serverInfo)?.groupValues?.get(1)?.trim()?.let { featuresHex = it }
+            if (serverInfo.contains("403 Forbidden", true) || serverInfo.contains("fairplay", true)) {
+                requiresFairPlay = true
+            }
+        }
+
+        val options = fetchRawSingleShot(
+            host, 7000,
+            "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n"
+        )
+        if (options.isNotBlank()) {
+            if (serverHeader.isBlank()) {
+                HEADER_SERVER_RX.find(options)?.groupValues?.get(1)?.trim()?.let { serverHeader = it }
+            }
+            if (options.contains("403 Forbidden", true) || options.contains("453 Not Enough", true)) {
+                requiresFairPlay = true
+            }
+        }
+
+        val streamXml = fetchRawSingleShot(
+            host, 7000,
+            "GET /stream.xml HTTP/1.1\r\nHost: $host:7000\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n"
+        )
+        if (streamXml.isNotBlank()) {
+            PLIST_WIDTH_RX.find(streamXml)?.groupValues?.get(1)?.toIntOrNull()?.let { width = it }
+            PLIST_HEIGHT_RX.find(streamXml)?.groupValues?.get(1)?.toIntOrNull()?.let { height = it }
+            PLIST_REFRESH_RX.find(streamXml)?.groupValues?.get(1)?.toDoubleOrNull()?.let { refreshRate = it }
+        }
+
+        log(
+            ProbeLevel.INFO, "AIRPLAY_PROBE",
+            "srv=${serverHeader.ifBlank { "?" }} geom=${width}x$height feat=${featuresHex.ifBlank { "?" }} fairplay=$requiresFairPlay"
+        )
+        return AirPlayProbeFacts(serverHeader, width, height, refreshRate, featuresHex, requiresFairPlay)
+    }
+
+    private fun fetchRawSingleShot(host: String, port: Int, request: String): String = runCatching {
+        Socket().use { sock ->
+            sock.connect(InetSocketAddress(host, port), 1200)
+            sock.soTimeout = 1000
+            val out = OutputStreamWriter(sock.getOutputStream(), Charsets.US_ASCII)
+            out.write(request)
+            out.flush()
+            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+            val buf = CharArray(2048)
+            var total = 0
+            while (total < buf.size) {
+                val n = try {
+                    reader.read(buf, total, buf.size - total)
+                } catch (_: SocketTimeoutException) {
+                    break
+                }
+                if (n <= 0) break
+                total += n
+            }
+            if (total > 0) String(buf, 0, total) else ""
+        }
+    }.getOrDefault("")
+
+    private fun fetchXmlSummary(urlStr: String): UpnpMeta {
         log(ProbeLevel.STEP, "DLNA", "Fetching $urlStr ...")
         var conn: HttpURLConnection? = null
         try {
@@ -259,21 +392,30 @@ class CastProbeEngine(
             val code = c.responseCode
             val stream = if (code in 200..299) c.inputStream else c.errorStream
             val body = stream?.let { readLimitedUtf8(it, 8000) }.orEmpty()
+            val udn = extractTag(body, "UDN").orEmpty()
             val name = extractTag(body, "friendlyName")
             val model = extractTag(body, "modelName")
             val mfg = extractTag(body, "manufacturer")
             val services = SERVICE_TYPE_RX
                 .findAll(body).map { it.groupValues[1].substringAfter(":service:") }.toList()
+            val avtControl = resolveAvTransportControlUrl(urlStr, body)
             log(
                 if (code in 200..299) ProbeLevel.OK else ProbeLevel.WARN,
                 "DLNA",
                 "HTTP $code | name=${name ?: "?"} | mfg=${mfg ?: "?"} | model=${model ?: "?"} | services=${services.joinToString(",")}"
             )
+            return UpnpMeta(udn, name.orEmpty(), model.orEmpty(), services, avtControl)
         } catch (err: Throwable) {
             log(ProbeLevel.FAIL, "DLNA", "Failed fetching $urlStr: ${err.message}")
+            return UpnpMeta()
         } finally {
             runCatching { conn?.disconnect() }
         }
+    }
+
+    private fun resolveAvTransportControlUrl(locationUrl: String, xml: String): String {
+        val raw = AVT_CONTROL_URL_RX.find(xml)?.groupValues?.get(1)?.trim() ?: return ""
+        return runCatching { URL(URL(locationUrl), raw).toString() }.getOrDefault("")
     }
 
     private fun readLimitedUtf8(stream: java.io.InputStream, maxChars: Int): String =
@@ -299,6 +441,15 @@ class CastProbeEngine(
     companion object {
         private const val SWEEP_TIMEOUT_MS = 700
         private val SERVICE_TYPE_RX = Regex("<serviceType>([^<]+)</serviceType>")
+        private val AVT_CONTROL_URL_RX = Regex(
+            "<serviceType>[^<]*AVTransport:1[^<]*</serviceType>[\\s\\S]*?<controlURL>([^<]+)</controlURL>",
+            RegexOption.IGNORE_CASE
+        )
+        private val HEADER_SERVER_RX = Regex("^Server:\\s*(.+)$", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE))
+        private val PLIST_FEATURES_RX = Regex("<key>features</key>\\s*<integer>([^<]+)</integer>", RegexOption.IGNORE_CASE)
+        private val PLIST_WIDTH_RX = Regex("<key>width</key>\\s*<integer>(\\d+)</integer>", RegexOption.IGNORE_CASE)
+        private val PLIST_HEIGHT_RX = Regex("<key>height</key>\\s*<integer>(\\d+)</integer>", RegexOption.IGNORE_CASE)
+        private val PLIST_REFRESH_RX = Regex("<key>refreshRate</key>\\s*<real>([0-9.]+)</real>", RegexOption.IGNORE_CASE)
         private val SWEEP_PORTS = listOf(
             80, 443, 554, 1900, 3689, 5000, 7000, 7100, 7236,
             8000, 8008, 8009, 8080, 8090, 9000, 42030, 49152, 49153, 50000, 60099

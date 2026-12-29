@@ -167,15 +167,16 @@ class TestStreamServer(
         executor.shutdownNow()
     }
 
-    fun sendDlnaStop(targetHost: String, targetPort: Int = 60099) =
-        dlna.sendDlnaStop(targetHost, targetPort)
+    fun sendDlnaStop(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) =
+        dlna.sendDlnaStop(targetHost, targetPort, controlUrlOverride)
 
     fun pushDlnaTestCast(
         targetHost: String,
         targetPort: Int = 60099,
         mode: String = "hls",
+        controlUrlOverride: String? = null,
         onDone: (Boolean, String) -> Unit
-    ) = dlna.pushDlnaTestCast(targetHost, targetPort, mode, onDone)
+    ) = dlna.pushDlnaTestCast(targetHost, targetPort, mode, controlUrlOverride, onDone)
 
     private fun handleClient(client: Socket) {
         val connId = SessionTimeline.nextConnId()
