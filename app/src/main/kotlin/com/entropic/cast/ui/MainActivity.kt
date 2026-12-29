@@ -2,15 +2,20 @@ package com.entropic.cast.ui
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -28,16 +33,17 @@ import com.entropic.cast.stream.AirPlayUdpStreamer
 import com.entropic.cast.stream.CastLauncher
 import com.entropic.cast.stream.CastStreamHandler
 import com.entropic.cast.stream.TestStreamServer
+import com.entropic.cast.ui.datum.CastNavBar
+import com.entropic.cast.ui.datum.CastNavSlot
+import com.entropic.cast.ui.datum.DatumDrawables
+import com.entropic.cast.ui.datum.DatumTokens
+import java.util.Locale
 
 /**
- * EntropicCast Phase 2D Real Test & Protocol Console.
- * Real transmission pipelines for AirPlay UDP & DLNA A/V stream with live telemetry.
- *
- * Mode exclusivity (this revision): every cast button routes through a central
- * CastStreamHandler. Starting any cast kills all running casts first (a duplicate
- * cast thread can never come to life), each button is the stop switch for its own
- * stream, and a master kill switch cuts everything at once. A dead AirPlay control
- * link stops the whole session instead of streaming into the void.
+ * EntropicCast main activity on the 3-band ENTROPIC // DATUM layout:
+ * - Band 1 (40dp Top Spine): brand, status pip, live Stop all button, master log state.
+ * - Band 2 (Stage): 4 focused panes (Cast, Targets, Link, Log) with collapsible markers & Wi-Fi search.
+ * - Band 3 (56dp Nav Bar): shared CastNavBar (Cast | Targets | Link | Log).
  */
 class MainActivity : Activity() {
 
@@ -55,21 +61,30 @@ class MainActivity : Activity() {
 
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
+    private lateinit var topStopAllBtn: TextView
+    private lateinit var masterLogBadge: TextView
+
+    private lateinit var paneCast: ScrollView
+    private lateinit var paneTargets: LinearLayout
+    private lateinit var paneLink: ScrollView
+    private lateinit var paneLog: LinearLayout
+    private lateinit var navBarHost: LinearLayout
+
     private lateinit var linkInfoText: TextView
     private lateinit var hostInput: EditText
     private lateinit var encoderLabel: TextView
+    private lateinit var sinkToggleBtn: TextView
     private lateinit var wifiStatusText: TextView
     private lateinit var wifiListContainer: LinearLayout
     private lateinit var diagText: TextView
     private lateinit var diagScroll: ScrollView
-    private lateinit var masterLogBadge: TextView
-    private lateinit var audit: com.entropic.cast.diag.AuditRunner
 
+    private var activeTab: CastNavSlot = CastNavSlot.CAST
+    private var markersExpanded: Boolean = false
+    private var wifiQuery: String = ""
     private var targets: List<WifiTarget> = emptyList()
 
-    /** One row per cast mode: the button plus its idle look, for stop indicators. */
     private class CastButton(val view: TextView, val label: String, val accent: Int)
-
     private val castButtons = HashMap<CastStreamHandler.Mode, CastButton>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -90,9 +105,11 @@ class MainActivity : Activity() {
                 if (entry.tag == "AIRPLAY_UDP_STATS") autoAppendToMasterLog("AIRPLAY_UDP_STATS", entry.message)
             }
         }
-        castLauncher = CastLauncher(castHandler, rtspClient, airPlayStreamer, testStreamServer, audit,
+        castLauncher = CastLauncher(
+            castHandler, rtspClient, airPlayStreamer, testStreamServer, audit,
             onMasterLog = { tag, msg -> autoAppendToMasterLog(tag, msg) },
-            onProbeLog = { entry -> mainHandler.post { appendLog(entry) } })
+            onProbeLog = { entry -> mainHandler.post { appendLog(entry) } }
+        )
         probeEngine = CastProbeEngine(
             wifiManager = wifiManager.wifiManager,
             onLog = { entry -> mainHandler.post { appendLog(entry) } },
@@ -100,23 +117,36 @@ class MainActivity : Activity() {
         )
         sinkServer = LoopbackSinkServer(this) { entry -> mainHandler.post { appendLog(entry) } }
 
+        activeTab = if (intent?.action == ACTION_OPEN_PICKER) CastNavSlot.TARGETS else CastNavSlot.CAST
         setContentView(buildRootLayout())
         castHandler.onActiveModeChanged = { mainHandler.post { refreshCastButtons() } }
+        selectTab(activeTab)
         refreshCastButtons()
+        refreshSinkButton()
         inspectEncoders()
         refreshActiveLink()
-        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "INIT", "EntropicCast v0.4 Phase 2D Console Ready"))
+        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "INIT", "EntropicCast console ready"))
         if (!wifiManager.hasAllScanPermissions()) requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
         else runWifiScan()
+    }
+
+    private lateinit var audit: com.entropic.cast.diag.AuditRunner
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent?.action == ACTION_OPEN_PICKER) {
+            selectTab(CastNavSlot.TARGETS)
+        }
     }
 
     override fun onResume() {
         super.onResume()
         refreshActiveLink()
+        refreshSinkButton()
     }
 
     override fun onDestroy() {
-        castHandler.stopAll("app closing") // single kill path: every stream, encoder and socket
+        castHandler.stopAll("app closing")
         sinkServer.stopReceiver()
         wifiManager.unregisterScanReceiver()
         probeEngine.stopAll()
@@ -126,206 +156,437 @@ class MainActivity : Activity() {
     }
 
     private fun buildRootLayout(): View {
-        val scroll = ScrollView(this).apply { setBackgroundColor(EntropicCastTheme.BG); isFillViewport = true }
-        val root = LinearLayout(this).apply {
+        val shell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(16), dp(14), dp(24))
+            setBackgroundColor(DatumTokens.GROUND)
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
-        root.addView(buildHeader())
-        root.addView(buildActiveLinkCard())
-        root.addView(buildProbeControlCard())
-        root.addView(buildDiagnosticCard())
-        root.addView(buildWifiCard())
-        scroll.addView(root)
+
+        // Band 1: Top Spine (40dp)
+        shell.addView(buildTopSpine())
+
+        // Band 2: Compartmentalized Stage
+        val stage = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        paneCast = buildCastPane()
+        paneTargets = buildTargetsPane()
+        paneLink = buildLinkPane()
+        paneLog = buildLogPane()
+        stage.addView(paneCast, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stage.addView(paneTargets, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stage.addView(paneLink, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stage.addView(paneLog, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        shell.addView(stage)
+
+        // Band 3: Shared 56dp CastNavBar
+        navBarHost = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                DatumTokens.dp(this@MainActivity, DatumTokens.BOTTOM_BAR_HEIGHT_DP)
+            )
+        }
+        shell.addView(navBarHost)
+        return shell
+    }
+
+    private fun buildTopSpine(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = DatumDrawables.hairlineBorder(
+                context = this@MainActivity,
+                bgColor = DatumTokens.PLATE,
+                bottom = true,
+                ruleColor = DatumTokens.RULE
+            )
+            setPadding(dp(12), 0, dp(10), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                DatumTokens.dp(this@MainActivity, DatumTokens.TOP_RAIL_HEIGHT_DP)
+            )
+        }
+
+        statusDot = View(this).apply {
+            background = DatumDrawables.squarePip(this@MainActivity, DatumTokens.INK_SECONDARY)
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
+        }
+        bar.addView(statusDot)
+
+        bar.addView(TextView(this).apply {
+            text = "EntropicCast"
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            setPadding(0, 0, dp(10), 0)
+        })
+
+        bar.addView(makeVerticalHairline())
+
+        statusLabel = TextView(this).apply {
+            text = "Ready"
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(10), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        bar.addView(statusLabel)
+
+        topStopAllBtn = TextView(this).apply {
+            text = "Stop all"
+            setTextColor(DatumTokens.STOP)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = DatumDrawables.flatPlate(this@MainActivity, DatumTokens.WELL, DatumTokens.STOP, DatumTokens.RADIUS_WELL_DP)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+            setOnClickListener {
+                val hadCast = castHandler.isBusy()
+                castHandler.stopAll("master kill switch")
+                Toast.makeText(this@MainActivity, if (hadCast) "Stopping all casts" else "No active cast", Toast.LENGTH_SHORT).show()
+            }
+        }
+        bar.addView(topStopAllBtn)
+
+        masterLogBadge = EntropicCastTheme.makeBadge(this, "Log idle", DatumTokens.INK_SECONDARY, DatumTokens.WELL)
+        bar.addView(masterLogBadge)
+        return bar
+    }
+
+    private fun buildCastPane(): ScrollView {
+        val scroll = ScrollView(this).apply { isFillViewport = false }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(24))
+        }
+
+        col.addView(makeSectionLabel("Target host"))
+        hostInput = EditText(this).apply {
+            hint = "Target IP (auto-filled from gateway)"
+            setHintTextColor(DatumTokens.INK_MUTED)
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setSingleLine(true)
+            background = DatumDrawables.recessedWell(this@MainActivity)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            }
+        }
+        col.addView(hostInput)
+
+        col.addView(makeSectionLabel("Protocols"))
+        col.addView(makeActionRow(
+            buildCastButton(CastStreamHandler.Mode.AIRPLAY, "AirPlay", DatumTokens.SIGNAL),
+            buildCastButton(CastStreamHandler.Mode.HLS, "HLS cast", DatumTokens.CAUTION)
+        ))
+        col.addView(makeActionRow(
+            buildCastButton(CastStreamHandler.Mode.MPEGTS, "MPEG-TS", DatumTokens.PROVEN),
+            buildCastButton(CastStreamHandler.Mode.AUDIT, "Run audit", DatumTokens.INK_SECONDARY)
+        ))
+        col.addView(makeActionRow(
+            makeActionButton("Handshake", DatumTokens.PLATE, DatumTokens.INK) {
+                refreshActiveLink()
+                HandshakeConsoleDialog.show(this, hostInput.text.toString().trim())
+            },
+            makeActionButton("Stop all", DatumTokens.WELL, DatumTokens.STOP, DatumTokens.STOP) {
+                val hadCast = castHandler.isBusy()
+                castHandler.stopAll("master kill switch")
+                Toast.makeText(this, if (hadCast) "Stopping all casts" else "No active cast", Toast.LENGTH_SHORT).show()
+            }
+        ))
+
+        // Live Sink toggle (updates label & color immediately on tap)
+        col.addView(makeSectionLabel("Loopback receiver"))
+        sinkToggleBtn = makeActionButton("Sink: off", DatumTokens.PLATE, DatumTokens.INK_SECONDARY) {
+            if (sinkServer.isRunning()) {
+                sinkServer.stopReceiver()
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "SINK", "Receiver mode disabled"))
+            } else {
+                sinkServer.startReceiver(null, 5004)
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "SINK", "Receiver mode enabled on UDP 5004"))
+            }
+            refreshSinkButton()
+        }
+        col.addView(sinkToggleBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) })
+
+        // Collapsible TV screen markers section (collapsed by default + auto-scroll on expand)
+        val markersWrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val markersContent = TvScreenMarkerBar.build(this) { entry -> appendLog(entry) }.apply {
+            visibility = if (markersExpanded) View.VISIBLE else View.GONE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        val arrowTv = TextView(this).apply {
+            text = if (markersExpanded) "▾" else "▸"
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(dp(18), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.PLATE, top = true, bottom = true)
+            setOnClickListener {
+                markersExpanded = !markersExpanded
+                markersContent.visibility = if (markersExpanded) View.VISIBLE else View.GONE
+                arrowTv.text = if (markersExpanded) "▾" else "▸"
+                background = if (markersExpanded) {
+                    DatumDrawables.selectionRow(this@MainActivity, DatumTokens.GROUND)
+                } else {
+                    DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.PLATE, top = true, bottom = true)
+                }
+                if (markersExpanded) {
+                    markersWrapper.post {
+                        val availH = scroll.height - scroll.paddingTop - scroll.paddingBottom
+                        if (markersWrapper.height <= availH) {
+                            val bottomTarget = (scroll.paddingTop + markersWrapper.bottom + scroll.paddingBottom - scroll.height).coerceAtLeast(0)
+                            if (bottomTarget > scroll.scrollY) scroll.smoothScrollTo(0, bottomTarget)
+                        } else {
+                            scroll.smoothScrollTo(0, markersWrapper.top.coerceAtLeast(0))
+                        }
+                    }
+                }
+            }
+        }
+        val headerText = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        headerText.addView(TextView(this).apply {
+            text = "TV screen markers"
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+        })
+        headerText.addView(TextView(this).apply {
+            text = "Stamp picture, buffering, frozen, or error events"
+            setTextColor(DatumTokens.INK_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        })
+        headerRow.addView(arrowTv)
+        headerRow.addView(headerText)
+        markersWrapper.addView(headerRow)
+        markersWrapper.addView(markersContent)
+        col.addView(markersWrapper)
+
+        scroll.addView(col)
         return scroll
     }
 
-    private fun buildHeader(): View {
-        val row = LinearLayout(this).apply {
+    private fun buildTargetsPane(): LinearLayout {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+
+        // Persistent search bar + Scan button (outside list container so typing never drops focus)
+        val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.GROUND, bottom = true)
         }
-        statusDot = View(this).apply {
-            background = EntropicCastTheme.dotDrawable(EntropicCastTheme.CYAN)
-            layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(10) }
+        val searchInput = EditText(this).apply {
+            hint = "Filter Wi-Fi targets..."
+            setHintTextColor(DatumTokens.INK_MUTED)
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setSingleLine(true)
+            background = DatumDrawables.recessedWell(this@MainActivity)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
         }
-        row.addView(statusDot)
-        val titleCol = LinearLayout(this).apply {
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                wifiQuery = s?.toString().orEmpty()
+                renderWifiTargets()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        topBar.addView(searchInput)
+        topBar.addView(makeActionButton("Scan", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.SIGNAL) {
+            if (!wifiManager.hasAllScanPermissions()) requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
+            else runWifiScan()
+        })
+        root.addView(topBar)
+
+        wifiStatusText = TextView(this).apply {
+            text = "Idle"
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.GROUND, bottom = true)
+        }
+        root.addView(wifiStatusText)
+
+        val listScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        wifiListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        titleCol.addView(TextView(this).apply {
-                text = "EntropicCast"; setTextColor(EntropicCastTheme.TEXT_PRIMARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f); paint.isFakeBoldText = true
-        })
-        statusLabel = TextView(this).apply {
-            text = "Phase 2D • Live AirPlay UDP & DLNA A/V"; setTextColor(EntropicCastTheme.TEXT_SECONDARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-        }
-        titleCol.addView(statusLabel); row.addView(titleCol)
-        masterLogBadge = EntropicCastTheme.makeBadge(this, "MASTER LOG", EntropicCastTheme.EMERALD, EntropicCastTheme.SURFACE)
-        row.addView(masterLogBadge)
-        return row
+        listScroll.addView(wifiListContainer)
+        root.addView(listScroll)
+        return root
     }
 
-    private fun buildActiveLinkCard(): View {
-        val card = makeSectionCard("ACTIVE WI-FI LINK & HARDWARE CHECK")
+    private fun buildLinkPane(): ScrollView {
+        val scroll = ScrollView(this).apply { visibility = View.GONE }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(24))
+        }
+
+        col.addView(makeSectionLabel("Active Wi-Fi link"))
         linkInfoText = TextView(this).apply {
-            setTextColor(EntropicCastTheme.TEXT_PRIMARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f); typeface = Typeface.MONOSPACE
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = DatumDrawables.recessedWell(this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            }
         }
-        card.addView(linkInfoText)
+        col.addView(linkInfoText)
+
+        col.addView(makeSectionLabel("Hardware video encoder"))
         encoderLabel = TextView(this).apply {
-            setTextColor(EntropicCastTheme.TEXT_SECONDARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f); typeface = Typeface.MONOSPACE
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = DatumDrawables.recessedWell(this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            }
         }
-        card.addView(encoderLabel)
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
-        }
-        btnRow.addView(makeActionButton("LOC SETTINGS", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.AMBER) { runCatching { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) } })
-        btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-        btnRow.addView(makeActionButton("REFRESH LINK", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) { refreshActiveLink() })
-        card.addView(btnRow)
-        return card
+        col.addView(encoderLabel)
+
+        col.addView(makeActionRow(
+            makeActionButton("Location settings", DatumTokens.PLATE, DatumTokens.CAUTION) {
+                runCatching { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+            },
+            makeActionButton("Refresh link", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.SIGNAL) {
+                refreshActiveLink()
+            }
+        ))
+
+        scroll.addView(col)
+        return scroll
     }
 
-    private fun buildProbeControlCard(): View {
-        val card = makeSectionCard("REAL PROTOCOL & TRANSMISSION CONTROLS")
-        hostInput = EditText(this).apply {
-            hint = "Target IP (auto-filled from gateway)"
-            setHintTextColor(EntropicCastTheme.TEXT_MUTED); setTextColor(EntropicCastTheme.TEXT_PRIMARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f); setSingleLine(true)
-            background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.BG, EntropicCastTheme.BORDER, 8f); setPadding(dp(10), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
-        }
-        card.addView(hostInput)
-
-        // Master kill switch: cuts every cast the handler knows about, any mode, live or pending.
-        card.addView(makeActionButton("STOP ALL CASTS", EntropicCastTheme.CRIMSON, EntropicCastTheme.TEXT_PRIMARY) {
-            val hadCast = castHandler.isBusy()
-            castHandler.stopAll("master kill switch")
-            Toast.makeText(this, if (hadCast) "Stopping all casts" else "No active cast", Toast.LENGTH_SHORT).show()
-        })
-
-        val row1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+    private fun buildLogPane(): LinearLayout {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(14), dp(12), dp(14), dp(12))
         }
 
-        row1.addView(buildCastButton(CastStreamHandler.Mode.AIRPLAY, "AIRPLAY RTSP+UDP", EntropicCastTheme.CYAN))
-        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-
-        row1.addView(buildCastButton(CastStreamHandler.Mode.HLS, "HLS CAST", EntropicCastTheme.AMBER))
-        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-
-        row1.addView(buildCastButton(CastStreamHandler.Mode.MPEGTS, "MPEG-TS", EntropicCastTheme.EMERALD))
-        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-
-        row1.addView(makeActionButton("HANDSHAKE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
-                refreshActiveLink(); HandshakeConsoleDialog.show(this, hostInput.text.toString().trim())
-        })
-        card.addView(row1)
-        card.addView(TvScreenMarkerBar.build(this) { entry -> appendLog(entry) })
-
-        val row2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
-        }
-
-        val rxLabel = if (sinkServer.isRunning()) "SINK: ON" else "SINK: OFF"
-        row2.addView(makeActionButton(rxLabel, EntropicCastTheme.SURFACE_ELEVATED, if (sinkServer.isRunning()) EntropicCastTheme.EMERALD else EntropicCastTheme.TEXT_SECONDARY) {
-                if (sinkServer.isRunning()) {
-                    sinkServer.stopReceiver()
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "SINK", "Receiver mode disabled"))
-                } else {
-                    sinkServer.startReceiver(null, 5004)
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "SINK", "Receiver mode enabled on UDP 5004"))
-                }
-        })
-        row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-
-        row2.addView(makeActionButton("SAVE MASTER LOG", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.EMERALD) {
+        root.addView(makeActionRow(
+            makeActionButton("Save master log", DatumTokens.PLATE, DatumTokens.PROVEN) {
                 Toast.makeText(this, "Saving master log...", Toast.LENGTH_SHORT).show()
                 autoAppendToMasterLog("MANUAL_EXPORT", getFullLogText())
-        })
-        row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            },
+            makeActionButton("Probe", DatumTokens.PLATE, DatumTokens.INK) {
+                refreshActiveLink()
+                probeEngine.runFullProbe(hostInput.text.toString().trim())
+            }
+        ))
 
-        row2.addView(makeActionButton("PROBE", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.TEXT_PRIMARY) {
-                refreshActiveLink(); probeEngine.runFullProbe(hostInput.text.toString().trim())
-        })
-        card.addView(row2)
-        card.addView(buildCastButton(CastStreamHandler.Mode.AUDIT, "RUN AUDIT", EntropicCastTheme.CYAN))
-        return card
-    }
-
-    private fun buildDiagnosticCard(): View {
-        val card = makeSectionCard("REAL PROBE & TRANSMISSION LOG")
         diagScroll = ScrollView(this).apply {
-            background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.SHELL_BG, EntropicCastTheme.BORDER, 8f)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(260)).apply { topMargin = dp(8) }
+            background = DatumDrawables.recessedWell(this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                topMargin = dp(6)
+            }
         }
         diagText = TextView(this).apply {
-            setTextColor(EntropicCastTheme.TEXT_PRIMARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f); typeface = Typeface.MONOSPACE
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
             setPadding(dp(10), dp(10), dp(10), dp(10))
         }
-        diagScroll.addView(diagText); card.addView(diagScroll)
-        return card
+        diagScroll.addView(diagText)
+        root.addView(diagScroll)
+        return root
     }
 
-    private fun buildWifiCard(): View {
-        val card = makeSectionCard("NEARBY WI-FI TARGETS")
-        wifiStatusText = TextView(this).apply {
-            text = "Idle"; setTextColor(EntropicCastTheme.TEXT_SECONDARY); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) }
-        }
-        card.addView(wifiStatusText)
-
-        val scanRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6); bottomMargin = dp(8) }
-        }
-        scanRow.addView(makeActionButton("SCAN WIFI", EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.CYAN) {
-                if (!wifiManager.hasAllScanPermissions()) requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
-                else runWifiScan()
-        })
-        card.addView(scanRow)
-
-        wifiListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        card.addView(wifiListContainer)
-        return card
+    private fun selectTab(slot: CastNavSlot) {
+        activeTab = slot
+        paneCast.visibility = if (slot == CastNavSlot.CAST) View.VISIBLE else View.GONE
+        paneTargets.visibility = if (slot == CastNavSlot.TARGETS) View.VISIBLE else View.GONE
+        paneLink.visibility = if (slot == CastNavSlot.LINK) View.VISIBLE else View.GONE
+        paneLog.visibility = if (slot == CastNavSlot.LOG) View.VISIBLE else View.GONE
+        navBarHost.removeAllViews()
+        navBarHost.addView(CastNavBar.build(this, activeTab) { selectTab(it) })
     }
 
-    private fun makeSectionCard(title: String): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        background = EntropicCastTheme.cardDrawable(this@MainActivity, EntropicCastTheme.SURFACE, EntropicCastTheme.BORDER, 12f)
-        setPadding(dp(12), dp(12), dp(12), dp(12))
-        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
-        addView(TextView(this@MainActivity).apply { text = title; setTextColor(EntropicCastTheme.TEXT_MUTED); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f); paint.isFakeBoldText = true })
+    private fun makeVerticalHairline(): View = View(this).apply {
+        setBackgroundColor(DatumTokens.RULE)
+        layoutParams = LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
-    private fun makeActionButton(label: String, bg: Int, fg: Int, onClick: () -> Unit): TextView =
-    TextView(this).apply {
-        text = label; setTextColor(fg); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); paint.isFakeBoldText = true
-        setPadding(dp(12), dp(8), dp(12), dp(8))
-        background = EntropicCastTheme.cardDrawable(this@MainActivity, bg, EntropicCastTheme.BORDER, 8f)
+    private fun makeSectionLabel(title: String): TextView = TextView(this).apply {
+        text = title
+        setTextColor(DatumTokens.INK_MUTED)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        typeface = EntropicCastTheme.FONT_MEDIUM
+        setPadding(dp(2), 0, 0, dp(6))
+    }
+
+    private fun makeActionRow(left: View, right: View): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) }
+        addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        addView(right, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(4) })
+    }
+
+    private fun makeActionButton(
+        label: String,
+        bg: Int,
+        fg: Int,
+        strokeColor: Int = DatumTokens.RULE,
+        onClick: () -> Unit
+    ): TextView = TextView(this).apply {
+        text = label
+        setTextColor(fg)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        typeface = EntropicCastTheme.FONT_MEDIUM
+        gravity = Gravity.CENTER
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        background = DatumDrawables.flatPlate(this@MainActivity, bg, strokeColor, DatumTokens.RADIUS_WELL_DP)
         setOnClickListener { onClick() }
     }
 
-    /**
-     * Builds a cast button and registers it for the stop-indicator refresh.
-     * Every mode button gets the same contract: tap = start if idle, stop if running.
-     */
     private fun buildCastButton(mode: CastStreamHandler.Mode, label: String, accent: Int): TextView {
-        val btn = makeActionButton(label, accent, EntropicCastTheme.BG) { onCastButtonClicked(mode) }
+        val btn = makeActionButton(label, DatumTokens.PLATE, accent, accent) { onCastButtonClicked(mode) }
         castButtons[mode] = CastButton(btn, label, accent)
         return btn
     }
 
-    /**
-     * One cast button, one cast thread: tapping the running mode stops that mode
-     * only; tapping an idle mode starts it through the handler, which kills every
-     * other cast first. Duplicate taps of a pending start are refused by the handler.
-     */
     private fun onCastButtonClicked(mode: CastStreamHandler.Mode) {
         refreshActiveLink()
         if (castHandler.isRunning(mode)) {
@@ -350,28 +611,41 @@ class MainActivity : Activity() {
         Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start already pending", Toast.LENGTH_SHORT).show()
     }
 
-    /** Stop indicator for every cast mode: crimson "<LABEL>: STOP" while running, normal look when idle. */
     private fun refreshCastButtons() {
+        val anyRunning = castHandler.isBusy()
+        topStopAllBtn.visibility = if (anyRunning) View.VISIBLE else View.GONE
         for ((mode, cb) in castButtons) {
             if (castHandler.isRunning(mode)) {
-                cb.view.text = "${cb.label}: STOP"
-                cb.view.setTextColor(EntropicCastTheme.TEXT_PRIMARY)
-                cb.view.background = EntropicCastTheme.cardDrawable(this, EntropicCastTheme.CRIMSON, EntropicCastTheme.BORDER, 8f)
+                cb.view.text = "${cb.label}: stop"
+                cb.view.setTextColor(DatumTokens.INK)
+                cb.view.background = DatumDrawables.flatPlate(this, DatumTokens.STOP, DatumTokens.STOP, DatumTokens.RADIUS_WELL_DP)
             } else {
                 cb.view.text = cb.label
-                cb.view.setTextColor(EntropicCastTheme.BG)
-                cb.view.background = EntropicCastTheme.cardDrawable(this, cb.accent, EntropicCastTheme.BORDER, 8f)
+                cb.view.setTextColor(cb.accent)
+                cb.view.background = DatumDrawables.flatPlate(this, DatumTokens.PLATE, cb.accent, DatumTokens.RADIUS_WELL_DP)
             }
         }
+    }
+
+    private fun refreshSinkButton() {
+        val on = sinkServer.isRunning()
+        sinkToggleBtn.text = if (on) "Sink: on (UDP 5004)" else "Sink: off"
+        sinkToggleBtn.setTextColor(if (on) DatumTokens.PROVEN else DatumTokens.INK_SECONDARY)
+        sinkToggleBtn.background = DatumDrawables.flatPlate(
+            this,
+            if (on) DatumTokens.WELL else DatumTokens.PLATE,
+            if (on) DatumTokens.PROVEN else DatumTokens.RULE,
+            DatumTokens.RADIUS_WELL_DP
+        )
     }
 
     private fun refreshActiveLink() {
         val link = wifiManager.inspectActiveWifiLink()
         linkInfoText.text = buildString {
-            appendLine("Wi-Fi: ${if (link.connected) link.ssid else "NOT CONNECTED"} | Internet=${link.hasInternet}")
-            appendLine("Phone: ${link.phoneIp.ifBlank { "-" }} | Gateway: ${link.gatewayIp.ifBlank { "-" }}")
-            appendLine("Radio: ${link.linkSpeedMbps} Mbps | ${link.rssiDbm} dBm | ${link.frequencyMhz} MHz")
-            append("Perms: FINE=${wifiManager.hasFineLocation()} NEARBY=${wifiManager.hasNearbyWifi()} LOC_ON=${wifiManager.isLocationServiceEnabled()}")
+            appendLine("Wi-Fi: ${if (link.connected) link.ssid else "Not connected"} · Internet=${link.hasInternet}")
+            appendLine("Phone: ${link.phoneIp.ifBlank { "-" }} · Gateway: ${link.gatewayIp.ifBlank { "-" }}")
+            appendLine("Radio: ${link.linkSpeedMbps} Mbps · ${link.rssiDbm} dBm · ${link.frequencyMhz} MHz")
+            append("Perms: fine=${wifiManager.hasFineLocation()} · nearby=${wifiManager.hasNearbyWifi()} · loc=${wifiManager.isLocationServiceEnabled()}")
         }
         if (link.gatewayIp.isNotBlank() && hostInput.text.isNullOrBlank()) hostInput.setText(link.gatewayIp)
     }
@@ -386,7 +660,8 @@ class MainActivity : Activity() {
         wifiStatusText.text = "Scanning..."
         wifiManager.startScan { found, note ->
             mainHandler.post {
-                targets = found; wifiStatusText.text = note
+                targets = found
+                wifiStatusText.text = note
                 appendLog(ProbeLogEntry(System.currentTimeMillis(), if (note.startsWith("BLOCKED")) ProbeLevel.FAIL else ProbeLevel.INFO, "WIFI", note))
                 renderWifiTargets()
             }
@@ -401,17 +676,35 @@ class MainActivity : Activity() {
 
     private fun renderWifiTargets() {
         wifiListContainer.removeAllViews()
-        if (targets.isEmpty()) {
-            wifiListContainer.addView(TextView(this).apply { text = "No SSIDs returned."; setTextColor(EntropicCastTheme.TEXT_MUTED); setPadding(dp(4), dp(6), dp(4), dp(6)) })
+        val q = wifiQuery.trim().lowercase(Locale.getDefault())
+        val shown = if (q.isEmpty()) targets else targets.filter {
+            it.ssid.lowercase(Locale.getDefault()).contains(q) ||
+                it.securityLabel.lowercase(Locale.getDefault()).contains(q) ||
+                it.bandLabel.lowercase(Locale.getDefault()).contains(q)
+        }
+        if (shown.isEmpty()) {
+            wifiListContainer.addView(TextView(this).apply {
+                text = if (targets.isEmpty()) "No SSIDs returned." else "No matching targets."
+                setTextColor(DatumTokens.INK_MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                gravity = Gravity.CENTER
+                setPadding(dp(14), dp(24), dp(14), dp(24))
+            })
             return
         }
-        for (t in targets) {
+        for (t in shown) {
             wifiListContainer.addView(WifiTargetRowView.build(this, t) {
-                    if (t.requiresPassword) {
-                        WifiTargetRowView.showPasswordDialog(this, t, wifiManager.savedPasswordFor(t.ssid),
-                            onConnect = { pw -> connectToTarget(t, pw) },
-                            onForget = { wifiManager.forgetPasswordFor(t.ssid); targets = wifiManager.readCachedTargets(); renderWifiTargets() })
-                    } else connectToTarget(t, null)
+                if (t.requiresPassword) {
+                    WifiTargetRowView.showPasswordDialog(
+                        this, t, wifiManager.savedPasswordFor(t.ssid),
+                        onConnect = { pw -> connectToTarget(t, pw) },
+                        onForget = {
+                            wifiManager.forgetPasswordFor(t.ssid)
+                            targets = wifiManager.readCachedTargets()
+                            renderWifiTargets()
+                        }
+                    )
+                } else connectToTarget(t, null)
             })
         }
     }
@@ -422,14 +715,16 @@ class MainActivity : Activity() {
             mainHandler.post {
                 appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "LINK", msg))
                 if (ok && !gw.isNullOrBlank()) hostInput.setText(gw)
-                refreshActiveLink(); targets = wifiManager.readCachedTargets(); renderWifiTargets()
+                refreshActiveLink()
+                targets = wifiManager.readCachedTargets()
+                renderWifiTargets()
             }
         }
     }
 
     private fun updateVectorUi(v: ReceiverVector) {
         val hit = v.openPorts.isNotEmpty() || v.ssdpLocations.isNotEmpty() || v.mdnsReplies.isNotEmpty()
-        statusDot.background = EntropicCastTheme.dotDrawable(if (hit) EntropicCastTheme.EMERALD else EntropicCastTheme.AMBER)
+        statusDot.background = DatumDrawables.squarePip(this, if (hit) DatumTokens.PROVEN else DatumTokens.CAUTION)
         statusLabel.text = v.lastReason
     }
 
@@ -445,7 +740,7 @@ class MainActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_MEDIA_PROJECTION) return
         if (resultCode == RESULT_OK && data != null) {
@@ -468,6 +763,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val ACTION_OPEN_PICKER = "com.entropic.cast.action.OPEN_PICKER"
         private const val REQ_WIFI_PERM = 4101
         private const val REQ_MEDIA_PROJECTION = 4102
     }

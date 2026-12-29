@@ -4,9 +4,7 @@ import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.ColorDrawable
 import android.os.Handler
 import android.os.Looper
 import android.util.TypedValue
@@ -18,10 +16,12 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.entropic.cast.probe.HandshakeTester
+import com.entropic.cast.ui.datum.DatumAnchors
+import com.entropic.cast.ui.datum.DatumDrawables
+import com.entropic.cast.ui.datum.DatumTokens
 
 /**
- * Floating console dialog that runs HandshakeTester live, prints every byte/reply,
- * and saves the full timestamped log to /Downloads.
+ * DATUM-aligned console dialog anchored below Band 1 (zero dim) that runs HandshakeTester live.
  */
 object HandshakeConsoleDialog {
 
@@ -32,12 +32,11 @@ object HandshakeConsoleDialog {
 
         val panel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = EntropicCastTheme.cardDrawable(
-                context,
-                EntropicCastTheme.SURFACE,
-                EntropicCastTheme.CYAN,
-                radiusDp = 14f,
-                strokeDp = 1.25f
+            background = DatumDrawables.flatPlate(
+                context = context,
+                bgColor = DatumTokens.PLATE,
+                borderColor = DatumTokens.RULE_ACTIVE,
+                radiusDp = DatumTokens.RADIUS_WELL_DP
             )
             setPadding(context.dp(14), context.dp(14), context.dp(14), context.dp(14))
         }
@@ -47,20 +46,22 @@ object HandshakeConsoleDialog {
             gravity = Gravity.CENTER_VERTICAL
         }
         headerRow.addView(TextView(context).apply {
-            text = "Handshake Console"
-            setTextColor(EntropicCastTheme.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
-            paint.isFakeBoldText = true
+            text = "Handshake console"
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        val statusBadge = EntropicCastTheme.makeBadge(context, "RUNNING", EntropicCastTheme.AMBER, EntropicCastTheme.BG)
+        val statusBadge = EntropicCastTheme.makeBadge(context, "Running", DatumTokens.CAUTION, DatumTokens.WELL)
         headerRow.addView(statusBadge)
         panel.addView(headerRow)
 
         val pathLabel = TextView(context).apply {
             text = "Saving to /Downloads on completion..."
-            setTextColor(EntropicCastTheme.TEXT_SECONDARY)
+            setTextColor(DatumTokens.INK_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -69,14 +70,15 @@ object HandshakeConsoleDialog {
         panel.addView(pathLabel)
 
         val scroll = ScrollView(context).apply {
-            background = EntropicCastTheme.cardDrawable(context, EntropicCastTheme.SHELL_BG, EntropicCastTheme.BORDER, 8f)
-            val hPx = (context.resources.displayMetrics.heightPixels * 0.56f).toInt()
+            background = DatumDrawables.recessedWell(context)
+            val hPx = (context.resources.displayMetrics.heightPixels * 0.54f).toInt()
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, hPx)
         }
         val consoleText = TextView(context).apply {
-            setTextColor(EntropicCastTheme.TEXT_PRIMARY)
+            setTextColor(DatumTokens.INK)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
             setPadding(context.dp(10), context.dp(10), context.dp(10), context.dp(10))
         }
         scroll.addView(consoleText)
@@ -94,12 +96,12 @@ object HandshakeConsoleDialog {
             ).apply { topMargin = context.dp(10) }
         }
         val copyBtn = TextView(context).apply {
-            text = "COPY"
-            setTextColor(EntropicCastTheme.CYAN)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            paint.isFakeBoldText = true
+            text = "Copy"
+            setTextColor(DatumTokens.SIGNAL)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
             setPadding(context.dp(14), context.dp(8), context.dp(14), context.dp(8))
-            background = EntropicCastTheme.cardDrawable(context, EntropicCastTheme.SURFACE_ELEVATED, EntropicCastTheme.BORDER, 8f)
+            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE_HOVER, DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -107,29 +109,24 @@ object HandshakeConsoleDialog {
             setOnClickListener {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("EntropicCast Handshake", fullReport.ifBlank { sb.toString() }))
-                text = "COPIED"
+                text = "Copied"
             }
         }
         btnRow.addView(copyBtn)
 
         btnRow.addView(TextView(context).apply {
-            text = "CLOSE"
-            setTextColor(EntropicCastTheme.BG)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            paint.isFakeBoldText = true
+            text = "Close"
+            setTextColor(DatumTokens.GROUND)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
             setPadding(context.dp(14), context.dp(8), context.dp(14), context.dp(8))
-            background = EntropicCastTheme.cardDrawable(context, EntropicCastTheme.CYAN, EntropicCastTheme.CYAN, 8f)
+            background = DatumDrawables.flatPlate(context, DatumTokens.SIGNAL, DatumTokens.SIGNAL, DatumTokens.RADIUS_WELL_DP)
             setOnClickListener { dialog.dismiss() }
         })
         panel.addView(btnRow)
 
         dialog.setContentView(panel)
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setDimAmount(0.72f)
-            val wPx = (context.resources.displayMetrics.widthPixels * 0.94f).toInt()
-            setLayout(wPx, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
+        DatumAnchors.anchorDialogBelowSpine(dialog, context, wrapHeight = true)
         dialog.show()
 
         Thread {
@@ -146,9 +143,13 @@ object HandshakeConsoleDialog {
                 onComplete = { savedName, report ->
                     mainHandler.post {
                         fullReport = report
-                        statusBadge.text = if (savedName.startsWith("FAILED")) "ERR" else "SAVED"
-                        statusBadge.setTextColor(
-                            if (savedName.startsWith("FAILED")) EntropicCastTheme.CRIMSON else EntropicCastTheme.EMERALD
+                        val failed = savedName.startsWith("FAILED")
+                        statusBadge.text = if (failed) "Error" else "Saved"
+                        statusBadge.setTextColor(if (failed) DatumTokens.STOP else DatumTokens.PROVEN)
+                        statusBadge.background = DatumDrawables.flatPlate(
+                            context, DatumTokens.WELL,
+                            if (failed) DatumTokens.STOP else DatumTokens.PROVEN,
+                            DatumTokens.RADIUS_WELL_DP
                         )
                         pathLabel.text = "Saved: /Downloads/$savedName"
                     }

@@ -3,22 +3,23 @@ package com.entropic.cast.ui
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
+import android.graphics.Typeface
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.entropic.cast.model.WifiTarget
+import com.entropic.cast.ui.datum.DatumAnchors
+import com.entropic.cast.ui.datum.DatumDrawables
+import com.entropic.cast.ui.datum.DatumTokens
 
 /**
- * Renders Wi-Fi target rows and displays a floating, keyboard-safe passkey dialog
- * anchored cleanly above the soft keyboard so the user can always see what they type.
+ * DATUM-aligned Wi-Fi target hairline rows and zero-dim keyboard-safe passkey dialog.
  */
 object WifiTargetRowView {
 
@@ -31,25 +32,39 @@ object WifiTargetRowView {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             isClickable = true
-            val stroke = if (target.isConnected) EntropicCastTheme.EMERALD else EntropicCastTheme.BORDER
-            background = EntropicCastTheme.cardDrawable(context, EntropicCastTheme.SURFACE_ELEVATED, stroke, 10f)
-            setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
+            background = if (target.isConnected) {
+                DatumDrawables.selectionRow(
+                    context = context,
+                    bgColor = DatumTokens.PLATE,
+                    signalWash = Color.TRANSPARENT,
+                    signalColor = DatumTokens.PROVEN,
+                    bottomRuleColor = DatumTokens.RULE
+                )
+            } else {
+                DatumDrawables.hairlineBorder(
+                    context = context,
+                    bgColor = DatumTokens.GROUND,
+                    bottom = true,
+                    ruleColor = DatumTokens.RULE
+                )
+            }
+            setPadding(context.dp(14), context.dp(11), context.dp(14), context.dp(11))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = context.dp(8) }
+            )
             setOnClickListener { onTap() }
         }
 
-        val dotColor = when {
-            target.isConnected -> EntropicCastTheme.EMERALD
-            target.signalBars >= 3 -> EntropicCastTheme.CYAN
-            target.signalBars >= 2 -> EntropicCastTheme.AMBER
-            else -> EntropicCastTheme.TEXT_MUTED
+        val pipColor = when {
+            target.isConnected -> DatumTokens.PROVEN
+            target.signalBars >= 3 -> DatumTokens.SIGNAL
+            target.signalBars >= 2 -> DatumTokens.CAUTION
+            else -> DatumTokens.INK_MUTED
         }
         card.addView(View(context).apply {
-            background = EntropicCastTheme.dotDrawable(dotColor)
-            layoutParams = LinearLayout.LayoutParams(context.dp(9), context.dp(9)).apply {
+            background = DatumDrawables.squarePip(context, pipColor)
+            layoutParams = LinearLayout.LayoutParams(context.dp(8), context.dp(8)).apply {
                 marginEnd = context.dp(10)
             }
         })
@@ -60,44 +75,42 @@ object WifiTargetRowView {
         }
         infoCol.addView(TextView(context).apply {
             text = target.ssid
-            setTextColor(EntropicCastTheme.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            paint.isFakeBoldText = true
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
         })
         val statusSuffix = buildString {
-            append("${target.bandLabel} • ${target.rssiDbm} dBm • ${target.securityLabel}")
-            if (target.hasSavedPassword) append(" • Saved")
-            if (target.isConnected) append(" • Connected")
+            append("${target.bandLabel} · ${target.rssiDbm} dBm · ${target.securityLabel}")
+            if (target.hasSavedPassword) append(" · Saved")
+            if (target.isConnected) append(" · Connected")
         }
         infoCol.addView(TextView(context).apply {
             text = statusSuffix
-            setTextColor(EntropicCastTheme.TEXT_SECONDARY)
+            setTextColor(DatumTokens.INK_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
         })
         card.addView(infoCol)
 
         val actionLabel = when {
-            target.isConnected -> "BOUND"
-            target.requiresPassword && target.hasSavedPassword -> "SAVED"
-            target.requiresPassword -> "LOCKED"
-            else -> "OPEN"
+            target.isConnected -> "Bound"
+            target.requiresPassword && target.hasSavedPassword -> "Saved"
+            target.requiresPassword -> "Locked"
+            else -> "Open"
         }
         val actionColor = when {
-            target.isConnected -> EntropicCastTheme.EMERALD
-            target.hasSavedPassword -> EntropicCastTheme.CYAN
-            target.requiresPassword -> EntropicCastTheme.AMBER
-            else -> EntropicCastTheme.CYAN
+            target.isConnected -> DatumTokens.PROVEN
+            target.hasSavedPassword -> DatumTokens.SIGNAL
+            target.requiresPassword -> DatumTokens.CAUTION
+            else -> DatumTokens.INK_SECONDARY
         }
         card.addView(
-            EntropicCastTheme.makeBadge(context, actionLabel, actionColor, EntropicCastTheme.SURFACE)
+            EntropicCastTheme.makeBadge(context, actionLabel, actionColor, DatumTokens.WELL)
         )
         return card
     }
 
-    /**
-     * Floating modal dialog positioned near the upper-middle / above the soft keyboard
-     * using SOFT_INPUT_ADJUST_RESIZE + Gravity.BOTTOM offset so typing is never obscured.
-     */
     fun showPasswordDialog(
         context: Context,
         target: WifiTarget,
@@ -110,26 +123,27 @@ object WifiTargetRowView {
 
         val sheet = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = EntropicCastTheme.cardDrawable(
-                context,
-                EntropicCastTheme.SURFACE,
-                EntropicCastTheme.CYAN,
-                radiusDp = 14f,
-                strokeDp = 1.25f
+            background = DatumDrawables.flatPlate(
+                context = context,
+                bgColor = DatumTokens.PLATE,
+                borderColor = DatumTokens.RULE_ACTIVE,
+                radiusDp = DatumTokens.RADIUS_WELL_DP
             )
             setPadding(context.dp(16), context.dp(16), context.dp(16), context.dp(14))
         }
 
         sheet.addView(TextView(context).apply {
             text = target.ssid
-            setTextColor(EntropicCastTheme.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            paint.isFakeBoldText = true
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
         })
         sheet.addView(TextView(context).apply {
-            text = "${target.bandLabel} • ${target.rssiDbm} dBm • ${target.securityLabel} • Stored locally only if valid"
-            setTextColor(EntropicCastTheme.TEXT_SECONDARY)
+            text = "${target.bandLabel} · ${target.rssiDbm} dBm · ${target.securityLabel} · Stored locally only if valid"
+            setTextColor(DatumTokens.INK_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -143,19 +157,14 @@ object WifiTargetRowView {
 
         val pwInput = EditText(context).apply {
             hint = "Enter Wi-Fi passphrase"
-            setHintTextColor(EntropicCastTheme.TEXT_MUTED)
-            setTextColor(EntropicCastTheme.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setHintTextColor(DatumTokens.INK_MUTED)
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSingleLine(true)
             setText(savedPassword.orEmpty())
             setSelection(text.length)
-            background = EntropicCastTheme.cardDrawable(
-                context,
-                EntropicCastTheme.BG,
-                EntropicCastTheme.BORDER,
-                radiusDp = 10f
-            )
+            background = DatumDrawables.recessedWell(context)
             setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = context.dp(8)
@@ -165,17 +174,12 @@ object WifiTargetRowView {
 
         var visible = false
         val toggleBtn = TextView(context).apply {
-            text = "SHOW"
-            setTextColor(EntropicCastTheme.CYAN)
+            text = "Show"
+            setTextColor(DatumTokens.SIGNAL)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            paint.isFakeBoldText = true
+            typeface = EntropicCastTheme.FONT_MEDIUM
             setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
-            background = EntropicCastTheme.cardDrawable(
-                context,
-                EntropicCastTheme.SURFACE_ELEVATED,
-                EntropicCastTheme.BORDER,
-                radiusDp = 10f
-            )
+            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE_HOVER, DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP)
             setOnClickListener {
                 visible = !visible
                 pwInput.inputType = if (visible) {
@@ -184,7 +188,7 @@ object WifiTargetRowView {
                     InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                 }
                 pwInput.setSelection(pwInput.text.length)
-                text = if (visible) "HIDE" else "SHOW"
+                text = if (visible) "Hide" else "Show"
             }
         }
         pwRow.addView(toggleBtn)
@@ -201,17 +205,12 @@ object WifiTargetRowView {
 
         if (!savedPassword.isNullOrEmpty()) {
             btnRow.addView(TextView(context).apply {
-                text = "FORGET"
-                setTextColor(EntropicCastTheme.CRIMSON)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                paint.isFakeBoldText = true
+                text = "Forget"
+                setTextColor(DatumTokens.STOP)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = EntropicCastTheme.FONT_MEDIUM
                 setPadding(context.dp(12), context.dp(8), context.dp(12), context.dp(8))
-                background = EntropicCastTheme.cardDrawable(
-                    context,
-                    EntropicCastTheme.SURFACE_ELEVATED,
-                    EntropicCastTheme.CRIMSON,
-                    radiusDp = 8f
-                )
+                background = DatumDrawables.flatPlate(context, DatumTokens.WELL, DatumTokens.STOP, DatumTokens.RADIUS_WELL_DP)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -224,16 +223,11 @@ object WifiTargetRowView {
         }
 
         btnRow.addView(TextView(context).apply {
-            text = "CANCEL"
-            setTextColor(EntropicCastTheme.TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            text = "Cancel"
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(context.dp(12), context.dp(8), context.dp(12), context.dp(8))
-            background = EntropicCastTheme.cardDrawable(
-                context,
-                EntropicCastTheme.SURFACE_ELEVATED,
-                EntropicCastTheme.BORDER,
-                radiusDp = 8f
-            )
+            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE_HOVER, DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -242,17 +236,12 @@ object WifiTargetRowView {
         })
 
         btnRow.addView(TextView(context).apply {
-            text = "CONNECT & BIND"
-            setTextColor(EntropicCastTheme.BG)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            paint.isFakeBoldText = true
+            text = "Connect & bind"
+            setTextColor(DatumTokens.GROUND)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
             setPadding(context.dp(14), context.dp(8), context.dp(14), context.dp(8))
-            background = EntropicCastTheme.cardDrawable(
-                context,
-                EntropicCastTheme.CYAN,
-                EntropicCastTheme.CYAN,
-                radiusDp = 8f
-            )
+            background = DatumDrawables.flatPlate(context, DatumTokens.SIGNAL, DatumTokens.SIGNAL, DatumTokens.RADIUS_WELL_DP)
             setOnClickListener {
                 val pw = pwInput.text.toString()
                 if (pw.length < 8) {
@@ -266,15 +255,8 @@ object WifiTargetRowView {
         sheet.addView(btnRow)
 
         dialog.setContentView(sheet)
+        DatumAnchors.anchorDialogBelowSpine(dialog, context, wrapHeight = true, bottomAnchored = true)
         dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setDimAmount(0.65f)
-            setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-            val widthPx = (context.resources.displayMetrics.widthPixels * 0.94f).toInt()
-            setLayout(widthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
-            attributes = attributes.apply {
-                y = context.dp(18) // float cleanly slightly above the keyboard top edge
-            }
             @Suppress("DEPRECATION")
             setSoftInputMode(
                 WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or

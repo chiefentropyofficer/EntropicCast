@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Flat matte DATUM 2:1 structural lattice -->
+    <path
+        android:fillColor="#191B1E"
+        android:pathData="M24,24h60v60h-60z"
+        android:strokeColor="#2A2D32"
+        android:strokeWidth="2" />
+    <!-- Top spine bar + vermilion datum tick -->
+    <path
+        android:fillColor="#111214"
+        android:pathData="M24,24h60v12h-60z" />
+    <path
+        android:fillColor="#2A2D32"
+        android:pathData="M24,36h60v1.5h-60z" />
+    <path
+        android:fillColor="#E05A2B"
+        android:pathData="M24,24h4v12h-4z" />
+    <!-- 2:1 vertical hairline split -->
+    <path
+        android:fillColor="#2A2D32"
+        android:pathData="M64,37.5h1.5v46.5h-1.5z" />
+    <!-- Right secondary plate -->
+    <path
+        android:fillColor="#111214"
+        android:pathData="M65.5,37.5h17v45h-17z"
+        android:strokeColor="#474C54"
+        android:strokeWidth="1" />
+    <!-- Sharp flat Cast broadcast mark inside primary 2/3 plate -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,69a6,6 0 0,1 6,6"
+        android:strokeColor="#E05A2B"
+        android:strokeLineCap="square"
+        android:strokeWidth="2.8" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,61a14,14 0 0,1 14,14"
+        android:strokeColor="#ECEAE4"
+        android:strokeLineCap="square"
+        android:strokeWidth="2.6" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,53a22,22 0 0,1 22,22"
+        android:strokeColor="#9E9C94"
+        android:strokeLineCap="square"
+        android:strokeWidth="2.4" />
+    <path
+        android:fillColor="#E05A2B"
+        android:pathData="M33,73h3.5v3.5h-3.5z" />
+</vector>

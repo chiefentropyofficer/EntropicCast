@@ -128,10 +128,10 @@ class HlsStreamProducer(
     }
 
     fun drawLiveTestPattern(canvas: Canvas, w: Int, h: Int, seq: Long, paint: Paint) {
-        canvas.drawColor(Color.parseColor("#090D12"))
+        canvas.drawColor(Color.parseColor("#111214"))
         val barColors = intArrayOf(
-            Color.parseColor("#18212E"), Color.parseColor("#00E5FF"), Color.parseColor("#10B981"),
-            Color.parseColor("#F59E0B"), Color.parseColor("#EF4444"), Color.parseColor("#3B82F6"), Color.parseColor("#233042")
+            Color.parseColor("#191B1E"), Color.parseColor("#E05A2B"), Color.parseColor("#7DA678"),
+            Color.parseColor("#D4A14A"), Color.parseColor("#C94A4A"), Color.parseColor("#4A7FB5"), Color.parseColor("#2A2D32")
         )
         val barWidth = w.toFloat() / barColors.size
         for (i in barColors.indices) {
@@ -139,16 +139,16 @@ class HlsStreamProducer(
             canvas.drawRect(i * barWidth, 0f, (i + 1) * barWidth, 120f, paint)
         }
         val sweepX = ((seq % 60) / 60f) * w
-        paint.color = Color.parseColor("#00E5FF"); paint.strokeWidth = 8f
+        paint.color = Color.parseColor("#E05A2B"); paint.strokeWidth = 8f
         canvas.drawLine(sweepX, 120f, sweepX, h.toFloat(), paint)
 
         paint.typeface = Typeface.MONOSPACE
-        paint.color = Color.parseColor("#F1F5F9"); paint.textSize = 46f
+        paint.color = Color.parseColor("#ECEAE4"); paint.textSize = 46f
         canvas.drawText("ENTROPIC-CAST LIVE HLS", 70f, 240f, paint)
-        paint.color = Color.parseColor("#00E5FF"); paint.textSize = 34f
+        paint.color = Color.parseColor("#E05A2B"); paint.textSize = 34f
         val timeStr = timeFmt.format(Date())
         canvas.drawText("FRAME #$seq | CLOCK: $timeStr", 70f, 320f, paint)
-        paint.color = Color.parseColor("#10B981"); paint.textSize = 28f
+        paint.color = Color.parseColor("#7DA678"); paint.textSize = 28f
         canvas.drawText("1280x720 @ 30 FPS | 2.0s Segments | Monotonic PTS", 70f, 400f, paint)
     }
 

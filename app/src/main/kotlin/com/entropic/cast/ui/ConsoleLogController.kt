@@ -11,14 +11,15 @@ import com.entropic.cast.log.LogManager
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
+import com.entropic.cast.ui.datum.DatumDrawables
+import com.entropic.cast.ui.datum.DatumTokens
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
  * Owns the on-screen diagnostic log ring buffer, SessionTimeline forwarding,
- * run snapshot formatting, and master-log badge feedback extracted from
- * [MainActivity] (Spec v7 Phase 3D, D14).
+ * run snapshot formatting, and master-log badge feedback extracted from [MainActivity].
  */
 internal class ConsoleLogController(
     private val context: Context,
@@ -57,21 +58,22 @@ internal class ConsoleLogController(
     fun appendToMasterLog(tag: String, content: String, badge: TextView) {
         LogManager.appendToMasterLog(context, tag, content) { ok, _ ->
             mainHandler.post {
-                badge.text = if (ok) "MASTER LOG OK" else "LOG ERR"
-                badge.setTextColor(if (ok) EntropicCastTheme.EMERALD else EntropicCastTheme.CRIMSON)
+                val fg = if (ok) DatumTokens.PROVEN else DatumTokens.STOP
+                badge.text = if (ok) "Log saved" else "Log err"
+                badge.setTextColor(fg)
+                badge.background = DatumDrawables.flatPlate(context, DatumTokens.WELL, fg, DatumTokens.RADIUS_WELL_DP)
                 if (tag == "MANUAL_EXPORT") {
-                    // WS6 quirk: the badge never reset, so every save after the
-                    // first looked like a no-op and got hammered (three identical
-                    // MANUAL_EXPORT entries in one session). Toast the result and
-                    // reset the badge so the next save is visibly a new event.
                     Toast.makeText(
                         context,
                         if (ok) "Master log saved to Downloads" else "Log save failed",
                         Toast.LENGTH_SHORT
                     ).show()
                     mainHandler.postDelayed({
-                        badge.text = "MASTER LOG"
-                        badge.setTextColor(EntropicCastTheme.EMERALD)
+                        badge.text = "Log idle"
+                        badge.setTextColor(DatumTokens.INK_SECONDARY)
+                        badge.background = DatumDrawables.flatPlate(
+                            context, DatumTokens.WELL, DatumTokens.INK_SECONDARY, DatumTokens.RADIUS_WELL_DP
+                        )
                     }, 2500)
                 }
             }

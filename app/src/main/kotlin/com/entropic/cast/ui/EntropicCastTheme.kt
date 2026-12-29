@@ -1,59 +1,63 @@
 package com.entropic.cast.ui
 
 import android.content.Context
-import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.widget.TextView
+import com.entropic.cast.ui.datum.DatumDrawables
+import com.entropic.cast.ui.datum.DatumTokens
 
 /**
- * Canonical Entropic design language tokens — aligned 1:1 with EntropicLinux and EntropicUI.
+ * EntropicCast theme facade backed directly by canonical ENTROPIC // DATUM tokens.
  */
 object EntropicCastTheme {
-    val BG = Color.parseColor("#090D12")
-    val SURFACE = Color.parseColor("#111720")
-    val SURFACE_ELEVATED = Color.parseColor("#18212E")
-    val BORDER = Color.parseColor("#233042")
-    val SHELL_BG = Color.parseColor("#070A0E")
+    val BG: Int = DatumTokens.GROUND
+    val SURFACE: Int = DatumTokens.PLATE
+    val SURFACE_ELEVATED: Int = DatumTokens.PLATE_HOVER
+    val BORDER: Int = DatumTokens.RULE
+    val BORDER_ACTIVE: Int = DatumTokens.RULE_ACTIVE
+    val SHELL_BG: Int = DatumTokens.WELL
 
-    val CYAN = Color.parseColor("#00E5FF")
-    val CYAN_DIM = Color.parseColor("#3300E5FF")
-    val AMBER = Color.parseColor("#F59E0B")
-    val AMBER_DIM = Color.parseColor("#33F59E0B")
-    val EMERALD = Color.parseColor("#10B981")
-    val CRIMSON = Color.parseColor("#EF4444")
+    val SIGNAL: Int = DatumTokens.SIGNAL
+    val SIGNAL_WASH: Int = DatumTokens.SIGNAL_WASH
+    val AMBER: Int = DatumTokens.CAUTION
+    val EMERALD: Int = DatumTokens.PROVEN
+    val CRIMSON: Int = DatumTokens.STOP
 
-    val TEXT_PRIMARY = Color.parseColor("#F1F5F9")
-    val TEXT_SECONDARY = Color.parseColor("#8B9BB0")
-    val TEXT_MUTED = Color.parseColor("#55657A")
+    val TEXT_PRIMARY: Int = DatumTokens.INK
+    val TEXT_SECONDARY: Int = DatumTokens.INK_SECONDARY
+    val TEXT_MUTED: Int = DatumTokens.INK_MUTED
+
+    val FONT_MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
     fun cardDrawable(
         context: Context,
         fillColor: Int = SURFACE,
         strokeColor: Int = BORDER,
-        radiusDp: Float = 12f,
+        radiusDp: Float = DatumTokens.RADIUS_WELL_DP,
         strokeDp: Float = 1f
     ): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         setColor(fillColor)
-        setStroke(context.dp(strokeDp), strokeColor)
-        cornerRadius = context.dpF(radiusDp)
+        setStroke(context.dp(strokeDp).coerceAtLeast(1), strokeColor)
+        cornerRadius = context.dpF(DatumTokens.clampRadiusDp(radiusDp))
     }
 
-    fun dotDrawable(color: Int): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(color)
-    }
+    fun dotDrawable(context: Context, color: Int): GradientDrawable =
+        DatumDrawables.squarePip(context, color)
 
     fun makeBadge(context: Context, label: String, fgColor: Int, bgColor: Int): TextView =
         TextView(context).apply {
             text = label
             setTextColor(fgColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
             gravity = Gravity.CENTER
             setPadding(context.dp(8f), context.dp(3f), context.dp(8f), context.dp(3f))
-            background = cardDrawable(context, bgColor, fgColor, radiusDp = 8f, strokeDp = 0.75f)
+            background = DatumDrawables.flatPlate(context, bgColor, fgColor, DatumTokens.RADIUS_WELL_DP)
         }
 }
 

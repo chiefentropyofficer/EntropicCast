@@ -1,11 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.EntropicCast" parent="@android:style/Theme.DeviceDefault.NoActionBar">
-        <item name="android:windowBackground">@color/entropic_bg</item>
-        <item name="android:statusBarColor">@color/entropic_bg</item>
-        <item name="android:navigationBarColor">@color/entropic_bg</item>
-        <item name="android:colorAccent">@color/entropic_cyan</item>
-        <item name="android:textColorPrimary">@color/entropic_text_primary</item>
-        <item name="android:textColorSecondary">@color/entropic_text_secondary</item>
+        <item name="android:windowBackground">@color/datum_ground</item>
+        <item name="android:colorBackground">@color/datum_ground</item>
+        <item name="android:statusBarColor">@color/datum_ground</item>
+        <item name="android:navigationBarColor">@color/datum_ground</item>
+        <item name="android:colorAccent">@color/datum_signal</item>
+        <item name="android:colorControlActivated">@color/datum_signal</item>
+        <item name="android:colorControlHighlight">@color/datum_signal_wash</item>
+        <item name="android:textColorPrimary">@color/datum_ink</item>
+        <item name="android:textColorSecondary">@color/datum_ink_secondary</item>
+        <item name="android:editTextColor">@color/datum_ink</item>
+        <item name="android:textColorHint">@color/datum_ink_muted</item>
     </style>
 </resources>
