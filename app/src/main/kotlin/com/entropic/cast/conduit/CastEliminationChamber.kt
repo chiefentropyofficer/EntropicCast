@@ -7,21 +7,24 @@ import java.io.File
 import java.util.Locale
 
 /**
- * Structured Sight Gate / visual feedback markers aligned with Spec §6 and TvScreenMarkerBar.
+ * Structured Sight Gate / visual feedback markers aligned with Spec §6 and the
+ * simplified 3-button Home feedback sheet (Black screen / Loading / Casting).
  */
 enum class VisualFeedback(val wireName: String, val attributionSlots: List<CastSlot>) {
     CRISP("PICTURE", emptyList()),
+    LOADING("LOADING", listOf(CastSlot.PACK, CastSlot.SEND, CastSlot.VIDEO, CastSlot.TALK)),
     NO_DISPLAY("NO_DISPLAY", listOf(CastSlot.TALK, CastSlot.TRUST)),
-    BLACK_SCREEN("BLACK", listOf(CastSlot.VIDEO, CastSlot.PACK)),
+    BLACK_SCREEN("BLACK", listOf(CastSlot.PACK, CastSlot.VIDEO, CastSlot.SEND, CastSlot.TALK)),
     SMEARED("SMEARED", listOf(CastSlot.VIDEO, CastSlot.SEND)),
-    LAG("LAG", listOf(CastSlot.SEND, CastSlot.PACK, CastSlot.SUSTAIN)),
+    LAG("LAG", listOf(CastSlot.PACK, CastSlot.SEND, CastSlot.SUSTAIN)),
     FROZEN("FROZEN", listOf(CastSlot.SUSTAIN, CastSlot.SEND, CastSlot.VIDEO)),
-    BUFFERING("BUFFERING", listOf(CastSlot.VIDEO, CastSlot.SEND, CastSlot.LINK)),
-    ERROR("ERROR", listOf(CastSlot.TALK, CastSlot.VIDEO, CastSlot.SEND));
+    BUFFERING("BUFFERING", listOf(CastSlot.VIDEO, CastSlot.PACK, CastSlot.SEND, CastSlot.LINK)),
+    ERROR("ERROR", listOf(CastSlot.TALK, CastSlot.PACK, CastSlot.VIDEO, CastSlot.SEND));
 
     companion object {
         fun fromMarkerState(stateName: String): VisualFeedback? = when (stateName.trim().uppercase(Locale.ROOT)) {
-            "PICTURE", "CRISP" -> CRISP
+            "PICTURE", "CRISP", "CASTING" -> CRISP
+            "LOADING" -> LOADING
             "NO_DISPLAY" -> NO_DISPLAY
             "BLACK", "BLACK_SCREEN" -> BLACK_SCREEN
             "SMEARED" -> SMEARED
@@ -189,10 +192,6 @@ object CastEliminationChamber {
         )
     }
 
-    /**
-     * Records a transient runtime hiccup (e.g. ECONNREFUSED cooldown after stop)
-     * WITHOUT permanently quarantining the recipe.
-     */
     fun recordTransient(
         state: CastEliminationChamberState,
         reason: String,
@@ -203,19 +202,21 @@ object CastEliminationChamber {
     }
 
     /**
-     * Narrowest-slot attribution: picks the first slot in [feedback.attributionSlots]
-     * whose recipe has a valid, unquarantined, conflict-free alternative in [vec].
-     * Never quarantines a recipe that has no viable fallback.
+     * Evidence-backed narrowest-slot attribution:
+     *  - Always marks [adapter.adapterKey] failed so a broken tuple never repeats at rank #1.
+     *  - Prefers causal slots supplied by [LogCausalAnalyzer] before falling back to [feedback.attributionSlots].
+     *  - Allows cross-pack escalation on TRUST/TALK so a failed pack can cleanly yield to another open pack.
      */
     fun recordFailure(
         state: CastEliminationChamberState,
         adapter: CompiledCastAdapter,
         vec: SinkVector,
         feedback: VisualFeedback,
-        detail: String
+        detail: String,
+        causalSlots: List<CastSlot> = emptyList()
     ): Pair<CastEliminationChamberState, QuarantineEntry?> {
         var chosenEntry: QuarantineEntry? = null
-        val order = feedback.attributionSlots
+        val order = (causalSlots + feedback.attributionSlots).distinct()
         for (slot in order) {
             val curRecipe = adapter.recipes[slot] ?: continue
             val curId = curRecipe.id
@@ -228,10 +229,11 @@ object CastEliminationChamber {
                     activeCaps += pr.provides
                 }
             }
+            val allowCrossPack = slot == CastSlot.LINK || slot == CastSlot.TRUST || slot == CastSlot.TALK
             val alts = CastRecipeRegistry.candidatesForSlot(slot, vec)
                 .filter { it.id != curId && it.id != "TRUST_REFUSE_DRM_WALL" }
                 .filter { !state.isQuarantined(slot, it.id) }
-                .filter { it.packId == curRecipe.packId || slot == CastSlot.LINK }
+                .filter { allowCrossPack || it.packId == curRecipe.packId }
                 .filter { it.requires(vec, activeCaps) }
                 .filter { cand ->
                     priorRecipes.all { prev -> cand.id !in prev.conflictsWith && prev.id !in cand.conflictsWith }
@@ -247,11 +249,7 @@ object CastEliminationChamber {
                 break
             }
         }
-        val nextFailed = if (chosenEntry != null) {
-            state.failedAdapters + adapter.adapterKey
-        } else {
-            state.failedAdapters
-        }
+        val nextFailed = state.failedAdapters + adapter.adapterKey
         val nextQ = if (chosenEntry != null) {
             state.quarantined + ("${chosenEntry.slot.name}:${chosenEntry.recipeId}" to chosenEntry)
         } else {

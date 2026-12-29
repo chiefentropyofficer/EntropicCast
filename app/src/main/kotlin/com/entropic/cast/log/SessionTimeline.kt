@@ -33,10 +33,26 @@ object SessionTimeline {
 
     enum class Dir { TX, RX, STATE, USER, ERR }
 
+    /** Structured timeline entry stored in the bounded in-memory ring for real-time self-healing audits. */
+    data class TimelineEvent(
+        val seq: Long,
+        val monoMs: Long,
+        val wallTime: String,
+        val connId: Int,
+        val dir: Dir,
+        val tag: String,
+        val detail: String
+    ) {
+        fun shortDisplayLine(): String = "c$connId ${dir.name} [$tag] $detail"
+    }
+
     private const val MAX_TS_CAPTURE_BYTES = 2 * 1024 * 1024 // 2 MB per TS connection
     private const val MAX_QUEUE_CAPACITY = 10_000
+    private const val MAX_RING_EVENTS = 2_000
 
     private val queue = LinkedBlockingQueue<String>(MAX_QUEUE_CAPACITY)
+    private val ringLock = Any()
+    private val ring = ArrayDeque<TimelineEvent>(MAX_RING_EVENTS)
     private val started = AtomicBoolean(false)
     private val connSeq = AtomicInteger(0)
     private val eventCount = AtomicLong(0)
@@ -50,8 +66,11 @@ object SessionTimeline {
     @Volatile var activeButton: String = "IDLE"
     @Volatile private var monoOriginMs: Long = 0L
 
-    /** Optional hook invoked on the caller thread for live UI mirroring. */
+    /** Optional hook invoked on the caller thread for raw line UI mirroring. */
     @Volatile var onEventForUi: ((String) -> Unit)? = null
+
+    /** Optional structured hook for selective live console mirroring (wire/heal events). */
+    @Volatile var onTimelineEventForUi: ((TimelineEvent) -> Unit)? = null
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -65,6 +84,20 @@ object SessionTimeline {
     }
 
     fun nextConnId(): Int = connSeq.incrementAndGet()
+
+    fun currentSeq(): Long = eventCount.get()
+
+    /** Returns all buffered events with sequence strictly greater than [afterSeq] and <= [endSeq]. */
+    fun sliceSince(afterSeq: Long, endSeq: Long = Long.MAX_VALUE): List<TimelineEvent> = synchronized(ringLock) {
+        if (ring.isEmpty()) return emptyList()
+        ring.filter { it.seq > afterSeq && it.seq <= endSeq }
+    }
+
+    fun recentEvents(limit: Int = 200): List<TimelineEvent> = synchronized(ringLock) {
+        if (ring.isEmpty() || limit <= 0) return emptyList()
+        val drop = (ring.size - limit).coerceAtLeast(0)
+        if (drop == 0) ring.toList() else ring.drop(drop)
+    }
 
     fun setButton(label: String) {
         activeButton = label
@@ -89,12 +122,18 @@ object SessionTimeline {
         val mono = monotonicMs() - monoOriginMs
         val wall = synchronized(wallFmt) { wallFmt.format(Date()) }
         val cleanDetail = detail.replace('\n', ' ').replace('\r', ' ')
+        val seq = eventCount.incrementAndGet()
+        val evt = TimelineEvent(seq, mono, wall, connId, dir, tag, cleanDetail)
+        synchronized(ringLock) {
+            if (ring.size >= MAX_RING_EVENTS) ring.removeFirst()
+            ring.addLast(evt)
+        }
         val line = "$mono | $wall | $sessionId | $activeButton | c$connId | ${dir.name} | $tag | $cleanDetail"
-        eventCount.incrementAndGet()
         if (started.get() && !queue.offer(line)) {
             droppedEvents.incrementAndGet()
         }
         onEventForUi?.let { cb -> runCatching { cb(line) } }
+        onTimelineEventForUi?.let { cb -> runCatching { cb(evt) } }
     }
 
     /** Formats a throwable with thread name, class, message, stack trace, and causes. */

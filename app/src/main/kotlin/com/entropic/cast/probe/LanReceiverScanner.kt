@@ -23,13 +23,16 @@ data class LanReceiver(
     val services: Set<String>,
     val ssdpLocation: String = "",
     val detail: String = "",
-    val ports: Set<Int> = emptySet()
+    val ports: Set<Int> = emptySet(),
+    val airPlayPort: Int = 0,
+    val txtAttributes: Map<String, String> = emptyMap()
 )
 
 /**
- * Discovers existing casting receivers on the currently connected WLAN
- * (Samsung TVs, Mi Box / Android TV, Fire TV, DLNA renderers, AirPlay, EntropicSink)
- * using SSDP M-SEARCH + Android NsdManager (mDNS).
+ * Discovers casting and control receivers on the currently connected WLAN
+ * using SSDP M-SEARCH + Android NsdManager + raw mDNS fallback across
+ * AirPlay, Google Cast, MS-MICE (_display), Android TV Remote v2, VizioCast,
+ * DLNA/UPnP, DIAL, and EntropicSink.
  */
 class LanReceiverScanner(
     private val context: Context,
@@ -44,7 +47,7 @@ class LanReceiverScanner(
     @Volatile private var activeStopper: Thread? = null
     @Volatile private var activeNsdCleanup: (() -> Unit)? = null
 
-    fun scan(timeoutMs: Long = 3500L, onResult: (List<LanReceiver>, String) -> Unit) {
+    fun scan(timeoutMs: Long = 3200L, onResult: (List<LanReceiver>, String) -> Unit) {
         if (!scanning.compareAndSet(false, true)) {
             onResult(emptyList(), "LAN scan already running")
             return
@@ -55,7 +58,7 @@ class LanReceiverScanner(
                 val found = ConcurrentHashMap<String, MutableReceiver>()
                 try {
                     val nsdDone = runNsdDiscovery(found, timeoutMs, myGen)
-                    val ssdp = NetworkDiscovery.discoverSsdp(wifiManager, timeoutMs = 2600, onLog = onLog)
+                    val ssdp = NetworkDiscovery.discoverSsdp(wifiManager, timeoutMs = 2200, onLog = onLog)
                     for (dev in ssdp) {
                         if (scanGen.get() != myGen) return@execute
                         val ip = dev.sourceIp.trim()
@@ -81,12 +84,40 @@ class LanReceiverScanner(
                                 entry.services += "DLNA"
                             dev.st.contains("dial-multiscreen", true) ->
                                 entry.services += "DIAL"
+                            dev.st.contains("roku:ecp", true) ->
+                                entry.services += "Roku"
+                            dev.st.contains("webos-second-screen", true) ->
+                                entry.services += "webOS"
+                            dev.st.contains("samsung.com", true) ->
+                                entry.services += "Tizen"
                             entry.services.isEmpty() ->
                                 entry.services += "UPnP"
                         }
                         if (entry.detail.isBlank() && dev.server.isNotBlank()) entry.detail = dev.server.take(48)
                     }
-                    nsdDone.await(1500L, TimeUnit.MILLISECONDS)
+                    // Raw mDNS pass ensures TXT records and ports survive even if NsdManager throttles
+                    val rawMdns = NetworkDiscovery.discoverMdnsServices(wifiManager, timeoutMs = 1500, onLog = onLog)
+                    for (rec in rawMdns) {
+                        if (scanGen.get() != myGen) return@execute
+                        val ip = rec.hostIp.trim()
+                        if (ip.isEmpty()) continue
+                        val entry = found.getOrPut(ip) { MutableReceiver(ip) }
+                        val label = serviceLabelForType(rec.serviceType)
+                        entry.services += label
+                        if (rec.port > 0) {
+                            entry.ports += rec.port
+                            if (rec.serviceType == "_airplay._tcp" && entry.airPlayPort == 0) {
+                                entry.airPlayPort = rec.port
+                            }
+                        }
+                        if (rec.txt.isNotEmpty()) entry.txt.putAll(rec.txt)
+                        val candidateName = rec.txt["fn"]?.takeIf { it.isNotBlank() }
+                            ?: rec.instanceName.substringAfter('@').takeIf { it.isNotBlank() }
+                        if (!candidateName.isNullOrBlank() && entry.name.isBlank()) {
+                            entry.name = candidateName
+                        }
+                    }
+                    nsdDone.await(1200L, TimeUnit.MILLISECONDS)
                     if (scanGen.get() != myGen) return@execute
                     val list = found.values
                         .map { it.toImmutable() }
@@ -133,6 +164,9 @@ class LanReceiverScanner(
         val serviceTypes = listOf(
             "_googlecast._tcp." to "Cast",
             "_airplay._tcp." to "AirPlay",
+            "_display._tcp." to "MS-MICE",
+            "_androidtvremote2._tcp." to "AndroidTV",
+            "_viziocast._tcp." to "Vizio",
             "_entropicsink._tcp." to "EntropicSink"
         )
         val listeners = ArrayList<NsdManager.DiscoveryListener>()
@@ -171,9 +205,21 @@ class LanReceiverScanner(
                                 if (ipv4.isNotEmpty()) {
                                     val entry = found.getOrPut(ipv4) { MutableReceiver(ipv4) }
                                     entry.services += label
-                                    if (info.port > 0) entry.ports += info.port
-                                    val svcName = info.serviceName.orEmpty().trim()
-                                    if (svcName.isNotBlank() && (entry.name.isBlank() || label == "Cast" || label == "EntropicSink")) {
+                                    if (info.port > 0) {
+                                        entry.ports += info.port
+                                        if (label == "AirPlay" && entry.airPlayPort == 0) {
+                                            entry.airPlayPort = info.port
+                                        }
+                                    }
+                                    runCatching {
+                                        for ((k, rawVal) in info.attributes) {
+                                            val v = rawVal?.let { String(it, Charsets.UTF_8) } ?: "true"
+                                            entry.txt[k] = v
+                                        }
+                                    }
+                                    val svcName = entry.txt["fn"]?.takeIf { it.isNotBlank() }
+                                        ?: info.serviceName.orEmpty().trim()
+                                    if (svcName.isNotBlank() && (entry.name.isBlank() || label == "Cast" || label == "AndroidTV")) {
                                         entry.name = svcName
                                     }
                                     if (entry.detail.isBlank()) entry.detail = "${info.serviceType} :${info.port}"
@@ -242,6 +288,17 @@ class LanReceiverScanner(
         return done
     }
 
+    private fun serviceLabelForType(type: String): String = when (type) {
+        "_googlecast._tcp" -> "Cast"
+        "_airplay._tcp" -> "AirPlay"
+        "_raop._tcp" -> "RAOP"
+        "_display._tcp" -> "MS-MICE"
+        "_androidtvremote2._tcp" -> "AndroidTV"
+        "_viziocast._tcp" -> "Vizio"
+        "_entropicsink._tcp" -> "EntropicSink"
+        else -> type
+    }
+
     private fun fetchFriendlyName(urlStr: String): String {
         var conn: HttpURLConnection? = null
         return try {
@@ -262,8 +319,7 @@ class LanReceiverScanner(
                 }
                 sb.toString()
             }.orEmpty()
-            FRIENDLY_NAME_RX.find(body)?.groupValues?.get(1)?.trim()
-                ?: MODEL_NAME_RX.find(body)?.groupValues?.get(1)?.trim().orEmpty()
+            FRIENDLY_NAME_RX.find(body)?.groupValues?.get(1)?.trim().orEmpty()
         } catch (_: Throwable) {
             ""
         } finally {
@@ -271,30 +327,32 @@ class LanReceiverScanner(
         }
     }
 
-    private fun log(level: ProbeLevel, tag: String, msg: String) {
-        onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, msg))
+    private fun log(level: ProbeLevel, tag: String, message: String) {
+        onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
     }
 
-    private class MutableReceiver(
-        val hostIp: String,
-        @Volatile var name: String = "",
-        val services: MutableSet<String> = ConcurrentHashMap.newKeySet(),
-        @Volatile var ssdpLocation: String = "",
-        @Volatile var detail: String = "",
-        val ports: MutableSet<Int> = ConcurrentHashMap.newKeySet()
-    ) {
-        fun toImmutable() = LanReceiver(
+    private class MutableReceiver(val hostIp: String) {
+        @Volatile var name: String = ""
+        val services = ConcurrentHashMap.newKeySet<String>()
+        val ports = ConcurrentHashMap.newKeySet<Int>()
+        val txt = ConcurrentHashMap<String, String>()
+        @Volatile var ssdpLocation: String = ""
+        @Volatile var detail: String = ""
+        @Volatile var airPlayPort: Int = 0
+
+        fun toImmutable(): LanReceiver = LanReceiver(
             hostIp = hostIp,
             name = name.ifBlank { hostIp },
             services = services.toSortedSet(),
             ssdpLocation = ssdpLocation,
             detail = detail,
-            ports = ports.toSortedSet()
+            ports = ports.toSortedSet(),
+            airPlayPort = airPlayPort,
+            txtAttributes = txt.toMap()
         )
     }
 
     companion object {
         private val FRIENDLY_NAME_RX = Regex("<friendlyName>([^<]+)</friendlyName>", RegexOption.IGNORE_CASE)
-        private val MODEL_NAME_RX = Regex("<modelName>([^<]+)</modelName>", RegexOption.IGNORE_CASE)
     }
 }

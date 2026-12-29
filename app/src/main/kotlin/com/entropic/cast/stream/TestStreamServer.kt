@@ -4,6 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import com.entropic.cast.capture.ScreenCaptureHub
+import com.entropic.cast.conduit.CastPipelineIR
+import com.entropic.cast.conduit.RangePolicy
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
@@ -23,10 +26,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Slim HTTP server facade for EntropicCast (Spec v5 D7 split):
- * - HLS live segmenting lives in [HlsStreamProducer].
- * - DLNA/UPnP AVTransport control lives in [DlnaControl].
- * - Finalized MPEG-TS streaming lives in [TsStreamRunner] + [MuxProfile].
+ * Local HTTP stream server serving live screen-capture & test-pattern streams
+ * for HLS (/live.m3u8), Legacy Sized MPEG-TS (/stream.ts), and Endless Live MPEG-TS (/live.ts).
  */
 class TestStreamServer(
     private val context: Context,
@@ -41,10 +42,13 @@ class TestStreamServer(
     private val serverGen = AtomicLong(0)
     private val running = AtomicBoolean(false)
     private val tsEncoderBusy = AtomicBoolean(false)
+    private val clientFetchCount = AtomicLong(0L)
     private val activeClientSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var bindLatch: CountDownLatch? = null
+    @Volatile private var activePipelineIr: CastPipelineIR? = null
+    @Volatile private var activeCaptureHub: ScreenCaptureHub? = null
     @Volatile var localPort: Int = 8088
         private set
 
@@ -59,9 +63,10 @@ class TestStreamServer(
     private val dlna = DlnaControl(
         executor = executor,
         isServerRunning = { running.get() },
-        ensureServerRunning = {
-            if (!running.get()) {
-                startServer(localPort)
+        ensureServerRunning = { desiredPort ->
+            if (!running.get() || localPort != desiredPort) {
+                if (running.get() && localPort != desiredPort) stopServer()
+                startServer(desiredPort)
             }
             val latch = bindLatch
             if (latch != null) {
@@ -70,6 +75,7 @@ class TestStreamServer(
         },
         getLocalPort = { localPort },
         getLocalIpForTarget = { target -> getLocalIpAddressForTarget(target) },
+        getClientFetchCount = { clientFetchCount.get() },
         hls = hls,
         onLog = onLog
     )
@@ -80,7 +86,7 @@ class TestStreamServer(
         val myGen: Long
         val myLatch: CountDownLatch
         synchronized(lifecycleLock) {
-            if (running.get()) return getLocalIpAddress()
+            if (running.get() && localPort == port) return getLocalIpAddress()
             running.set(true)
             myGen = serverGen.incrementAndGet()
             myLatch = CountDownLatch(1)
@@ -147,6 +153,8 @@ class TestStreamServer(
     fun stopServer() {
         hls.stop()
         dlna.stopMonitoring()
+        activePipelineIr = null
+        activeCaptureHub = null
         val ss: ServerSocket?
         val wasRunning: Boolean
         synchronized(lifecycleLock) {
@@ -174,13 +182,27 @@ class TestStreamServer(
     fun sendDlnaStop(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) =
         dlna.sendDlnaStop(targetHost, targetPort, controlUrlOverride)
 
+    fun pushPipelineCast(
+        ir: CastPipelineIR,
+        captureHub: ScreenCaptureHub?,
+        onDone: (Boolean, String) -> Unit
+    ) {
+        activePipelineIr = ir
+        activeCaptureHub = captureHub
+        dlna.pushPipelineCast(ir, captureHub, onDone)
+    }
+
     fun pushDlnaTestCast(
         targetHost: String,
         targetPort: Int = 60099,
         mode: String = "hls",
         controlUrlOverride: String? = null,
         onDone: (Boolean, String) -> Unit
-    ) = dlna.pushDlnaTestCast(targetHost, targetPort, mode, controlUrlOverride, onDone)
+    ) {
+        activePipelineIr = null
+        activeCaptureHub = null
+        dlna.pushDlnaTestCast(targetHost, targetPort, mode, controlUrlOverride, onDone)
+    }
 
     private fun handleClient(client: Socket) {
         val connId = SessionTimeline.nextConnId()
@@ -198,6 +220,7 @@ class TestStreamServer(
                 val rawTarget = parts.getOrNull(1).orEmpty()
                 val path = rawTarget.substringBefore('?')
                 val isHead = method == "HEAD"
+                clientFetchCount.incrementAndGet()
                 log(ProbeLevel.OK, "HTTP_SRV", "Client $remote:$srcPort requested: $reqLine")
                 var rangeStart = -1L
                 val headers = StringBuilder()
@@ -218,13 +241,21 @@ class TestStreamServer(
                     out.flush()
                     return
                 }
+                val ir = activePipelineIr
+                val capHub = activeCaptureHub
                 when {
                     path == "/live.m3u8" -> hls.servePlaylist(out, connId, isHead)
                     path.startsWith("/segment_") -> hls.serveSegment(path, out, isHead, connId)
-                    path == MuxProfile.MPEG_TS.streamPath -> {
-                        if (rangeStart > 0L) {
+                    path == MuxProfile.MPEG_TS.streamPath || path == MuxProfile.MPEG_TS_LIVE.streamPath -> {
+                        val profile = when {
+                            ir?.pack?.muxProfile != null && ir.pack.streamPath == path -> ir.pack.muxProfile
+                            path == MuxProfile.MPEG_TS_LIVE.streamPath -> MuxProfile.MPEG_TS_LIVE
+                            else -> MuxProfile.MPEG_TS
+                        }
+                        val rangePolicy = ir?.send?.rangePolicy ?: RangePolicy.REJECT_NONZERO_416
+                        if (rangeStart > 0L && rangePolicy == RangePolicy.REJECT_NONZERO_416) {
                             log(ProbeLevel.INFO, "MPEG_TS", "Rejected tail/seek Range bytes=$rangeStart- from $remote:$srcPort with 416 (live non-seekable stream)")
-                            val contentRange = MuxProfile.MPEG_TS.declaredContentLengthBytes
+                            val contentRange = profile.declaredContentLengthBytes
                                 ?.let { "Content-Range: bytes */$it\r\n" }.orEmpty()
                             val resp = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
                                 "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
@@ -232,12 +263,13 @@ class TestStreamServer(
                                 contentRange +
                                 "Content-Length: 0\r\n" +
                                 "Connection: close\r\n\r\n"
+                            SessionTimeline.tx("HTTP_RESP", "416 Range Not Satisfiable rangeStart=$rangeStart path=$path remote=$remote:$srcPort", connId)
                             out.write(resp.toByteArray(Charsets.US_ASCII))
                             out.flush()
                             return
                         }
                         if (!isHead && !tsEncoderBusy.compareAndSet(false, true)) {
-                            log(ProbeLevel.WARN, "MPEG_TS", "Rejecting concurrent /stream.ts request from $remote:$srcPort (encoder busy)")
+                            log(ProbeLevel.WARN, "MPEG_TS", "Rejecting concurrent $path request from $remote:$srcPort (encoder busy)")
                             out.write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 2\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                             out.flush()
                             return
@@ -245,10 +277,17 @@ class TestStreamServer(
                         if (!isHead) activeClientSockets.add(sock)
                         try {
                             TsStreamRunner.serve(
-                                sock, out, isHead, "$remote:$srcPort", connId, MuxProfile.MPEG_TS,
+                                sock = sock,
+                                out = out,
+                                isHeadOnly = isHead,
+                                remote = "$remote:$srcPort",
+                                connId = connId,
+                                profile = profile,
                                 isServerRunning = { running.get() },
                                 drawPattern = { c, w, h, seq, p -> hls.drawLiveTestPattern(c, w, h, seq, p) },
-                                onLog = onLog
+                                onLog = onLog,
+                                videoPlan = ir?.video,
+                                captureHub = capHub
                             )
                         } finally {
                             if (!isHead) {
@@ -295,7 +334,7 @@ class TestStreamServer(
     }
 
     private fun serveIndexPage(out: OutputStream, isHeadOnly: Boolean) {
-        val html = "<html><body><h2>EntropicCast Stream Server</h2><p><a href='/live.m3u8'>HLS Playlist</a></p></body></html>"
+        val html = "<html><body><h2>EntropicCast Stream Server</h2><p><a href='/live.m3u8'>HLS Playlist</a> · <a href='/live.ts'>Live TS</a></p></body></html>"
         val bytes = html.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
@@ -323,7 +362,6 @@ class TestStreamServer(
         ""
     }.getOrDefault("")
 
-    /** Prefer a local IPv4 sharing the target's subnet (falls back to /24 for P2P /32 or unknown). */
     internal fun getLocalIpAddressForTarget(targetHost: String): String = runCatching {
         val target = InetAddress.getByName(targetHost).address
         if (target.size != 4) return@runCatching getLocalIpAddress()
@@ -344,17 +382,14 @@ class TestStreamServer(
         fallback ?: ""
     }.getOrDefault("")
 
-    /** True when two 4-byte addresses share the first [prefix] bits. */
     internal fun sameSubnet(a: ByteArray, b: ByteArray, prefix: Int): Boolean {
         if (a.size != 4 || b.size != 4 || prefix !in 1..32) return false
         val full = prefix / 8
         for (i in 0 until full) if (a[i] != b[i]) return false
         val rem = prefix % 8
-        if (rem > 0) {
-            val mask = (-1 shl (8 - rem)) and 0xFF
-            if ((a[full].toInt() and mask) != (b[full].toInt() and mask)) return false
-        }
-        return true
+        if (rem == 0) return true
+        val mask = (0xFF shl (8 - rem)) and 0xFF
+        return (a[full].toInt() and mask) == (b[full].toInt() and mask)
     }
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
@@ -363,6 +398,6 @@ class TestStreamServer(
 
     companion object {
         private val WHITESPACE_RX = Regex("\\s+")
-        private val RANGE_START_RX = Regex("bytes\\s*=\\s*(\\d+)-", RegexOption.IGNORE_CASE)
+        private val RANGE_START_RX = Regex("bytes\\s*=\\s*(\\d+)\\s*-", RegexOption.IGNORE_CASE)
     }
 }

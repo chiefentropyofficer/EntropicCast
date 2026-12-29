@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.os.SystemClock
 import android.view.Surface
 import com.entropic.cast.capture.ScreenCaptureEngine
+import com.entropic.cast.capture.ScreenCaptureHub
 import com.entropic.cast.capture.ScreenCapturePermission
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
@@ -25,7 +26,8 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Real-time AirPlay UDP / Classic TCP 7100 Video Streamer (AirPlay mirroring packet format).
  * TCP 7100 writes run on a dedicated [AirPlayMirrorWriter] thread with bounded drop-to-IDR (D5),
- * reusable packet slabs from [SessionBufferPool] (D6), and parameterized [AirPlayVideoProfile] (D8).
+ * reusable packet slabs from [SessionBufferPool] (D6), parameterized [AirPlayVideoProfile] (D8),
+ * and optional shared [ScreenCaptureHub] for zero-reprompt candidate switching.
  */
 class AirPlayUdpStreamer(
     private val context: Context,
@@ -52,8 +54,11 @@ class AirPlayUdpStreamer(
         val port: Int,
         val mirror: ClassicMirrorClient.MirrorLink?,
         val capture: ScreenCapturePermission?,
+        val captureHub: ScreenCaptureHub?,
         val useQ3232: Boolean,
         val profile: AirPlayVideoProfile,
+        val heartbeatMs: Long,
+        val queueDepth: Int,
         val onCloseTransport: (() -> Unit)?,
         val onStopped: ((reason: String) -> Unit)?,
         val stopFlag: AtomicBoolean = AtomicBoolean(false),
@@ -77,7 +82,10 @@ class AirPlayUdpStreamer(
         useQ3232Override: Boolean? = null,
         videoProfileOverride: AirPlayVideoProfile? = null,
         onCloseTransport: (() -> Unit)? = null,
-        onStopped: ((reason: String) -> Unit)? = null
+        onStopped: ((reason: String) -> Unit)? = null,
+        captureHub: ScreenCaptureHub? = null,
+        heartbeatMs: Long = 1000L,
+        queueDepth: Int = 2
     ) {
         val run: StreamRun
         synchronized(startLock) {
@@ -92,8 +100,11 @@ class AirPlayUdpStreamer(
                 port = port,
                 mirror = mirror,
                 capture = capture,
+                captureHub = captureHub,
                 useQ3232 = useQ3232Override ?: useQ3232Timestamps,
                 profile = videoProfileOverride ?: videoProfile,
+                heartbeatMs = heartbeatMs.coerceIn(500L, 5000L),
+                queueDepth = queueDepth.coerceIn(1, 6),
                 onCloseTransport = onCloseTransport,
                 onStopped = onStopped
             )
@@ -137,7 +148,9 @@ class AirPlayUdpStreamer(
         val mirror = run.mirror
         val connId = mirror?.connId ?: 0
         val capturePerm = run.capture
-        val useRealScreen = mirror != null && capturePerm != null
+        val captureHub = run.captureHub
+        val useHubScreen = mirror != null && captureHub?.isActive() == true
+        val useRealScreen = useHubScreen || (mirror != null && capturePerm != null)
         val profile = run.profile
         val tsMode = if (run.useQ3232) "q3232" else "bootUs"
 
@@ -152,6 +165,7 @@ class AirPlayUdpStreamer(
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
         var captureEngine: ScreenCaptureEngine? = null
+        var attachedToHub = false
         var writer: AirPlayMirrorWriter? = null
         var targetAddr: InetAddress? = null
         val pool = SessionBufferPool()
@@ -227,7 +241,8 @@ class AirPlayUdpStreamer(
                         stopReason.compareAndSet("user_stop", "write_error:${t.javaClass.simpleName}:${t.message}")
                         SessionTimeline.err("AIRPLAY_STREAM", "Streaming write error ($host:$port)", t, connId)
                         log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Streaming write error ($host:$port): ${t.message}")
-                    }
+                    },
+                    maxPendingVideo = run.queueDepth
                 )
                 writer = w
                 w.start()
@@ -268,7 +283,20 @@ class AirPlayUdpStreamer(
             inputSurface = codec.createInputSurface()
             codec.start()
 
-            if (useRealScreen && capturePerm != null) {
+            if (useHubScreen && captureHub != null && inputSurface != null) {
+                val ok = captureHub.attachOutputSurface(inputSurface, width, height, connId) {
+                    if (!run.stopFlag.get()) {
+                        stopReason.compareAndSet("user_stop", "capture_revoked")
+                        run.stopFlag.set(true)
+                    }
+                }
+                attachedToHub = ok
+                if (!ok) {
+                    stopReason.compareAndSet("user_stop", "capture_hub_attach_failed")
+                    log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Shared screen capture attach failed")
+                    return
+                }
+            } else if (useRealScreen && capturePerm != null) {
                 val dpi = context.resources.displayMetrics.densityDpi.coerceAtLeast(160)
                 val engine = ScreenCaptureEngine(context)
                 captureEngine = engine
@@ -306,7 +334,7 @@ class AirPlayUdpStreamer(
 
             fun emitHeartbeatAndStatsIfDue() {
                 val beatNowMs = SystemClock.elapsedRealtime()
-                if (beatNowMs - lastHeartbeatMs >= 1000L) {
+                if (beatNowMs - lastHeartbeatMs >= run.heartbeatMs) {
                     lastHeartbeatMs = beatNowMs
                     sendCopyPacket(ByteArray(0), AirPlayPacketFramer.PAYLOAD_TYPE_HEARTBEAT, beatNowMs * 1000L)
                 }
@@ -481,6 +509,9 @@ class AirPlayUdpStreamer(
             log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Streaming error ($host:$port): ${t.message}")
         } finally {
             run.stopFlag.set(true)
+            if (attachedToHub) {
+                runCatching { captureHub?.detachOutputSurface(inputSurface, connId) }
+            }
             runCatching { captureEngine?.stop(connId) }
             runCatching { codec?.stop() }
             runCatching { codec?.release() }

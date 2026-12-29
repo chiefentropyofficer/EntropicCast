@@ -150,11 +150,47 @@ data class CompiledCastAdapter(
 
     fun laneKey(): String = compiledParams["lane"].orEmpty()
 
+    fun diversityGroupKey(): String {
+        val packId = recipes[CastSlot.PACK]?.id.orEmpty()
+        val talkId = recipes[CastSlot.TALK]?.id.orEmpty()
+        return when {
+            laneKey() == "airplay" -> "airplay_classic"
+            packId == "PACK_MPEGTS_LIVE_ENDLESS" -> "dlna_ts_live"
+            packId == "PACK_MPEGTS_SIZED_1H" -> "dlna_ts_sized"
+            packId == "PACK_HLS_FAST_1S" -> "dlna_hls_fast"
+            packId == "PACK_HLS_CUSHION_2S" -> "dlna_hls_cushion"
+            else -> "$talkId:$packId"
+        }
+    }
+
+    fun displayTitle(): String {
+        val pack = recipes[CastSlot.PACK]
+        return when (diversityGroupKey()) {
+            "airplay_classic" -> {
+                val vid = recipes[CastSlot.VIDEO]?.videoProfile?.label ?: recipes[CastSlot.VIDEO]?.title.orEmpty()
+                val ts = compiledParams["tsMode"]?.takeIf { it != "bootUs" }?.let { " ($it)" }.orEmpty()
+                "AirPlay Mirror · $vid$ts"
+            }
+            "dlna_ts_live" -> "DLNA Live MPEG-TS (Endless)"
+            "dlna_ts_sized" -> "DLNA Sized MPEG-TS (Legacy 1h)"
+            "dlna_hls_fast" -> "DLNA Live HLS (Fast 1s)"
+            "dlna_hls_cushion" -> "DLNA Live HLS (Cushioned 2s)"
+            else -> pack?.title ?: shortLabel()
+        }
+    }
+
+    fun displaySubtitle(): String {
+        val vid = recipes[CastSlot.VIDEO]?.title.orEmpty()
+        val send = recipes[CastSlot.SEND]?.title.orEmpty()
+        return "${latencyClass.label} · $vid · $send"
+    }
+
     fun shortLabel(): String {
         val talk = recipes[CastSlot.TALK]?.id.orEmpty()
         val video = recipes[CastSlot.VIDEO]?.videoProfile?.label ?: recipes[CastSlot.VIDEO]?.title.orEmpty()
+        val pack = recipes[CastSlot.PACK]?.title.orEmpty()
         val ts = compiledParams["tsMode"]?.let { " · $it" }.orEmpty()
-        return "${latencyClass.label}: $video$ts (${scorecard.percentage}%) [$talk]"
+        return "${latencyClass.label}: $video$ts · $pack (${scorecard.percentage}%) [$talk]"
     }
 
     fun toResolved(vec: SinkVector, source: String, sightGatePassed: Boolean): ResolvedCastAdapter =

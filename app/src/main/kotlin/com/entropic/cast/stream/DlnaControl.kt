@@ -1,5 +1,9 @@
 package com.entropic.cast.stream
 
+import com.entropic.cast.capture.ScreenCaptureHub
+import com.entropic.cast.conduit.CastPipelineIR
+import com.entropic.cast.conduit.DidlMode
+import com.entropic.cast.conduit.PackContainer
 import com.entropic.cast.diag.DlnaMonitor
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
@@ -7,15 +11,15 @@ import com.entropic.cast.model.ProbeLogEntry
 import java.util.concurrent.ExecutorService
 
 /**
- * DLNA/UPnP AVTransport cast controller (SetAVTransportURI, Play, Stop, DIDL metadata).
- * Extracted from TestStreamServer (Spec v5 D7) for modularity and readability (aiming for ~500 lines as a guideline, not a hard limit).
+ * DLNA/UPnP AVTransport controller driven by [CastPipelineIR] (with legacy pushDlnaTestCast preserved for Debug/Audit).
  */
 class DlnaControl(
     private val executor: ExecutorService,
     private val isServerRunning: () -> Boolean,
-    private val ensureServerRunning: () -> Unit,
+    private val ensureServerRunning: (Int) -> Unit,
     private val getLocalPort: () -> Int,
     private val getLocalIpForTarget: (String) -> String,
+    private val getClientFetchCount: () -> Long,
     private val hls: HlsStreamProducer,
     private val onLog: (ProbeLogEntry) -> Unit
 ) {
@@ -46,6 +50,186 @@ class DlnaControl(
         }, "dlna-stop-soap").apply { isDaemon = true; start() }
     }
 
+    /** Executes a compiled 7-slot [CastPipelineIR] over UPnP AVTransport. */
+    fun pushPipelineCast(
+        ir: CastPipelineIR,
+        captureHub: ScreenCaptureHub?,
+        onDone: (Boolean, String) -> Unit
+    ) {
+        val targetHost = ir.link.targetHost
+        val myGen = dlnaGen.incrementAndGet()
+        val isMine = { dlnaGen.get() == myGen && isServerRunning() }
+        runCatching {
+            executor.execute {
+                val connId = SessionTimeline.nextConnId()
+                if (dlnaGen.get() != myGen) {
+                    onDone(false, "Superseded by newer DLNA session")
+                    return@execute
+                }
+                val phoneIp = getLocalIpForTarget(targetHost)
+                if (phoneIp.isBlank()) {
+                    log(ProbeLevel.FAIL, "DLNA_CAST", "Could not determine local phone IP on Wi-Fi link")
+                    onDone(false, "No local IP")
+                    return@execute
+                }
+                log(ProbeLevel.INFO, "DLNA_CAST", "URL host $phoneIp picked for target $targetHost (httpPort=${ir.send.httpPort})")
+                ensureServerRunning(ir.send.httpPort)
+                if (!isMine()) {
+                    onDone(false, "Stream server failed to start or superseded")
+                    return@execute
+                }
+                if (ir.pack.container == PackContainer.HLS_LIVE) {
+                    hls.ensureStarted(
+                        videoPlan = ir.video,
+                        segmentDurationSec = ir.pack.hlsSegmentSec,
+                        startSegments = ir.pack.hlsStartSegments,
+                        captureHub = captureHub
+                    )
+                    hls.waitForLiveStartWindow()
+                    if (!isMine()) {
+                        onDone(false, "Cast stopped during HLS warm-up")
+                        return@execute
+                    }
+                }
+
+                val path = ir.pack.streamPath
+                val mime = ir.pack.mimeType
+                val mux = ir.pack.muxProfile
+                val protocolInfo = when {
+                    mux != null -> mux.didlProtocolInfo()
+                    ir.pack.didlMode == DidlMode.LIVE_NO_PN ->
+                        "http-get:*:$mime:DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+                    else ->
+                        "http-get:*:$mime:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000"
+                }
+                val resExtraAttrs = if (ir.pack.didlMode == DidlMode.WITH_PN_SIZED) {
+                    mux?.didlResSizeAndDurationAttrs().orEmpty()
+                } else {
+                    ""
+                }
+                val port = getLocalPort()
+                val streamUrl = "http://$phoneIp:$port$path"
+                val ctrlUrl = ir.talk.avTransportControlUrl.takeIf { it.isNotBlank() }
+                    ?: "http://$targetHost:60099/AVTransport/control"
+
+                val didl = if (ir.pack.didlMode == DidlMode.EMPTY_METADATA) {
+                    ""
+                } else {
+                    """&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="entropic_1" parentID="0" restricted="1"&gt;&lt;dc:title&gt;EntropicCast Live&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;&lt;res protocolInfo="$protocolInfo"$resExtraAttrs&gt;$streamUrl&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"""
+                }
+
+                if (ir.talk.stopBeforeSetUri) {
+                    dlnaMonitor.postSoapLogged(
+                        ctrlUrl,
+                        "urn:schemas-upnp-org:service:AVTransport:1#Stop",
+                        STOP_SOAP,
+                        "PreStop",
+                        connId
+                    )
+                    runCatching { Thread.sleep(ir.talk.settleDelayMs) }
+                    if (!isMine()) {
+                        onDone(false, "Cast stopped during pre-stop settle")
+                        return@execute
+                    }
+                }
+
+                val fetchesBefore = getClientFetchCount()
+                log(ProbeLevel.STEP, "DLNA_CAST", "Pipeline IR [${ir.irHash}] -> $ctrlUrl ($streamUrl, didl=${ir.pack.didlMode.name})")
+                val setUriSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>$streamUrl</CurrentURI><CurrentURIMetaData>$didl</CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>"""
+                var reply = dlnaMonitor.postSoapLogged(
+                    ctrlUrl,
+                    "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI",
+                    setUriSoap,
+                    "SetAVTransportURI",
+                    connId
+                )
+                var uriAttempt = 1
+                while (!reply.ok && uriAttempt < 2) {
+                    if (!isMine()) {
+                        onDone(false, "SetAVTransportURI aborted - superseded")
+                        return@execute
+                    }
+                    log(ProbeLevel.WARN, "SOAP", "SetAVTransportURI failed (err=${reply.errorCode ?: reply.status}) - retrying once in 2s")
+                    runCatching { Thread.sleep(2000) }
+                    if (!isMine()) {
+                        onDone(false, "SetAVTransportURI aborted")
+                        return@execute
+                    }
+                    reply = dlnaMonitor.postSoapLogged(
+                        ctrlUrl,
+                        "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI",
+                        setUriSoap,
+                        "SetAVTransportURI",
+                        connId
+                    )
+                    uriAttempt++
+                }
+                if (!reply.ok) {
+                    onDone(false, "SetAVTransportURI rejected (HTTP ${reply.status}, err=${reply.errorCode ?: "none"})")
+                    return@execute
+                }
+                runCatching { Thread.sleep(ir.talk.settleDelayMs) }
+                if (!isMine()) {
+                    onDone(false, "Play aborted - cast stopped")
+                    return@execute
+                }
+                val playSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><Speed>1</Speed></u:Play></s:Body></s:Envelope>"""
+                val playReply = dlnaMonitor.postSoapLogged(
+                    ctrlUrl,
+                    "urn:schemas-upnp-org:service:AVTransport:1#Play",
+                    playSoap,
+                    "Play",
+                    connId
+                )
+                if (playReply.ok && isMine()) {
+                    dlnaMonitor.startMonitoring(
+                        targetHost = targetHost,
+                        targetPort = 60099,
+                        localIp = phoneIp,
+                        connId = connId,
+                        controlUrlOverride = ctrlUrl,
+                        connectionManagerUrlOverride = ir.talk.connectionManagerControlUrl.takeIf { it.isNotBlank() },
+                        eventSubUrlOverride = ir.talk.avTransportEventSubUrl.takeIf { it.isNotBlank() },
+                        pollIntervalMs = ir.sustain.avTransportPollMs,
+                        enableGenaSubscribe = ir.sustain.useGenaSubscribe
+                    )
+                    scheduleNoFetchWatchdog(myGen, fetchesBefore, streamUrl, ir.sustain.noFetchTimeoutMs, connId)
+                }
+                onDone(
+                    playReply.ok,
+                    if (playReply.ok) "DLNA Cast active (${ir.pack.container.name})" else "Play rejected (HTTP ${playReply.status}, err=${playReply.errorCode ?: "none"})"
+                )
+            }
+        }.onFailure { t ->
+            onDone(false, "DLNA executor unavailable: ${t.message}")
+        }
+    }
+
+    private fun scheduleNoFetchWatchdog(
+        myGen: Long,
+        fetchesBefore: Long,
+        streamUrl: String,
+        timeoutMs: Long,
+        connId: Int
+    ) {
+        val wait = timeoutMs.coerceIn(4_000L, 20_000L)
+        runCatching {
+            executor.execute {
+                var slept = 0L
+                while (slept < wait && dlnaGen.get() == myGen && isServerRunning()) {
+                    runCatching { Thread.sleep(250L) }
+                    slept += 250L
+                    if (getClientFetchCount() > fetchesBefore) return@execute
+                }
+                if (dlnaGen.get() == myGen && isServerRunning() && getClientFetchCount() == fetchesBefore) {
+                    SessionTimeline.state("DLNA_NO_FETCH", "Receiver did not fetch $streamUrl within ${wait}ms after Play 200", connId)
+                    log(ProbeLevel.WARN, "DLNA_CAST", "Receiver did not fetch $streamUrl within ${wait / 1000}s after Play 200")
+                }
+            }
+        }
+    }
+
+    /** Legacy manual / audit DLNA trigger preserved intact. */
     fun pushDlnaTestCast(
         targetHost: String,
         targetPort: Int = 60099,
@@ -69,13 +253,13 @@ class DlnaControl(
                     return@execute
                 }
                 log(ProbeLevel.INFO, "DLNA_CAST", "URL host $phoneIp picked for target subnet $targetHost")
-                ensureServerRunning()
+                ensureServerRunning(8088)
                 if (!isMine()) {
                     onDone(false, "Stream server failed to start or superseded")
                     return@execute
                 }
                 if (mode == "hls") {
-                    hls.ensureStarted()
+                    hls.ensureStarted(segmentDurationSec = 2, startSegments = 4)
                     hls.waitForLiveStartWindow()
                     if (!isMine()) {
                         onDone(false, "Cast stopped during HLS warm-up")
@@ -83,7 +267,11 @@ class DlnaControl(
                     }
                 }
 
-                val tsProfile = if (mode == MuxProfile.MPEG_TS.modeKey) MuxProfile.MPEG_TS else null
+                val tsProfile = when (mode) {
+                    MuxProfile.MPEG_TS.modeKey -> MuxProfile.MPEG_TS
+                    MuxProfile.MPEG_TS_LIVE.modeKey -> MuxProfile.MPEG_TS_LIVE
+                    else -> null
+                }
                 val path = when {
                     mode == "hls" -> "/live.m3u8"
                     tsProfile != null -> tsProfile.streamPath
@@ -91,7 +279,7 @@ class DlnaControl(
                 }
                 val mime = when {
                     mode == "hls" -> "application/vnd.apple.mpegurl"
-                    tsProfile != null -> "video/mp2t"
+                    tsProfile != null -> tsProfile.mimeType
                     else -> "image/jpeg"
                 }
                 val itemClass = if (mode == "photo") "object.item.imageItem.photo" else "object.item.videoItem"
@@ -122,7 +310,7 @@ class DlnaControl(
                         onDone(false, "SetAVTransportURI aborted - superseded")
                         return@execute
                     }
-                    log(ProbeLevel.WARN, "SOAP", "SetAVTransportURI attempt $uriAttempt failed - receiver busy? retry ${uriAttempt + 1}/3 in 5s")
+                    log(ProbeLevel.WARN, "SOAP", "SetAVTransportURI attempt $uriAttempt failed - retry ${uriAttempt + 1}/3 in 5s")
                     runCatching { Thread.sleep(5000) }
                     if (!isMine()) {
                         onDone(false, "SetAVTransportURI aborted - cast stopped while retrying")
@@ -138,7 +326,7 @@ class DlnaControl(
                     uriAttempt++
                 }
                 if (!uriOk) {
-                    onDone(false, "SetAVTransportURI failed after $uriAttempt attempt(s) - receiver may still be tearing down; wait a minute")
+                    onDone(false, "SetAVTransportURI failed after $uriAttempt attempt(s)")
                     return@execute
                 }
                 runCatching { Thread.sleep(300) }

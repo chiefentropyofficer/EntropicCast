@@ -1,0 +1,574 @@
+package com.entropic.cast.conduit
+
+import com.entropic.cast.log.SessionTimeline
+import java.util.Locale
+
+/**
+ * Wire-level failure classes parsed deterministically from the in-memory Master Log
+ * ([SessionTimeline.TimelineEvent] slices) for an individual casting attempt.
+ */
+enum class WireSymptom(val label: String, val causalSlots: List<CastSlot>) {
+    VPN_INTERCEPT(
+        "Local VPN/proxy intercepted receiver traffic",
+        listOf(CastSlot.LINK)
+    ),
+    CLOSED_DRM_WALL(
+        "Receiver enforces FairPlay/closed DRM with no open lane",
+        listOf(CastSlot.TRUST)
+    ),
+    TAIL_RANGE_SEEK_STORM(
+        "Receiver issued non-zero HTTP Range tail seeks (416/seek loop)",
+        listOf(CastSlot.PACK, CastSlot.SEND)
+    ),
+    UPNP_714_OR_402(
+        "UPnP rejected MIME/DIDL metadata (error 714/402)",
+        listOf(CastSlot.PACK, CastSlot.TALK)
+    ),
+    UPNP_701_BUSY(
+        "UPnP renderer refused transition while busy (error 701/716)",
+        listOf(CastSlot.TALK)
+    ),
+    UPNP_CONTROL_404_OR_REFUSED(
+        "UPnP control URL returned 404 or refused connection",
+        listOf(CastSlot.TALK, CastSlot.LINK)
+    ),
+    ZERO_HTTP_FETCH_AFTER_PLAY(
+        "Receiver accepted Play but never fetched stream over HTTP",
+        listOf(CastSlot.TALK, CastSlot.PACK, CastSlot.SEND)
+    ),
+    EARLY_CLIENT_FIN_RST(
+        "Receiver opened stream then closed early (FIN/RST)",
+        listOf(CastSlot.VIDEO, CastSlot.PACK, CastSlot.SEND)
+    ),
+    HLS_PLAYLIST_WITHHELD_OR_STALL(
+        "HLS playlist withheld (503) or segment fetch missed",
+        listOf(CastSlot.PACK, CastSlot.VIDEO)
+    ),
+    SLOW_OR_STALLED_STREAM(
+        "Stream bytes flowed but receiver stayed loading/black",
+        listOf(CastSlot.VIDEO, CastSlot.PACK, CastSlot.SEND)
+    ),
+    AIRPLAY_7100_NO_PICTURE(
+        "AirPlay 7100 accepted socket/frames with no visible picture",
+        listOf(CastSlot.VIDEO, CastSlot.PACK, CastSlot.SUSTAIN)
+    ),
+    RTSP_ECONNREFUSED_COOLDOWN(
+        "AirPlay RTSP refused connection (receiver cooldown/busy)",
+        listOf(CastSlot.TALK, CastSlot.SUSTAIN)
+    ),
+    CAPTURE_OR_ENCODER_ERROR(
+        "Local capture or H.264 encoder threw an error",
+        listOf(CastSlot.VIDEO)
+    )
+}
+
+data class CausalAnalysis(
+    val symptoms: List<WireSymptom>,
+    val causalSlots: List<CastSlot>,
+    val httpReqCount: Int,
+    val nonZeroRangeCount: Int,
+    val soapPlayOk: Boolean,
+    val soapErrorCodes: List<String>,
+    val tcpBytesSent: Long,
+    val earlyClientFin: Boolean,
+    val playlistWithheldCount: Int,
+    val summary: String
+)
+
+data class AttemptRecord(
+    val adapter: CompiledCastAdapter,
+    val ir: CastPipelineIR,
+    val startSeq: Long,
+    val endSeq: Long,
+    val feedback: VisualFeedback,
+    val analysis: CausalAnalysis,
+    val recordedAtMs: Long = System.currentTimeMillis()
+)
+
+enum class HealStatus { HEALED, HARD_BLOCKED, EXHAUSTED }
+
+data class HealResult(
+    val status: HealStatus,
+    val healPass: Int,
+    val updatedGlovebox: SinkGlovebox,
+    val updatedChamber: CastEliminationChamberState,
+    val healedCandidates: List<CompiledCastAdapter>,
+    val mutations: List<String>,
+    val summary: String,
+    val blockerReason: String = ""
+)
+
+/**
+ * Audits a single casting attempt's Master Log event slice and attributes the failure
+ * to concrete wire symptoms and ConduitCube slots.
+ */
+object LogCausalAnalyzer {
+
+    private val rangeRegex = Regex("""range:\s*bytes=(\d+)-""", RegexOption.IGNORE_CASE)
+    private val soapErrRegex = Regex("""errorCode=(\d+)""", RegexOption.IGNORE_CASE)
+    private val upnpErrTagRegex = Regex("""<errorCode>\s*(\d+)\s*</errorCode>""", RegexOption.IGNORE_CASE)
+    private val totalBytesRegex = Regex("""totalBytes=(\d+)""")
+
+    fun analyze(
+        events: List<SessionTimeline.TimelineEvent>,
+        ir: CastPipelineIR,
+        feedback: VisualFeedback,
+        vec: SinkVector
+    ): CausalAnalysis {
+        val symptoms = LinkedHashSet<WireSymptom>()
+        val soapErrors = LinkedHashSet<String>()
+
+        var httpReqCount = 0
+        var nonZeroRangeCount = 0
+        var soapPlayOk = false
+        var soap404OrRefused = false
+        var sawNoFetch = false
+        var maxTcpBytes = 0L
+        var sawTcpClose = false
+        var earlyClientFin = false
+        var playlistWithheld = 0
+        var sawAirPlayWriteOrRx = false
+        var sawRtspRefused = false
+        var sawEncoderErr = false
+        var sawVpnIntercept = vec.proxyIntercepted
+        var sawFairPlay = false
+
+        for (e in events) {
+            val d = e.detail
+            val dl = d.lowercase(Locale.ROOT)
+            val tag = e.tag
+
+            if ("100.100." in d || "vpnintercept=true" in dl || "rethink" in dl) {
+                sawVpnIntercept = true
+            }
+            if ("fairplay" in dl || "drm_wall" in dl || (tag == "RTSP" && ("403" in d || "470" in d))) {
+                sawFairPlay = true
+            }
+
+            when (tag) {
+                "HTTP_REQ" -> {
+                    httpReqCount++
+                    val m = rangeRegex.find(d)
+                    val startByte = m?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    if (startByte > 0L) nonZeroRangeCount++
+                }
+                "HTTP_RESP" -> {
+                    if ("playlist withheld" in dl || "503 " in d) {
+                        playlistWithheld++
+                    }
+                    if ("416 " in d) {
+                        nonZeroRangeCount++
+                    }
+                }
+                "SOAP_RESP", "DLNA_STATE" -> {
+                    if ("label=play" in dl && "status=200" in dl) {
+                        soapPlayOk = true
+                    }
+                    if ("status=404" in dl) {
+                        soap404OrRefused = true
+                    }
+                    soapErrRegex.findAll(d).forEach { soapErrors += it.groupValues[1] }
+                    upnpErrTagRegex.findAll(d).forEach { soapErrors += it.groupValues[1] }
+                }
+                "SOAP_ERR" -> {
+                    if ("econnrefused" in dl || "connectexception" in dl || "filenotfound" in dl || "404" in d) {
+                        soap404OrRefused = true
+                    }
+                }
+                "DLNA_NO_FETCH" -> {
+                    sawNoFetch = true
+                }
+                "TCP_CLOSE" -> {
+                    sawTcpClose = true
+                    val b = totalBytesRegex.find(d)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    if (b > maxTcpBytes) maxTcpBytes = b
+                    if (("receiver_fin" in dl || "receiver_rst" in dl) && b < 1_048_576L) {
+                        earlyClientFin = true
+                    }
+                }
+                "TCP_RX" -> {
+                    if ("fin (eof)" in dl || "reset" in dl) {
+                        if (maxTcpBytes < 1_048_576L) earlyClientFin = true
+                    }
+                }
+                "AIRPLAY_7100_RX", "AIRPLAY_CODEC", "AIRPLAY_STREAM" -> {
+                    sawAirPlayWriteOrRx = true
+                    if (e.dir == SessionTimeline.Dir.ERR && ("mediacodec" in dl || "encoder" in dl)) {
+                        sawEncoderErr = true
+                    }
+                }
+                "CONDUIT_TRANSIENT", "RTSP", "AIRMIRROR" -> {
+                    if ("econnrefused" in dl || "connection refused" in dl || "cooldown" in dl) {
+                        sawRtspRefused = true
+                    }
+                }
+                "HLS", "MPEG_TS", "CAPTURE" -> {
+                    if (e.dir == SessionTimeline.Dir.ERR) {
+                        sawEncoderErr = true
+                    }
+                }
+                "DLNA" -> {
+                    soapErrRegex.findAll(d).forEach { soapErrors += it.groupValues[1] }
+                    upnpErrTagRegex.findAll(d).forEach { soapErrors += it.groupValues[1] }
+                    if ("illegal mime" in dl) soapErrors += "714"
+                    if ("transition not available" in dl) soapErrors += "701"
+                }
+            }
+        }
+
+        if (sawVpnIntercept) symptoms += WireSymptom.VPN_INTERCEPT
+        if (sawFairPlay && !vec.hasDlnaPort) symptoms += WireSymptom.CLOSED_DRM_WALL
+        if (nonZeroRangeCount > 0) symptoms += WireSymptom.TAIL_RANGE_SEEK_STORM
+        if ("714" in soapErrors || "402" in soapErrors || "704" in soapErrors) {
+            symptoms += WireSymptom.UPNP_714_OR_402
+        }
+        if ("701" in soapErrors || "716" in soapErrors) {
+            symptoms += WireSymptom.UPNP_701_BUSY
+        }
+        if (soap404OrRefused) {
+            symptoms += WireSymptom.UPNP_CONTROL_404_OR_REFUSED
+        }
+        if (ir.talk.protocol == TalkProtocol.UPNP_AVTRANSPORT && (sawNoFetch || (soapPlayOk && httpReqCount == 0))) {
+            symptoms += WireSymptom.ZERO_HTTP_FETCH_AFTER_PLAY
+        }
+        if (earlyClientFin && ir.talk.protocol == TalkProtocol.UPNP_AVTRANSPORT) {
+            symptoms += WireSymptom.EARLY_CLIENT_FIN_RST
+        }
+        if (playlistWithheld > 0 && ir.pack.container == PackContainer.HLS_LIVE) {
+            symptoms += WireSymptom.HLS_PLAYLIST_WITHHELD_OR_STALL
+        }
+        if (ir.talk.protocol == TalkProtocol.UPNP_AVTRANSPORT &&
+            httpReqCount > 0 &&
+            !earlyClientFin &&
+            (feedback == VisualFeedback.LOADING || feedback == VisualFeedback.BLACK_SCREEN || feedback == VisualFeedback.BUFFERING)
+        ) {
+            symptoms += WireSymptom.SLOW_OR_STALLED_STREAM
+        }
+        if (ir.talk.protocol == TalkProtocol.AIRPLAY_CLASSIC) {
+            if (sawRtspRefused) symptoms += WireSymptom.RTSP_ECONNREFUSED_COOLDOWN
+            if (sawAirPlayWriteOrRx || feedback == VisualFeedback.BLACK_SCREEN || feedback == VisualFeedback.LOADING) {
+                symptoms += WireSymptom.AIRPLAY_7100_NO_PICTURE
+            }
+        }
+        if (sawEncoderErr) {
+            symptoms += WireSymptom.CAPTURE_OR_ENCODER_ERROR
+        }
+
+        val orderedSlots = LinkedHashSet<CastSlot>()
+        for (s in symptoms) orderedSlots += s.causalSlots
+        orderedSlots += feedback.attributionSlots
+
+        val symText = if (symptoms.isEmpty()) {
+            "no explicit wire fault (events=${events.size}, httpReqs=$httpReqCount, bytes=$maxTcpBytes)"
+        } else {
+            symptoms.joinToString("; ") { it.name }
+        }
+        val summary = buildString {
+            append("${ir.pack.container.name} -> ${feedback.wireName}: $symText")
+            if (soapErrors.isNotEmpty()) append(" soapErr=$soapErrors")
+            if (httpReqCount > 0) append(" httpReqs=$httpReqCount")
+            if (nonZeroRangeCount > 0) append(" rangeSeeks=$nonZeroRangeCount")
+            if (sawTcpClose || maxTcpBytes > 0L) append(" txBytes=$maxTcpBytes")
+        }
+
+        return CausalAnalysis(
+            symptoms = symptoms.toList(),
+            causalSlots = orderedSlots.toList(),
+            httpReqCount = httpReqCount,
+            nonZeroRangeCount = nonZeroRangeCount,
+            soapPlayOk = soapPlayOk,
+            soapErrorCodes = soapErrors.toList(),
+            tcpBytesSent = maxTcpBytes,
+            earlyClientFin = earlyClientFin,
+            playlistWithheldCount = playlistWithheld,
+            summary = summary
+        )
+    }
+}
+
+/**
+ * Automated ConduitCube self-healing engine (Batch 1).
+ *
+ * When all top candidates fail, inspects the Master Log causal analyses across attempts,
+ * diagnoses where ConduitCube's own 7-slot construction broke against the receiver's wire
+ * behavior, mutates SinkGlovebox + chamber quarantines surgically, and synthesizes strictly
+ * novel CastPipelineIR candidates (capped at [MAX_HEAL_PASSES] passes; halts cleanly on hard walls).
+ */
+object MasterLogSelfHealer {
+
+    const val MAX_HEAL_PASSES = 2
+
+    fun heal(
+        vec: SinkVector,
+        chamber: CastEliminationChamberState,
+        glovebox: SinkGlovebox,
+        attempts: List<AttemptRecord>,
+        healPass: Int,
+        triedIrHashes: Set<String>,
+        captureSource: CaptureSource = CaptureSource.LIVE_SCREEN
+    ): HealResult {
+        if (healPass > MAX_HEAL_PASSES) {
+            return HealResult(
+                status = HealStatus.EXHAUSTED,
+                healPass = healPass,
+                updatedGlovebox = glovebox,
+                updatedChamber = chamber,
+                healedCandidates = emptyList(),
+                mutations = emptyList(),
+                summary = "Self-heal limit reached ($MAX_HEAL_PASSES passes) across ${attempts.size} attempts.",
+                blockerReason = "All automatic 7-slot repair passes exhausted. Check Master Log for exact receiver response."
+            )
+        }
+
+        val allSymptoms = attempts.flatMap { it.analysis.symptoms }.toSet()
+
+        // Hard wall #1: local VPN/firewall intercept (e.g. Rethink intercepting RFC1918 LAN)
+        if (vec.proxyIntercepted || WireSymptom.VPN_INTERCEPT in allSymptoms) {
+            val reason = "Local VPN/firewall intercepted LAN traffic to ${vec.targetHost} (proxy/100.100.* detected). Disable or bypass local LAN/RFC1918 in your VPN app, then re-probe."
+            return HealResult(
+                status = HealStatus.HARD_BLOCKED,
+                healPass = healPass,
+                updatedGlovebox = glovebox,
+                updatedChamber = chamber,
+                healedCandidates = emptyList(),
+                mutations = emptyList(),
+                summary = "Stopped self-heal: VPN/proxy intercept detected.",
+                blockerReason = reason
+            )
+        }
+
+        // Hard wall #2: closed DRM receiver with no open DLNA / clear AirPlay path
+        if ((vec.drmWallDetected || WireSymptom.CLOSED_DRM_WALL in allSymptoms) && !vec.hasDlnaPort && !(vec.hasAirPlayPorts && !vec.airPlayRequiresFairPlay)) {
+            val reason = "Receiver ${vec.displayLabel} enforces FairPlay/closed DRM with no open DLNA or unencrypted AirPlay port."
+            return HealResult(
+                status = HealStatus.HARD_BLOCKED,
+                healPass = healPass,
+                updatedGlovebox = glovebox,
+                updatedChamber = chamber,
+                healedCandidates = emptyList(),
+                mutations = emptyList(),
+                summary = "Stopped self-heal: FairPlay/closed DRM wall.",
+                blockerReason = reason
+            )
+        }
+
+        var box = glovebox
+        var nextChamber = chamber
+        val mutations = ArrayList<String>()
+        val slotsPatchedByGlovebox = LinkedHashSet<CastSlot>()
+
+        fun pickAlternateTsMime(): String {
+            val mimes = vec.dlnaSinkMimes.map { it.lowercase(Locale.ROOT) }
+            val candidates = listOf("video/vnd.dlna.mpeg-tts", "video/mpeg", "video/mp2t", "video/x-mpegts")
+            val cur = box.dlnaMimeOverride.lowercase(Locale.ROOT)
+            for (c in candidates) {
+                if (c != cur && mimes.any { it.contains(c) }) return c
+            }
+            return if (cur == "video/mpeg") "video/vnd.dlna.mpeg-tts" else "video/mpeg"
+        }
+
+        // 1. Tail Range seek storm -> ignore non-zero Range (return 200 live), omit DLNA.ORG_PN, quarantine sized 1h TS
+        if (WireSymptom.TAIL_RANGE_SEEK_STORM in allSymptoms) {
+            if (box.dlnaRangePolicy != "200_IGNORE") {
+                box = box.copy(dlnaRangePolicy = "200_IGNORE")
+                mutations += "SEND.rangePolicy -> 200_IGNORE (suppress receiver tail seek loop)"
+                slotsPatchedByGlovebox += CastSlot.SEND
+            }
+            if (!box.dlnaOmitOrgPn) {
+                box = box.copy(dlnaOmitOrgPn = true)
+                mutations += "PACK.didlMode -> LIVE_NO_PN (omit DLNA.ORG_PN)"
+                slotsPatchedByGlovebox += CastSlot.PACK
+            }
+            val sizedAttempt = attempts.any { it.ir.pack.container == PackContainer.MPEG_TS_SIZED_1H && WireSymptom.TAIL_RANGE_SEEK_STORM in it.analysis.symptoms }
+            if (sizedAttempt) {
+                nextChamber = CastEliminationChamber.quarantineSlotRecipe(
+                    nextChamber, CastSlot.PACK, "PACK_MPEGTS_SIZED_1H", "self_heal:tail_range_seek_storm"
+                )
+                mutations += "PACK quarantined PACK_MPEGTS_SIZED_1H (caused tail Range seeks)"
+            }
+        }
+
+        // 2. UPnP 714/402 MIME or DIDL rejection -> omit DLNA.ORG_PN, switch MIME from GetProtocolInfo, or empty DIDL
+        if (WireSymptom.UPNP_714_OR_402 in allSymptoms) {
+            if (!box.dlnaOmitOrgPn) {
+                box = box.copy(dlnaOmitOrgPn = true)
+                mutations += "PACK.didlMode -> LIVE_NO_PN (UPnP 714/402)"
+                slotsPatchedByGlovebox += CastSlot.PACK
+            } else if (!box.dlnaEmptyDidl) {
+                box = box.copy(dlnaEmptyDidl = true)
+                mutations += "PACK.didlMode -> EMPTY_METADATA (renderer rejected DIDL-Lite XML)"
+                slotsPatchedByGlovebox += CastSlot.PACK
+            }
+            val altMime = pickAlternateTsMime()
+            if (altMime.isNotBlank() && box.dlnaMimeOverride != altMime) {
+                box = box.copy(dlnaMimeOverride = altMime)
+                mutations += "PACK.mimeType -> $altMime (matched receiver sink MIME)"
+                slotsPatchedByGlovebox += CastSlot.PACK
+            }
+        }
+
+        // 3. UPnP 701/716 busy transition -> issue Stop() before SetAVTransportURI
+        if (WireSymptom.UPNP_701_BUSY in allSymptoms && !box.dlnaStopBeforeSetUri) {
+            box = box.copy(dlnaStopBeforeSetUri = true)
+            mutations += "TALK.stopBeforeSetUri -> true (UPnP 701/716 busy state)"
+            slotsPatchedByGlovebox += CastSlot.TALK
+        }
+
+        // 4. Play 200 but receiver never fetched HTTP stream -> stopFirst + empty DIDL + rotate HTTP port
+        if (WireSymptom.ZERO_HTTP_FETCH_AFTER_PLAY in allSymptoms) {
+            if (!box.dlnaStopBeforeSetUri) {
+                box = box.copy(dlnaStopBeforeSetUri = true)
+                mutations += "TALK.stopBeforeSetUri -> true (reset stuck AVTransport before Play)"
+                slotsPatchedByGlovebox += CastSlot.TALK
+            }
+            if (!box.dlnaEmptyDidl) {
+                box = box.copy(dlnaEmptyDidl = true)
+                mutations += "PACK.didlMode -> EMPTY_METADATA (receiver ignored URI with DIDL)"
+                slotsPatchedByGlovebox += CastSlot.PACK
+            }
+            val nextPort = when (box.dlnaHttpPortOverride) {
+                0, 8088 -> 8099
+                8099 -> 8188
+                else -> box.dlnaHttpPortOverride
+            }
+            if (nextPort != box.dlnaHttpPortOverride) {
+                box = box.copy(dlnaHttpPortOverride = nextPort)
+                mutations += "SEND.httpPort -> $nextPort (avoid blocked/stale port 8088)"
+                slotsPatchedByGlovebox += CastSlot.SEND
+            }
+        }
+
+        // 5. Receiver opened stream then FIN/RST early, or stayed Loading/Black while bytes flowed -> H.264 Baseline + bitrate cap
+        if (WireSymptom.EARLY_CLIENT_FIN_RST in allSymptoms || WireSymptom.SLOW_OR_STALLED_STREAM in allSymptoms) {
+            if (!box.videoForceBaseline) {
+                box = box.copy(videoForceBaseline = true)
+                mutations += "VIDEO.avcProfile -> Baseline L3.1 (receiver decoder rejected High/Main or stalled)"
+                slotsPatchedByGlovebox += CastSlot.VIDEO
+            }
+            val targetCap = if (box.videoBitrateCapBps in 1..2_000_000) 1_500_000 else 2_000_000
+            if (box.videoBitrateCapBps == 0 || targetCap < box.videoBitrateCapBps) {
+                box = box.copy(videoBitrateCapBps = targetCap)
+                mutations += "VIDEO.bitrateCap -> ${targetCap / 1000}kbps"
+                slotsPatchedByGlovebox += CastSlot.VIDEO
+            }
+            if (box.dlnaRangePolicy != "200_IGNORE") {
+                box = box.copy(dlnaRangePolicy = "200_IGNORE")
+                mutations += "SEND.rangePolicy -> 200_IGNORE"
+                slotsPatchedByGlovebox += CastSlot.SEND
+            }
+        }
+
+        // 6. HLS withheld/stall -> widen segment buffer (2s x 4 segments)
+        if (WireSymptom.HLS_PLAYLIST_WITHHELD_OR_STALL in allSymptoms ||
+            attempts.any { it.ir.pack.container == PackContainer.HLS_LIVE && it.feedback == VisualFeedback.LOADING }
+        ) {
+            if (box.hlsSegmentSecOverride < 2 || box.hlsStartSegmentsOverride < 4) {
+                box = box.copy(hlsSegmentSecOverride = 2, hlsStartSegmentsOverride = 4)
+                mutations += "PACK.hls -> 2s x 4 startup segments (stabilize HLS player buffer)"
+                slotsPatchedByGlovebox += CastSlot.PACK
+            }
+        }
+
+        // 7. AirPlay 7100 black/no picture or RTSP cooldown
+        if (WireSymptom.AIRPLAY_7100_NO_PICTURE in allSymptoms) {
+            if (!box.videoForceBaseline) {
+                box = box.copy(videoForceBaseline = true)
+                mutations += "VIDEO.avcProfile -> Baseline L3.1 (AirPlay 7100 compatibility)"
+                slotsPatchedByGlovebox += CastSlot.VIDEO
+            }
+            if (box.mirrorLatencyMs < 150) {
+                box = box.copy(mirrorLatencyMs = 150)
+                mutations += "SUSTAIN.mirrorLatencyMs -> 150ms"
+                slotsPatchedByGlovebox += CastSlot.SUSTAIN
+            }
+        }
+        if (WireSymptom.RTSP_ECONNREFUSED_COOLDOWN in allSymptoms) {
+            if (box.rtspCooldownMs < 8_000L || box.rtspMaxAttempts < 4) {
+                box = box.copy(rtspCooldownMs = 8_000L, rtspMaxAttempts = 4)
+                mutations += "TALK.rtspRetry -> 4x / 8000ms cooldown"
+                slotsPatchedByGlovebox += CastSlot.TALK
+            }
+        }
+
+        // 8. Fallback construction repair if symptoms were silent (pure black screen / loading with no explicit error code)
+        if (mutations.isEmpty()) {
+            if (healPass == 1) {
+                box = box.copy(
+                    dlnaStopBeforeSetUri = true,
+                    dlnaOmitOrgPn = true,
+                    dlnaRangePolicy = "200_IGNORE",
+                    videoForceBaseline = true,
+                    videoBitrateCapBps = 2_000_000
+                )
+                mutations += "Pass-1 safe-floor repair: stopFirst=true, omitPN=true, range=200_IGNORE, Baseline 2Mbps"
+                slotsPatchedByGlovebox += listOf(CastSlot.TALK, CastSlot.VIDEO, CastSlot.PACK, CastSlot.SEND)
+            } else {
+                box = box.copy(
+                    dlnaStopBeforeSetUri = true,
+                    dlnaEmptyDidl = true,
+                    dlnaRangePolicy = "200_IGNORE",
+                    dlnaHttpPortOverride = if (box.dlnaHttpPortOverride == 8099) 8188 else 8099,
+                    hlsSegmentSecOverride = 2,
+                    hlsStartSegmentsOverride = 4,
+                    videoForceBaseline = true,
+                    videoBitrateCapBps = 1_500_000
+                )
+                mutations += "Pass-2 minimal-compat repair: emptyDIDL=true, httpPort=${box.dlnaHttpPortOverride}, HLS 2s/4seg, Baseline 1.5Mbps"
+                slotsPatchedByGlovebox += listOf(CastSlot.TALK, CastSlot.VIDEO, CastSlot.PACK, CastSlot.SEND)
+            }
+        }
+
+        // Lift quarantines ONLY on slots directly repaired by glovebox mutations (keeping tail-seek sized TS quarantined).
+        val remainingQuarantine = nextChamber.quarantined.filterValues { entry ->
+            if (entry.reason.startsWith("self_heal:")) true
+            else entry.slot !in slotsPatchedByGlovebox
+        }
+        nextChamber = nextChamber.copy(
+            quarantined = remainingQuarantine,
+            updatedAtMs = System.currentTimeMillis()
+        )
+
+        val summaryLine = "pass=$healPass/${MAX_HEAL_PASSES}: ${mutations.joinToString(" | ")}"
+        box = box.copy(
+            healPassCount = healPass,
+            lastHealSummary = summaryLine,
+            updatedAtMs = System.currentTimeMillis()
+        )
+
+        val recompiled = CastCubeCompiler.compile(
+            CompileRequest(
+                vector = vec,
+                chamber = nextChamber,
+                glovebox = box,
+                excludedIrHashes = triedIrHashes,
+                ignoreFailedAdaptersIfIrNovel = true,
+                captureSource = captureSource,
+                maxCandidates = 24
+            )
+        )
+        val novelTop = CastCubeCompiler.pickTopDistinct(recompiled.candidates, maxCount = 3)
+
+        if (novelTop.isEmpty()) {
+            return HealResult(
+                status = HealStatus.EXHAUSTED,
+                healPass = healPass,
+                updatedGlovebox = box,
+                updatedChamber = nextChamber,
+                healedCandidates = emptyList(),
+                mutations = mutations,
+                summary = "Self-heal pass $healPass produced 0 novel untested adapters (${recompiled.rejectedReasons.joinToString(",")}).",
+                blockerReason = "No novel untested 7-slot constructions remain for ${vec.displayLabel}. Save Master Log in Settings for deep review."
+            )
+        }
+
+        return HealResult(
+            status = HealStatus.HEALED,
+            healPass = healPass,
+            updatedGlovebox = box,
+            updatedChamber = nextChamber,
+            healedCandidates = novelTop,
+            mutations = mutations,
+            summary = "Self-heal pass $healPass synthesized ${novelTop.size} repaired candidate(s): ${mutations.joinToString(" | ")}"
+        )
+    }
+}

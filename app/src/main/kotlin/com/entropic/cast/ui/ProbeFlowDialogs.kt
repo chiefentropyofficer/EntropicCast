@@ -1,0 +1,568 @@
+package com.entropic.cast.ui
+
+import android.app.Dialog
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.entropic.cast.conduit.CandidateDeckEntry
+import com.entropic.cast.conduit.CandidateStatus
+import com.entropic.cast.conduit.CaptureSource
+import com.entropic.cast.conduit.ConduitUiSnapshot
+import com.entropic.cast.conduit.PreparedLaunch
+import com.entropic.cast.probe.LanReceiver
+import com.entropic.cast.ui.datum.DatumDrawables
+import com.entropic.cast.ui.datum.DatumTokens
+
+/**
+ * Pure ENTROPIC // DATUM Home-screen flow components:
+ *  1. Multi-display LAN chooser dialog (when Run Probe finds >1 or 0 LAN displays).
+ *  2. Conduit Probe inline prompt ("Solve for Display Adapter?" -> Yes / Cast sealed / Later).
+ *  3. Top-3 distinct candidate adapter button deck (plus [SELF_HEAL] banner / blocker notice).
+ *  4. Auto-opening Cast Feedback tab (Black screen / Loading / Casting).
+ */
+object ProbeFlowDialogs {
+
+    fun showDisplayChooserDialog(
+        context: Context,
+        receivers: List<LanReceiver>,
+        currentManualHost: String,
+        vpnActive: Boolean,
+        onPickReceiver: (LanReceiver) -> Unit,
+        onManualHost: (String) -> Unit,
+        onOpenWifiSettings: () -> Unit
+    ): Dialog {
+        val dialog = Dialog(context)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE, DatumTokens.RULE_ACTIVE, DatumTokens.RADIUS_WELL_DP)
+            setPadding(context.dp(14), context.dp(14), context.dp(14), context.dp(14))
+        }
+
+        card.addView(TextView(context).apply {
+            text = if (receivers.isNotEmpty()) "Select display to probe" else "No LAN display found"
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+        })
+        card.addView(TextView(context).apply {
+            text = when {
+                receivers.isNotEmpty() -> "${receivers.size} display(s) answered on this Wi-Fi. Tap one to run Stack Probe."
+                vpnActive -> "A VPN/firewall is active and may be blocking LAN discovery. Exclude EntropicCast or enter an IP below."
+                else -> "No TV answered SSDP/mDNS on this Wi-Fi. Enter a display IP or connect to a Direct Wi-Fi dongle in Settings."
+            }
+            setTextColor(if (vpnActive && receivers.isEmpty()) DatumTokens.CAUTION else DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, context.dp(4), 0, context.dp(10))
+        })
+
+        if (receivers.isNotEmpty()) {
+            val scroll = ScrollView(context).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = context.dp(10) }
+            }
+            val listCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            for (rx in receivers) {
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
+                    background = DatumDrawables.flatPlate(context, DatumTokens.GROUND, DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = context.dp(6) }
+                    setOnClickListener {
+                        dialog.dismiss()
+                        onPickReceiver(rx)
+                    }
+                }
+                val col = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(TextView(context).apply {
+                    text = rx.name
+                    setTextColor(DatumTokens.INK)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    typeface = EntropicCastTheme.FONT_MEDIUM
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                col.addView(TextView(context).apply {
+                    val svcs = rx.services.joinToString(" · ").ifBlank { "LAN" }
+                    text = "${rx.hostIp}  ·  $svcs"
+                    setTextColor(DatumTokens.INK_SECONDARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.MONOSPACE
+                    fontFeatureSettings = "tnum"
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                row.addView(col)
+                row.addView(TextView(context).apply {
+                    text = "Probe"
+                    setTextColor(DatumTokens.SIGNAL)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    typeface = EntropicCastTheme.FONT_MEDIUM
+                    setPadding(context.dp(10), 0, 0, 0)
+                })
+                listCol.addView(row)
+            }
+            scroll.addView(listCol)
+            card.addView(scroll)
+        }
+
+        // Manual IP fallback row
+        val manualRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = context.dp(10) }
+        }
+        val ipEdit = EditText(context).apply {
+            setText(currentManualHost)
+            hint = "Manual IP (e.g. 192.168.1.50)"
+            setHintTextColor(DatumTokens.INK_MUTED)
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setSingleLine(true)
+            background = DatumDrawables.recessedWell(context)
+            setPadding(context.dp(10), context.dp(8), context.dp(10), context.dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = context.dp(8)
+            }
+        }
+        val goIpBtn = makeFlatBtn(context, "Probe IP", DatumTokens.WELL, DatumTokens.INK, DatumTokens.RULE_ACTIVE) {
+            val ip = ipEdit.text.toString().trim()
+            if (ip.isNotEmpty()) {
+                dialog.dismiss()
+                onManualHost(ip)
+            }
+        }
+        manualRow.addView(ipEdit)
+        manualRow.addView(goIpBtn)
+        card.addView(manualRow)
+
+        val footer = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        footer.addView(
+            makeFlatBtn(context, "Direct Wi-Fi (Settings)", DatumTokens.GROUND, DatumTokens.CAUTION, DatumTokens.RULE) {
+                dialog.dismiss()
+                onOpenWifiSettings()
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = context.dp(8)
+            }
+        )
+        footer.addView(makeFlatBtn(context, "Cancel", DatumTokens.GROUND, DatumTokens.INK_SECONDARY, DatumTokens.RULE) {
+            dialog.dismiss()
+        })
+        card.addView(footer)
+
+        dialog.setContentView(card)
+        dialog.window?.setLayout(
+            (context.resources.displayMetrics.widthPixels * 0.92f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        dialog.show()
+        return dialog
+    }
+
+    /**
+     * Inline Conduit Probe prompt card asking "Solve for Display Adapter?" after a probe completes.
+     */
+    fun buildConduitPromptCard(
+        context: Context,
+        ui: ConduitUiSnapshot,
+        onSolveYes: () -> Unit,
+        onCastSealed: () -> Unit,
+        onLater: () -> Unit
+    ): LinearLayout {
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.RADIUS_WELL_DP)
+            setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
+        }
+
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headerRow.addView(TextView(context).apply {
+            text = "Conduit Probe"
+            setTextColor(DatumTokens.SIGNAL)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        headerRow.addView(TextView(context).apply {
+            text = ui.targetHost
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+        })
+        card.addView(headerRow)
+
+        card.addView(TextView(context).apply {
+            val arch = if (ui.stackArchetype.isNotBlank()) " · ${ui.stackArchetype}" else ""
+            text = "${ui.label}$arch"
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            setPadding(0, context.dp(3), 0, context.dp(2))
+        })
+
+        card.addView(TextView(context).apply {
+            text = when {
+                ui.proxyIntercepted -> "VPN/proxy intercept detected on LAN traffic. Exclude EntropicCast from VPN, then probe again."
+                ui.hasSealedPrimary -> "Solve for Display Adapter? (Sealed primary available: ${ui.sealedSummary})"
+                else -> "Solve for Display Adapter? ConduitCube will rank the 3 strongest distinct adapters."
+            }
+            setTextColor(if (ui.proxyIntercepted) DatumTokens.CAUTION else DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, 0, 0, context.dp(10))
+        })
+
+        val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(
+            makeFlatBtn(context, "Yes, solve", DatumTokens.SIGNAL, DatumTokens.INK, DatumTokens.SIGNAL) { onSolveYes() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = context.dp(6) }
+        )
+        if (ui.hasSealedPrimary) {
+            btnRow.addView(
+                makeFlatBtn(context, "Cast sealed", DatumTokens.WELL, DatumTokens.PROVEN, DatumTokens.PROVEN) { onCastSealed() },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
+            )
+        }
+        btnRow.addView(
+            makeFlatBtn(context, "Later", DatumTokens.GROUND, DatumTokens.INK_SECONDARY, DatumTokens.RULE) { onLater() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        card.addView(btnRow)
+        return card
+    }
+
+    /**
+     * Inline Top-3 Candidate Adapter Button Deck (plus optional self-heal banner or blocker card).
+     */
+    fun buildCandidateDeckCard(
+        context: Context,
+        ui: ConduitUiSnapshot,
+        activeLaunchIndex: Int,
+        onPickCandidate: (Int) -> Unit,
+        onReProbe: () -> Unit,
+        onOpenSettings: () -> Unit
+    ): LinearLayout {
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE, DatumTokens.RULE_ACTIVE, DatumTokens.RADIUS_WELL_DP)
+            setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
+        }
+
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = context.dp(6) }
+        }
+        headerRow.addView(TextView(context).apply {
+            val titlePrefix = if (ui.healPassCount > 0) "Repaired Display Adapters (Pass ${ui.healPassCount})" else "Display Adapter Candidates"
+            text = "$titlePrefix · ${ui.label}"
+            setTextColor(if (ui.healPassCount > 0) DatumTokens.CAUTION else DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        if (ui.stackArchetype.isNotBlank()) {
+            headerRow.addView(TextView(context).apply {
+                text = ui.stackArchetype
+                setTextColor(DatumTokens.INK_MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                typeface = Typeface.MONOSPACE
+                setPadding(context.dp(6), 0, 0, 0)
+            })
+        }
+        card.addView(headerRow)
+
+        if (ui.lastHealSummary.isNotBlank()) {
+            card.addView(TextView(context).apply {
+                text = "[SELF_HEAL] ${ui.lastHealSummary}"
+                setTextColor(DatumTokens.CAUTION)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.MONOSPACE
+                setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6))
+                background = DatumDrawables.flatPlate(context, DatumTokens.WELL, DatumTokens.CAUTION, DatumTokens.RADIUS_WELL_DP)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = context.dp(8) }
+            })
+        }
+
+        if (ui.deck.isEmpty()) {
+            card.addView(TextView(context).apply {
+                text = ui.blockerReason.ifBlank { "No viable casting adapters found for this receiver." }
+                setTextColor(DatumTokens.STOP)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(0, context.dp(2), 0, context.dp(8))
+            })
+            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(
+                makeFlatBtn(context, "Re-probe", DatumTokens.GROUND, DatumTokens.SIGNAL, DatumTokens.SIGNAL) { onReProbe() },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
+            )
+            row.addView(
+                makeFlatBtn(context, "Settings", DatumTokens.GROUND, DatumTokens.INK_SECONDARY, DatumTokens.RULE) { onOpenSettings() },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            card.addView(row)
+            return card
+        }
+
+        for (entry in ui.deck) {
+            card.addView(buildCandidateButton(context, entry, entry.index == activeLaunchIndex) {
+                onPickCandidate(entry.index)
+            })
+        }
+
+        if (ui.blockerReason.isNotBlank()) {
+            card.addView(TextView(context).apply {
+                text = ui.blockerReason
+                setTextColor(DatumTokens.STOP)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(0, context.dp(4), 0, 0)
+            })
+        }
+
+        return card
+    }
+
+    private fun buildCandidateButton(
+        context: Context,
+        entry: CandidateDeckEntry,
+        isActive: Boolean,
+        onClick: () -> Unit
+    ): LinearLayout {
+        val (borderColor, badgeColor) = when {
+            isActive || entry.status == CandidateStatus.CASTING -> DatumTokens.SIGNAL to DatumTokens.SIGNAL
+            entry.status == CandidateStatus.SEALED -> DatumTokens.PROVEN to DatumTokens.PROVEN
+            entry.status == CandidateStatus.HEALED -> DatumTokens.CAUTION to DatumTokens.CAUTION
+            entry.status == CandidateStatus.FAILED_BLACK || entry.status == CandidateStatus.FAILED_OTHER -> DatumTokens.STOP to DatumTokens.STOP
+            entry.status == CandidateStatus.FAILED_LOADING -> DatumTokens.CAUTION to DatumTokens.CAUTION
+            else -> DatumTokens.RULE_ACTIVE to DatumTokens.INK_SECONDARY
+        }
+        val bgColor = if (isActive) DatumTokens.WELL else DatumTokens.GROUND
+
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(10), context.dp(9), context.dp(10), context.dp(9))
+            background = DatumDrawables.flatPlate(context, bgColor, borderColor, DatumTokens.RADIUS_WELL_DP)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = context.dp(6) }
+            setOnClickListener { onClick() }
+        }
+
+        row.addView(TextView(context).apply {
+            text = "#${entry.index + 1}"
+            setTextColor(if (isActive) DatumTokens.SIGNAL else DatumTokens.INK_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, 0, context.dp(10), 0)
+        })
+
+        val textCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(context).apply {
+            text = entry.adapter.displayTitle()
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        textCol.addView(TextView(context).apply {
+            val sub = if (entry.lastDiagnosis.isNotBlank() &&
+                (entry.status == CandidateStatus.FAILED_BLACK || entry.status == CandidateStatus.FAILED_LOADING || entry.status == CandidateStatus.FAILED_OTHER)
+            ) {
+                entry.lastDiagnosis
+            } else {
+                "${entry.adapter.displaySubtitle()} · ${entry.ir.video.width}x${entry.ir.video.height}"
+            }
+            text = sub
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        row.addView(textCol)
+
+        row.addView(
+            EntropicCastTheme.makeBadge(context, entry.status.badge, badgeColor, DatumTokens.WELL),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = context.dp(8)
+            }
+        )
+        return row
+    }
+
+    /**
+     * Auto-appearing Cast Feedback tab docked cleanly while casting a candidate.
+     * Lets the user answer Black screen / Loading / Casting in one tap while watching the live log.
+     */
+    fun buildFeedbackTabCard(
+        context: Context,
+        launch: PreparedLaunch,
+        onBlackScreen: () -> Unit,
+        onLoading: () -> Unit,
+        onCasting: () -> Unit,
+        onStop: () -> Unit
+    ): LinearLayout {
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.RADIUS_WELL_DP)
+            setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
+        }
+
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = context.dp(4) }
+        }
+        topRow.addView(TextView(context).apply {
+            text = "What is on the TV?"
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        topRow.addView(TextView(context).apply {
+            text = "Stop"
+            setTextColor(DatumTokens.STOP)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+            setPadding(context.dp(8), context.dp(2), context.dp(2), context.dp(2))
+            setOnClickListener { onStop() }
+        })
+        card.addView(topRow)
+
+        card.addView(TextView(context).apply {
+            val src = if (launch.ir.video.captureSource == CaptureSource.LIVE_SCREEN) "Live screen" else "Test pattern"
+            text = "#${launch.deckIndex + 1} ${launch.adapter.displayTitle()} · $src · ir=${launch.ir.irHash}"
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, 0, 0, context.dp(10))
+        })
+
+        val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(
+            makeFlatBtn(context, "Black screen", DatumTokens.WELL, DatumTokens.STOP, DatumTokens.STOP) { onBlackScreen() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = context.dp(5) }
+        )
+        btnRow.addView(
+            makeFlatBtn(context, "Loading", DatumTokens.WELL, DatumTokens.CAUTION, DatumTokens.CAUTION) { onLoading() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = context.dp(5) }
+        )
+        btnRow.addView(
+            makeFlatBtn(context, "Casting", DatumTokens.WELL, DatumTokens.PROVEN, DatumTokens.PROVEN) { onCasting() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        card.addView(btnRow)
+        return card
+    }
+
+    /** Shown once the user confirms "Casting" so they can keep casting cleanly or stop/switch anytime. */
+    fun buildSealedActiveCard(
+        context: Context,
+        launch: PreparedLaunch,
+        onShowCandidates: () -> Unit,
+        onStop: () -> Unit
+    ): LinearLayout {
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = DatumDrawables.flatPlate(context, DatumTokens.WELL, DatumTokens.PROVEN, DatumTokens.RADIUS_WELL_DP)
+            setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
+        }
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        col.addView(TextView(context).apply {
+            text = "Casting · ${launch.adapter.displayTitle()}"
+            setTextColor(DatumTokens.PROVEN)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+        })
+        col.addView(TextView(context).apply {
+            text = "Sealed as primary adapter for this display"
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+        })
+        card.addView(col)
+        card.addView(
+            makeFlatBtn(context, "Adapters", DatumTokens.PLATE, DatumTokens.INK_SECONDARY, DatumTokens.RULE) { onShowCandidates() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = context.dp(6)
+            }
+        )
+        card.addView(
+            makeFlatBtn(context, "Stop", DatumTokens.PLATE, DatumTokens.STOP, DatumTokens.STOP) { onStop() }
+        )
+        return card
+    }
+
+    private fun makeFlatBtn(
+        context: Context,
+        label: String,
+        bg: Int,
+        fg: Int,
+        stroke: Int,
+        onClick: () -> Unit
+    ): TextView = TextView(context).apply {
+        text = label
+        setTextColor(fg)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        typeface = EntropicCastTheme.FONT_MEDIUM
+        gravity = Gravity.CENTER
+        maxLines = 1
+        setPadding(context.dp(10), context.dp(9), context.dp(10), context.dp(9))
+        background = DatumDrawables.flatPlate(context, bg, stroke, DatumTokens.RADIUS_WELL_DP)
+        setOnClickListener { onClick() }
+    }
+}

@@ -1,10 +1,16 @@
 package com.entropic.cast.stream
 
 import android.os.SystemClock
+import com.entropic.cast.capture.ScreenCaptureHub
 import com.entropic.cast.capture.ScreenCapturePermission
-import com.entropic.cast.conduit.CastSlot
+import com.entropic.cast.conduit.CaptureSource
+import com.entropic.cast.conduit.CastPipelineIR
+import com.entropic.cast.conduit.CastPipelineIrCompiler
 import com.entropic.cast.conduit.CompiledCastAdapter
+import com.entropic.cast.conduit.PackContainer
 import com.entropic.cast.conduit.SinkGlovebox
+import com.entropic.cast.conduit.SinkVector
+import com.entropic.cast.conduit.TalkProtocol
 import com.entropic.cast.diag.AuditRunner
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
@@ -12,8 +18,8 @@ import com.entropic.cast.probe.AirPlayRtspClient
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Launches every cast mode through [CastStreamHandler], so the app has a
- * single race-free path from button to running stream.
+ * Launches every cast mode through [CastStreamHandler], executing compiled 7-slot
+ * [CastPipelineIR] assemblies (as well as preserving legacy manual Debug/Audit paths).
  */
 class CastLauncher(
     private val handler: CastStreamHandler,
@@ -24,54 +30,76 @@ class CastLauncher(
     private val onMasterLog: (tag: String, message: String) -> Unit,
     private val onProbeLog: (ProbeLogEntry) -> Unit
 ) {
-    /** Launches a ConduitCube-compiled adapter using the exact same race-free handler path. */
+    /** Executes a compiled 7-slot [CastPipelineIR] through the single-active-cast mutex. */
+    fun startPipeline(
+        ir: CastPipelineIR,
+        captureHub: ScreenCaptureHub? = null,
+        captureFallback: ScreenCapturePermission? = null,
+        onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)? = null
+    ): Boolean {
+        val host = ir.link.targetHost
+        return when (ir.talk.protocol) {
+            TalkProtocol.AIRPLAY_CLASSIC -> startAirPlay(
+                host = host,
+                capture = if (ir.video.captureSource == CaptureSource.LIVE_SCREEN) captureFallback else null,
+                captureHub = if (ir.video.captureSource == CaptureSource.LIVE_SCREEN) captureHub else null,
+                useQ3232Override = ir.pack.useQ3232Timestamps,
+                videoProfileOverride = ir.video.airPlayProfile,
+                mirrorLatencyMs = ir.sustain.mirrorLatencyMs,
+                rtspPort = ir.talk.rtspPort,
+                mirrorPort = ir.talk.mirrorPort,
+                rtspMaxAttempts = ir.talk.rtspMaxAttempts,
+                rtspCooldownMs = ir.talk.rtspCooldownMs,
+                heartbeatMs = ir.sustain.heartbeatMs,
+                keepAliveMs = ir.sustain.rtspKeepAliveMs,
+                queueDepth = ir.send.queueDepth,
+                onTransientCooldown = onTransientCooldown,
+                onStartOutcome = onStartOutcome
+            )
+            TalkProtocol.UPNP_AVTRANSPORT -> {
+                val mode = if (ir.pack.container == PackContainer.HLS_LIVE) {
+                    CastStreamHandler.Mode.HLS
+                } else {
+                    CastStreamHandler.Mode.MPEGTS
+                }
+                startDlnaPipeline(ir, mode, captureHub, onStartOutcome)
+            }
+        }
+    }
+
+    /** Convenience bridge compiling and launching a [CompiledCastAdapter]. */
     fun startAdapter(
         adapter: CompiledCastAdapter,
         host: String,
         glovebox: SinkGlovebox,
         capture: ScreenCapturePermission? = null,
-        onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null
+        vec: SinkVector? = null,
+        captureHub: ScreenCaptureHub? = null,
+        captureSource: CaptureSource = CaptureSource.LIVE_SCREEN,
+        onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)? = null
     ): Boolean {
-        val lane = adapter.laneKey()
-        return when {
-            lane == "airplay" -> {
-                val vidProfile = adapter.recipes[CastSlot.VIDEO]?.videoProfile ?: udpStreamer.videoProfile
-                val useQ32 = adapter.recipes[CastSlot.PACK]?.useQ3232Timestamps ?: udpStreamer.useQ3232Timestamps
-                startAirPlay(
-                    host = host,
-                    capture = capture,
-                    useQ3232Override = useQ32,
-                    videoProfileOverride = vidProfile,
-                    mirrorLatencyMs = glovebox.mirrorLatencyMs,
-                    onTransientCooldown = onTransientCooldown
-                )
-            }
-            adapter.recipes[CastSlot.PACK]?.muxProfile != null -> {
-                val ctrlUrl = adapter.compiledParams["controlUrl"]?.takeIf { it.isNotBlank() }
-                    ?: glovebox.avTransportControlUrl.takeIf { it.isNotBlank() }
-                startDlna(host, MuxProfile.MPEG_TS.modeKey, CastStreamHandler.Mode.MPEGTS, ctrlUrl)
-            }
-            adapter.compiledParams["path"] == "/live.m3u8" -> {
-                val ctrlUrl = adapter.compiledParams["controlUrl"]?.takeIf { it.isNotBlank() }
-                    ?: glovebox.avTransportControlUrl.takeIf { it.isNotBlank() }
-                startDlna(host, "hls", CastStreamHandler.Mode.HLS, ctrlUrl)
-            }
-            else -> {
-                handler.emit(ProbeLevel.WARN, "CONDUIT_EXEC", "Unsupported adapter lane '$lane'")
-                false
-            }
-        }
+        val effectiveVec = vec ?: SinkVector(
+            fingerprint = adapter.fingerprint,
+            displayLabel = host,
+            targetHost = host,
+            avTransportControlUrl = adapter.compiledParams["controlUrl"].orEmpty()
+        )
+        val ir = CastPipelineIrCompiler.compileIr(adapter, effectiveVec, glovebox, captureSource)
+        return startPipeline(ir, captureHub = captureHub, captureFallback = capture, onTransientCooldown = onTransientCooldown, onStartOutcome = onStartOutcome)
     }
 
-    /** True when a start was authorized; false = the handler refused (same-mode start already pending). */
+    /** Legacy manual / debug launcher preserved intact. */
     fun startCast(
         mode: CastStreamHandler.Mode,
         host: String,
         linkInfo: String = "",
         capture: ScreenCapturePermission? = null,
-        dlnaControlUrl: String? = null
+        dlnaControlUrl: String? = null,
+        captureHub: ScreenCaptureHub? = null
     ): Boolean = when (mode) {
-        CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host, capture)
+        CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host, capture, captureHub = captureHub)
         CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS, dlnaControlUrl)
         CastStreamHandler.Mode.MPEGTS -> startDlna(host, MuxProfile.MPEG_TS.modeKey, CastStreamHandler.Mode.MPEGTS, dlnaControlUrl)
         CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo)
@@ -89,28 +117,40 @@ class CastLauncher(
     private fun startAirPlay(
         host: String,
         capture: ScreenCapturePermission?,
+        captureHub: ScreenCaptureHub? = null,
         useQ3232Override: Boolean? = null,
         videoProfileOverride: AirPlayVideoProfile? = null,
         mirrorLatencyMs: Int = 90,
-        onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null
+        rtspPort: Int = 7000,
+        mirrorPort: Int = ClassicMirrorClient.MIRROR_PORT,
+        rtspMaxAttempts: Int = 3,
+        rtspCooldownMs: Long = 5_000L,
+        heartbeatMs: Long = 1_000L,
+        keepAliveMs: Long = 3_000L,
+        queueDepth: Int = 2,
+        onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)? = null
     ): Boolean {
         if (!validateTargetHost(host, "AIRPLAY")) return false
         val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return false
         val mirrorClient = ClassicMirrorClient(onProbeLog)
         val useQ3232 = useQ3232Override ?: udpStreamer.useQ3232Timestamps
         val videoProfile = videoProfileOverride ?: udpStreamer.videoProfile
+        val maxTry = rtspMaxAttempts.coerceIn(1, 5)
+        val cooldown = rtspCooldownMs.coerceIn(1_000L, 15_000L)
         Thread({
             var responder: AirPlayTimingResponder? = null
             var mirrorNtp: AirPlayTimingResponder? = null
             var mirror: ClassicMirrorClient.MirrorLink? = null
             try {
-                Thread.sleep(400)
+                Thread.sleep(350)
                 if (!ticket.stillValid) return@Thread
                 val bootClock = { SystemClock.elapsedRealtimeNanos() }
                 val r = AirPlayTimingResponder(clock = bootClock, onLog = onProbeLog)
                 responder = r
                 if (!r.start()) {
                     handler.abandon(ticket, "timing/control ports unavailable")
+                    onStartOutcome?.invoke(false, "timing/control ports unavailable")
                     return@Thread
                 }
                 val mn = AirPlayTimingResponder(
@@ -123,34 +163,34 @@ class CastLauncher(
                 if (!mn.start()) {
                     r.stop()
                     handler.abandon(ticket, "mirror NTP port ${AirPlayPorts.MIRROR_TIMING} unavailable")
+                    onStartOutcome?.invoke(false, "mirror NTP port unavailable")
                     return@Thread
                 }
 
                 val tsMode = if (useQ3232) "q3232" else "bootUs"
-                val cfgSummary = "tsMode=$tsMode rtsp7000=required profile=${videoProfile.id}"
+                val cfgSummary = "tsMode=$tsMode rtspPort=$rtspPort mirrorPort=$mirrorPort profile=${videoProfile.id}"
                 handler.emit(ProbeLevel.INFO, "PHASE_A_CONFIG", cfgSummary)
                 onMasterLog("PHASE_A_CONFIG", cfgSummary)
 
-                // D4 confirmed on Q-713: TCP 7100 HTTP handler stays inactive until RTSP 7000 completes.
-                var res = rtspClient.executeRtspHandshake(host, 7000)
+                var res = rtspClient.executeRtspHandshake(host, rtspPort)
                 var rtspAttempt = 1
-                while (!(res.success && res.serverUdpPort > 0) && rtspAttempt < 3 && ticket.stillValid) {
+                while (!(res.success && res.serverUdpPort > 0) && rtspAttempt < maxTry && ticket.stillValid) {
                     val isRefused = res.summary.contains("ECONNREFUSED", ignoreCase = true)
                     handler.emit(
                         ProbeLevel.WARN, "AIRPLAY",
                         if (isRefused) {
-                            "Dongle RTSP port 7000 is closed (ECONNREFUSED, attempt $rtspAttempt/3) - retrying in 5s"
+                            "RTSP port $rtspPort closed (ECONNREFUSED, attempt $rtspAttempt/$maxTry) - retrying in ${cooldown / 1000}s"
                         } else {
-                            "RTSP handshake attempt $rtspAttempt refused - retry ${rtspAttempt + 1}/3 in 5s"
+                            "RTSP handshake attempt $rtspAttempt refused - retry ${rtspAttempt + 1}/$maxTry in ${cooldown / 1000}s"
                         }
                     )
                     var slept = 0L
-                    while (slept < 5000L && ticket.stillValid) {
+                    while (slept < cooldown && ticket.stillValid) {
                         Thread.sleep(100L)
                         slept += 100L
                     }
                     if (!ticket.stillValid) { r.stop(); mn.stop(); return@Thread }
-                    res = rtspClient.executeRtspHandshake(host, 7000)
+                    res = rtspClient.executeRtspHandshake(host, rtspPort)
                     rtspAttempt++
                 }
                 onMasterLog("AIRPLAY_RTSP", res.summary)
@@ -158,16 +198,15 @@ class CastLauncher(
                     r.stop(); mn.stop()
                     val isRefused = res.summary.contains("ECONNREFUSED", ignoreCase = true)
                     if (isRefused) {
-                        onTransientCooldown?.invoke("ECONNREFUSED_7000", "after $rtspAttempt attempt(s)")
+                        onTransientCooldown?.invoke("ECONNREFUSED_$rtspPort", "after $rtspAttempt attempt(s)")
                     }
-                    handler.abandon(
-                        ticket,
-                        if (isRefused) {
-                            "dongle RTSP port 7000 is closed (ECONNREFUSED) after $rtspAttempt attempt(s) - wait a minute or power-cycle the receiver"
-                        } else {
-                            "RTSP handshake failed after $rtspAttempt attempt(s) - receiver may still be tearing down; wait a minute"
-                        }
-                    )
+                    val failMsg = if (isRefused) {
+                        "RTSP port $rtspPort closed (ECONNREFUSED) after $rtspAttempt attempt(s)"
+                    } else {
+                        "RTSP handshake failed after $rtspAttempt attempt(s): ${res.summary}"
+                    }
+                    handler.abandon(ticket, failMsg)
+                    onStartOutcome?.invoke(false, failMsg)
                     return@Thread
                 }
                 if (!ticket.stillValid) {
@@ -175,32 +214,80 @@ class CastLauncher(
                     return@Thread
                 }
                 val sessionRef = java.util.concurrent.atomic.AtomicReference<AirPlaySession?>(null)
-                val link = mirrorClient.start(host, latencyMs = mirrorLatencyMs) { reason ->
+                val link = mirrorClient.start(host, port = mirrorPort, latencyMs = mirrorLatencyMs) { reason ->
                     sessionRef.get()?.onTransportLost(reason)
                 }
                 if (link == null) {
                     r.stop(); mn.stop()
                     if (ticket.stillValid) rtspClient.disconnect()
-                    handler.abandon(ticket, "classic mirroring link (7100) failed")
+                    handler.abandon(ticket, "classic mirroring link ($mirrorPort) failed")
+                    onStartOutcome?.invoke(false, "classic mirroring link ($mirrorPort) failed")
                     return@Thread
                 }
                 mirror = link
-                val session = AirPlaySession(handler, rtspClient, udpStreamer, r, mn, mirrorClient, link, useQ3232, videoProfile)
+                val session = AirPlaySession(
+                    handler = handler,
+                    rtsp = rtspClient,
+                    udp = udpStreamer,
+                    responder = r,
+                    mirrorNtp = mn,
+                    mirrorClient = mirrorClient,
+                    mirror = link,
+                    mirrorPort = mirrorPort,
+                    useQ3232 = useQ3232,
+                    videoProfile = videoProfile,
+                    heartbeatMs = heartbeatMs,
+                    keepAliveMs = keepAliveMs,
+                    queueDepth = queueDepth
+                )
                 sessionRef.set(session)
                 if (!handler.activate(ticket, session)) {
                     mirrorClient.stop(link); r.stop(); mn.stop()
                     if (ticket.stillValid) rtspClient.disconnect()
                     return@Thread
                 }
-                session.start(host, capture)
+                session.start(host, capture, captureHub)
+                onStartOutcome?.invoke(true, "AirPlay mirroring active ($host:$mirrorPort)")
             } catch (t: Throwable) {
                 mirrorClient.stop(mirror)
                 responder?.stop()
                 mirrorNtp?.stop()
                 if (ticket.stillValid) rtspClient.disconnect()
                 handler.abandon(ticket, "AirPlay start error: ${t.message}")
+                onStartOutcome?.invoke(false, "AirPlay start error: ${t.message}")
             }
         }, "airplay-launcher").apply { isDaemon = true; start() }
+        return true
+    }
+
+    private fun startDlnaPipeline(
+        ir: CastPipelineIR,
+        mode: CastStreamHandler.Mode,
+        captureHub: ScreenCaptureHub?,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)?
+    ): Boolean {
+        val host = ir.link.targetHost
+        if (!validateTargetHost(host, "CAST")) return false
+        val ticket = handler.beginStart(mode, "${mode.label} pipeline start") ?: return false
+        Thread({
+            try {
+                Thread.sleep(300)
+                if (!ticket.stillValid) return@Thread
+                val ctrlUrl = ir.talk.avTransportControlUrl.takeIf { it.isNotBlank() }
+                val session = DlnaSession(mode, streamServer, host, ctrlUrl)
+                if (!handler.activate(ticket, session)) return@Thread
+                session.startPipeline(ir, captureHub) { ok, msg ->
+                    if (session.wasKilled()) return@startPipeline
+                    handler.emit(if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg)
+                    onMasterLog(if (mode == CastStreamHandler.Mode.HLS) "DLNA_HLS" else "DLNA_MPEGTS", msg)
+                    onStartOutcome?.invoke(ok, msg)
+                    if (!ok) handler.stopMode(mode, "cast start failed: $msg")
+                }
+            } catch (t: Throwable) {
+                handler.abandon(ticket, "${mode.label} start error: ${t.message}")
+                onStartOutcome?.invoke(false, "${mode.label} start error: ${t.message}")
+            }
+        }, "dlna-pipeline-launcher").apply { isDaemon = true; start() }
         return true
     }
 
@@ -250,10 +337,6 @@ class CastLauncher(
     }
 }
 
-/**
- * AirPlay cast: RTSP 7000 control link + TCP 7100 video stream + keep-alive watchdog.
- * TCP 7100 socket close is deferred until the video writer thread drains/exits (D5).
- */
 private class AirPlaySession(
     private val handler: CastStreamHandler,
     private val rtsp: AirPlayRtspClient,
@@ -262,8 +345,12 @@ private class AirPlaySession(
     private val mirrorNtp: AirPlayTimingResponder,
     private val mirrorClient: ClassicMirrorClient,
     private val mirror: ClassicMirrorClient.MirrorLink,
+    private val mirrorPort: Int = ClassicMirrorClient.MIRROR_PORT,
     private val useQ3232: Boolean = false,
-    private val videoProfile: AirPlayVideoProfile = AirPlayVideoProfile.DEFAULT_720P
+    private val videoProfile: AirPlayVideoProfile = AirPlayVideoProfile.DEFAULT_720P,
+    private val heartbeatMs: Long = 1_000L,
+    private val keepAliveMs: Long = 3_000L,
+    private val queueDepth: Int = 2
 ) : CastStreamHandler.ManagedStream {
     override val mode = CastStreamHandler.Mode.AIRPLAY
     private val sessionLock = Any()
@@ -282,7 +369,6 @@ private class AirPlaySession(
 
     private fun closeMirrorOnce() {
         closeMirrorOnly()
-        // Fail-safe order: only send RTSP TEARDOWN after TCP 7100 is closed.
         sendAbortOnce(lastStopReason)
     }
 
@@ -302,7 +388,7 @@ private class AirPlaySession(
         handler.stopMode(mode, reason)
     }
 
-    fun start(host: String, capture: ScreenCapturePermission?) {
+    fun start(host: String, capture: ScreenCapturePermission?, captureHub: ScreenCaptureHub?) {
         val shouldStart = synchronized(sessionLock) {
             if (killed.get() || udpStarted) {
                 false
@@ -310,7 +396,7 @@ private class AirPlaySession(
                 udpStarted = true
                 udp.startStreaming(
                     host = host,
-                    port = ClassicMirrorClient.MIRROR_PORT,
+                    port = mirrorPort,
                     mirror = mirror,
                     capture = capture,
                     useQ3232Override = useQ3232,
@@ -323,7 +409,10 @@ private class AirPlaySession(
                             handler.emit(ProbeLevel.INFO, "AIRPLAY", "Video stream stopped ($reason) - cleaning up session")
                             handler.stopMode(mode, "video stopped: $reason")
                         }
-                    }
+                    },
+                    captureHub = captureHub,
+                    heartbeatMs = heartbeatMs,
+                    queueDepth = queueDepth
                 )
                 true
             }
@@ -332,10 +421,11 @@ private class AirPlaySession(
             if (killed.get()) closeMirrorOnce()
             return
         }
+        val sleepKa = keepAliveMs.coerceIn(1_000L, 10_000L)
         val wt = Thread({
             while (udp.isRunning() && rtsp.isConnected() && !killed.get()) {
                 try {
-                    Thread.sleep(3000)
+                    Thread.sleep(sleepKa)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
@@ -346,7 +436,7 @@ private class AirPlaySession(
                 }
                 if (rtsp.isConnected() && !rtsp.sendKeepAlive()) {
                     if (!killed.get()) {
-                        handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Control link lost - AirPlay session stopped (see RTSP_CLOSE for the reason)")
+                        handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Control link lost - AirPlay session stopped")
                         handler.stopMode(mode, "AirPlay control link lost")
                     }
                     return@Thread
@@ -378,8 +468,6 @@ private class AirPlaySession(
             shouldCloseNow = !udpStarted
         }
         wt?.interrupt()
-        // If start() never handed ownership to udp, close TCP 7100 now (which triggers TEARDOWN).
-        // Otherwise udp closes TCP 7100 after writer join, and closeMirrorOnce() triggers TEARDOWN.
         if (shouldCloseNow) {
             closeMirrorOnce()
         }
@@ -395,7 +483,6 @@ private class AirPlaySession(
     override fun isAlive() = !killed.get() && (udp.isRunning() || rtsp.isConnected())
 }
 
-/** DLNA cast (HLS / MPEG-TS): local HTTP server. Fail-safe sends UPnP Stop on any exit. */
 private class DlnaSession(
     override val mode: CastStreamHandler.Mode,
     private val server: TestStreamServer,
@@ -404,22 +491,17 @@ private class DlnaSession(
 ) : CastStreamHandler.ManagedStream {
     private val killed = AtomicBoolean(false)
     private val abortSent = AtomicBoolean(false)
-
-    /**
-     * The server bind is async (startServer + settle sleep inside
-     * pushDlnaTestCast), so a plain isAlive() reports false for the first few
-     * hundred milliseconds of a perfectly healthy cast - the handler's prune
-     * query then logged "ended on its own", dropped the session from the
-     * registry, and left the cast running but unstoppable. Alive until the
-     * deadline unless explicitly killed.
-     */
     private val startDeadlineMs = System.currentTimeMillis() + START_GRACE_MS
 
-    /** True once stop() latched; a start callback arriving after that is moot (superseded). */
     fun wasKilled(): Boolean = killed.get()
 
+    fun startPipeline(ir: CastPipelineIR, captureHub: ScreenCaptureHub?, onDone: (Boolean, String) -> Unit) {
+        if (killed.get()) return
+        server.pushPipelineCast(ir, captureHub, onDone)
+    }
+
     fun start(modeKey: String, onDone: (Boolean, String) -> Unit) {
-        if (killed.get()) return // stop() already ran before start(): never come alive
+        if (killed.get()) return
         server.pushDlnaTestCast(targetHost, mode = modeKey, controlUrlOverride = controlUrlOverride, onDone = onDone)
     }
 
@@ -431,7 +513,7 @@ private class DlnaSession(
 
     override fun sendAbortToReceiver(reason: String) {
         if (abortSent.compareAndSet(false, true)) {
-            server.sendDlnaStop(targetHost, controlUrlOverride = controlUrlOverride) // cut the receiver side too, not just our HTTP server
+            server.sendDlnaStop(targetHost, controlUrlOverride = controlUrlOverride)
         }
     }
 
@@ -443,7 +525,6 @@ private class DlnaSession(
     }
 }
 
-/** Audit run: occupies the same exclusivity domain because its steps cast too. */
 private class AuditSession(private val audit: AuditRunner) : CastStreamHandler.ManagedStream {
     override val mode = CastStreamHandler.Mode.AUDIT
     override fun stop() = audit.requestStop()

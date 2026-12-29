@@ -16,8 +16,11 @@ internal class AirPlayMirrorWriter(
     private val pool: SessionBufferPool,
     private val connId: Int,
     private val stopFlag: AtomicBoolean,
-    private val onWriteError: (Throwable) -> Unit
+    private val onWriteError: (Throwable) -> Unit,
+    private val maxPendingVideo: Int = MAX_PENDING_VIDEO
 ) {
+    private val queueCap: Int = maxPendingVideo.coerceIn(1, 6)
+
     private class Frame(
         val buf: ByteArray,
         val len: Int,
@@ -88,10 +91,10 @@ internal class AirPlayMirrorWriter(
                     }
                     if (isKey) {
                         waitingForIdr = false
-                        while (pendingVideoFrames >= MAX_PENDING_VIDEO) {
+                        while (pendingVideoFrames >= queueCap) {
                             if (!evictOldestVideoLocked()) break
                         }
-                    } else if (pendingVideoFrames >= MAX_PENDING_VIDEO) {
+                    } else if (pendingVideoFrames >= queueCap) {
                         waitingForIdr = true
                         droppedPackets.incrementAndGet()
                         pool.release(buf)

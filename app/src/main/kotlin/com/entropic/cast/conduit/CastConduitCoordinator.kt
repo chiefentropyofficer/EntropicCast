@@ -7,21 +7,90 @@ import com.entropic.cast.model.ActiveWifiLink
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 
+enum class CandidateStatus(val badge: String) {
+    READY("Ready"),
+    CASTING("Casting..."),
+    FAILED_BLACK("Black"),
+    FAILED_LOADING("Loading"),
+    FAILED_OTHER("Failed"),
+    HEALED("Healed"),
+    SEALED("Sealed")
+}
+
+data class CandidateDeckEntry(
+    val index: Int,
+    val adapter: CompiledCastAdapter,
+    val ir: CastPipelineIR,
+    val status: CandidateStatus = CandidateStatus.READY,
+    val isSealed: Boolean = false,
+    val isHealed: Boolean = false,
+    val lastDiagnosis: String = ""
+)
+
+data class PreparedLaunch(
+    val deckIndex: Int,
+    val adapter: CompiledCastAdapter,
+    val ir: CastPipelineIR,
+    val glovebox: SinkGlovebox,
+    val startSeq: Long
+)
+
+sealed class FeedbackOutcome {
+    data class Sealed(
+        val snapshot: ConduitUiSnapshot,
+        val adapter: CompiledCastAdapter,
+        val summary: String
+    ) : FeedbackOutcome()
+
+    data class AdvanceToCandidate(
+        val snapshot: ConduitUiSnapshot,
+        val nextIndex: Int,
+        val nextEntry: CandidateDeckEntry,
+        val diagnosis: String
+    ) : FeedbackOutcome()
+
+    data class SelfHealed(
+        val snapshot: ConduitUiSnapshot,
+        val healResult: HealResult,
+        val nextIndex: Int,
+        val nextEntry: CandidateDeckEntry,
+        val diagnosis: String
+    ) : FeedbackOutcome()
+
+    data class Blocked(
+        val snapshot: ConduitUiSnapshot,
+        val reason: String,
+        val diagnosis: String
+    ) : FeedbackOutcome()
+
+    data object NoActive : FeedbackOutcome()
+}
+
 data class ConduitUiSnapshot(
     val fingerprint: String = "",
     val label: String = "",
+    val targetHost: String = "",
+    val stackArchetype: String = "",
     val candidateCount: Int = 0,
     val selectedRank: Int = 0,
     val activeSummary: String = "Not probed yet",
     val sealedSummary: String = "None",
+    val hasSealedPrimary: Boolean = false,
     val quarantinedCount: Int = 0,
     val hasPrev: Boolean = false,
-    val blockedByDrmWall: Boolean = false
+    val blockedByDrmWall: Boolean = false,
+    val proxyIntercepted: Boolean = false,
+    val solved: Boolean = false,
+    val healPassCount: Int = 0,
+    val lastHealSummary: String = "",
+    val blockerReason: String = "",
+    val deck: List<CandidateDeckEntry> = emptyList()
 )
 
 /**
- * Single orchestrator wiring Probe -> SinkVector -> CastCubeCompiler -> CastEliminationChamber
- * -> SinkGlovebox -> CastAdapterStore -> SessionTimeline telemetry.
+ * Single orchestrator wiring Stack Probe v2 -> SinkVector -> CastCubeCompiler
+ * -> CastPipelineIR -> CastEliminationChamber -> MasterLogSelfHealer
+ * -> SinkGlovebox -> CastAdapterStore -> SessionTimeline.
  */
 class CastConduitCoordinator(
     private val context: Context,
@@ -38,17 +107,51 @@ class CastConduitCoordinator(
     private var lastHasPrev: Boolean = false
     private var lastBlockedByDrm: Boolean = false
 
+    // Home top-3 candidate deck & self-heal session state
+    private var solvedForCurrentTarget: Boolean = false
+    private var activeDeck: List<CandidateDeckEntry> = emptyList()
+    private val triedIrHashes = LinkedHashSet<String>()
+    private val attemptLedger = ArrayList<AttemptRecord>()
+    private var sessionHealPass: Int = 0
+    private var lastHealBanner: String = ""
+    private var lastBlockerReason: String = ""
+    private var captureSourceMode: CaptureSource = CaptureSource.LIVE_SCREEN
+
+    fun getCaptureSource(): CaptureSource = synchronized(lock) { captureSourceMode }
+
+    fun setCaptureSource(source: CaptureSource): ConduitUiSnapshot {
+        synchronized(lock) {
+            captureSourceMode = source
+            val vec = lastVector
+            val box = lastGlovebox
+            if (vec != null && box != null && activeDeck.isNotEmpty()) {
+                activeDeck = activeDeck.map { entry ->
+                    entry.copy(ir = CastPipelineIrCompiler.compileIr(entry.adapter, vec, box, source))
+                }
+            }
+            return uiSnapshotLocked()
+        }
+    }
+
+    /**
+     * Ingests a Stack Probe v2 snapshot, builds the receiver SinkVector, loads persisted
+     * chamber/glovebox/sealed primary, and prepares for user-confirmed Conduit solving.
+     */
     fun onProbeSnapshot(snap: SinkProbeSnapshot, link: ActiveWifiLink): ConduitUiSnapshot {
         val myGen = synchronized(lock) { ++targetGen }
         val fp = SinkFingerprint.compute(snap)
         val enc = CodecToolbox.discoverVideoEncoders(CodecToolbox.MIME_AVC, 1280, 720).firstOrNull()
         val label = snap.upnpFriendlyName
+            .ifBlank { snap.tizenModel }
+            .ifBlank { snap.rokuModel }
             .ifBlank { snap.upnpModelName }
             .ifBlank { "Receiver $fp" }
+
         val vec = SinkVector(
             fingerprint = fp,
             displayLabel = label,
             targetHost = snap.targetHost,
+            stackArchetype = snap.stackArchetype,
             wifiConnected = link.connected,
             hasInternet = link.hasInternet,
             phoneIp = link.phoneIp,
@@ -56,18 +159,36 @@ class CastConduitCoordinator(
             frequencyMhz = link.frequencyMhz,
             rssiDbm = link.rssiDbm,
             linkSpeedMbps = link.linkSpeedMbps,
+            proxyIntercepted = snap.proxyIntercepted,
             openPorts = snap.openPorts,
+            ssdpLocations = snap.ssdpLocations,
+            ssdpServerHeader = snap.ssdpServerHeader,
             upnpUdn = snap.upnpUdn,
+            upnpManufacturer = snap.upnpManufacturer,
             upnpServices = snap.upnpServices,
             avTransportControlUrl = snap.avTransportControlUrl,
+            avTransportEventSubUrl = snap.avTransportEventSubUrl,
+            connectionManagerControlUrl = snap.connectionManagerControlUrl,
+            dlnaSinkMimes = snap.dlnaSinkMimes,
+            dialApplicationUrl = snap.dialApplicationUrl,
             mdnsReplies = snap.mdnsReplies,
+            mdnsTxt = snap.mdnsTxt,
+            airPlayPort = snap.airPlayPort,
             airPlayServerHeader = snap.airPlayServerHeader,
             airPlayStreamWidth = snap.airPlayStreamWidth,
             airPlayStreamHeight = snap.airPlayStreamHeight,
             airPlayFeaturesHex = snap.airPlayFeaturesHex,
             airPlayRequiresFairPlay = snap.airPlayRequiresFairPlay,
+            airPlayHapPairable = snap.airPlayHapPairable,
+            airPlayRtspResponded = snap.airPlayRtspResponded,
             port7100DirectXmlOk = snap.port7100DirectXmlOk,
             castTls8009Open = snap.castTls8009Open,
+            tizenOs = snap.tizenOs,
+            tizenModel = snap.tizenModel,
+            tizenTokenAuth = snap.tizenTokenAuth,
+            rokuModel = snap.rokuModel,
+            androidTvCertCn = snap.androidTvCertCn,
+            msMice7250Open = snap.msMice7250Open,
             hasHwAvcEncoder = enc?.isHardware == true,
             encoderName = enc?.name.orEmpty(),
             encoderMaxWidth = enc?.maxWidth ?: 1280,
@@ -77,8 +198,21 @@ class CastConduitCoordinator(
 
         val chamber = CastEliminationChamber.load(context, fp)
         var glovebox = SinkGloveboxStore.load(context, fp)
+        var boxDirty = false
         if (snap.avTransportControlUrl.isNotBlank() && glovebox.avTransportControlUrl != snap.avTransportControlUrl) {
-            glovebox = glovebox.copy(avTransportControlUrl = snap.avTransportControlUrl, updatedAtMs = System.currentTimeMillis())
+            glovebox = glovebox.copy(avTransportControlUrl = snap.avTransportControlUrl)
+            boxDirty = true
+        }
+        if (snap.connectionManagerControlUrl.isNotBlank() && glovebox.connectionManagerControlUrl != snap.connectionManagerControlUrl) {
+            glovebox = glovebox.copy(connectionManagerControlUrl = snap.connectionManagerControlUrl)
+            boxDirty = true
+        }
+        if (snap.avTransportEventSubUrl.isNotBlank() && glovebox.avTransportEventSubUrl != snap.avTransportEventSubUrl) {
+            glovebox = glovebox.copy(avTransportEventSubUrl = snap.avTransportEventSubUrl)
+            boxDirty = true
+        }
+        if (boxDirty) {
+            glovebox = glovebox.copy(updatedAtMs = System.currentTimeMillis())
             SinkGloveboxStore.save(context, glovebox)
         }
         val sealed = CastAdapterStore.loadPrimary(context, fp)
@@ -87,7 +221,27 @@ class CastConduitCoordinator(
         SessionTimeline.state("CONDUIT_PROBE", vec.compactSummary())
         log(ProbeLevel.INFO, "CONDUIT_PROBE", vec.compactSummary())
 
-        return resolveInternal(myGen, vec, chamber, glovebox, sealed, hasPrev)
+        synchronized(lock) {
+            if (targetGen != myGen) return uiSnapshotLocked()
+            lastVector = vec
+            lastChamber = chamber
+            lastGlovebox = glovebox
+            lastSealed = sealed
+            lastHasPrev = hasPrev
+            lastCandidates = emptyList()
+            selectedIndex = 0
+            lastBlockedByDrm = vec.drmWallDetected
+            solvedForCurrentTarget = false
+            activeDeck = emptyList()
+            triedIrHashes.clear()
+            attemptLedger.clear()
+            sessionHealPass = 0
+            lastHealBanner = glovebox.lastHealSummary
+            lastBlockerReason = if (vec.proxyIntercepted) {
+                "Local VPN/firewall proxy intercepted LAN traffic to ${vec.targetHost}. Bypass RFC1918/local LAN in your VPN app and re-probe."
+            } else ""
+            return uiSnapshotLocked()
+        }
     }
 
     fun clearCurrentTarget(label: String = ""): ConduitUiSnapshot {
@@ -101,6 +255,13 @@ class CastConduitCoordinator(
             lastSealed = null
             lastHasPrev = false
             lastBlockedByDrm = false
+            solvedForCurrentTarget = false
+            activeDeck = emptyList()
+            triedIrHashes.clear()
+            attemptLedger.clear()
+            sessionHealPass = 0
+            lastHealBanner = ""
+            lastBlockerReason = ""
         }
         return ConduitUiSnapshot(
             label = label,
@@ -108,13 +269,18 @@ class CastConduitCoordinator(
         )
     }
 
-    fun resolveForCurrent(): ConduitUiSnapshot {
+    /**
+     * Solves for up to [maxCount] strongest genuinely distinct Display Adapter candidates
+     * and compiles each into an executable 7-slot [CastPipelineIR].
+     */
+    fun solveTopCandidates(maxCount: Int = 3): ConduitUiSnapshot {
         val myGen: Long
         val vec: SinkVector
         val chamber: CastEliminationChamberState
         val glovebox: SinkGlovebox
         val sealed: ResolvedCastAdapter?
         val hasPrev: Boolean
+        val capSrc: CaptureSource
         synchronized(lock) {
             vec = lastVector ?: return uiSnapshotLocked()
             myGen = targetGen
@@ -122,92 +288,145 @@ class CastConduitCoordinator(
             glovebox = lastGlovebox ?: SinkGloveboxStore.load(context, vec.fingerprint)
             sealed = lastSealed ?: CastAdapterStore.loadPrimary(context, vec.fingerprint)
             hasPrev = lastHasPrev
+            capSrc = captureSourceMode
         }
-        return resolveInternal(myGen, vec, chamber, glovebox, sealed, hasPrev)
-    }
 
-    private fun promoteSealed(
-        vec: SinkVector,
-        chamber: CastEliminationChamberState,
-        compiledCandidates: List<CompiledCastAdapter>,
-        sealed: ResolvedCastAdapter?
-    ): List<CompiledCastAdapter> {
-        if (sealed == null || !sealed.scorecard.sightGatePassed || sealed.chosenRecipeIds.isEmpty()) {
-            return compiledCandidates
+        if (vec.proxyIntercepted) {
+            val reason = "VPN/proxy intercept detected on ${vec.targetHost}. Disable or bypass local LAN in your VPN app, then Run Probe again."
+            log(ProbeLevel.WARN, "CONDUIT_SOLVE", reason)
+            SessionTimeline.state("CONDUIT_SOLVE", "fp=${vec.fingerprint} blocked=vpn_intercept")
+            return synchronized(lock) {
+                if (targetGen == myGen) {
+                    solvedForCurrentTarget = true
+                    activeDeck = emptyList()
+                    lastBlockerReason = reason
+                }
+                uiSnapshotLocked()
+            }
         }
-        val existingIdx = compiledCandidates.indexOfFirst { it.adapterKey == sealed.adapterKey }
-        if (existingIdx == 0) return compiledCandidates
-        if (existingIdx > 0) {
-            val promoted = compiledCandidates[existingIdx]
-            return listOf(promoted) + compiledCandidates.filterIndexed { idx, _ -> idx != existingIdx }
-        }
-        // Re-compile sealed recipe tuple so typed fields (videoProfile/muxProfile/q3232) stay intact.
-        val pinned = CastCubeCompiler.compile(
+
+        val compiled = CastCubeCompiler.compile(
             CompileRequest(
                 vector = vec,
                 chamber = chamber,
-                pinnedByUser = sealed.chosenRecipeIds,
-                maxCandidates = 1
+                glovebox = glovebox,
+                captureSource = capSrc,
+                maxCandidates = 24
             )
-        ).candidates.firstOrNull() ?: return compiledCandidates
-        return listOf(pinned) + compiledCandidates.filterNot { it.adapterKey == pinned.adapterKey }
-    }
+        )
+        val ordered = promoteSealed(vec, chamber, glovebox, compiled.candidates, sealed, capSrc)
+        val topDistinct = CastCubeCompiler.pickTopDistinct(ordered, maxCount = maxCount)
+        val deck = topDistinct.mapIndexed { idx, adapter ->
+            val ir = CastPipelineIrCompiler.compileIr(adapter, vec, glovebox, capSrc)
+            val isSealedMatch = sealed != null && adapter.adapterKey == sealed.adapterKey
+            CandidateDeckEntry(
+                index = idx,
+                adapter = adapter,
+                ir = ir,
+                status = if (isSealedMatch) CandidateStatus.SEALED else CandidateStatus.READY,
+                isSealed = isSealedMatch,
+                isHealed = glovebox.healPassCount > 0
+            )
+        }
 
-    private fun resolveInternal(
-        myGen: Long,
-        vec: SinkVector,
-        chamber: CastEliminationChamberState,
-        glovebox: SinkGlovebox,
-        sealed: ResolvedCastAdapter?,
-        hasPrev: Boolean
-    ): ConduitUiSnapshot {
-        val compiled = CastCubeCompiler.compile(CompileRequest(vector = vec, chamber = chamber))
-        val orderedCandidates = promoteSealed(vec, chamber, compiled.candidates, sealed)
+        val blocker = when {
+            deck.isNotEmpty() -> ""
+            compiled.blockedByDrmWall -> "Receiver enforces FairPlay/closed DRM with no open DLNA or unencrypted AirPlay lane."
+            else -> "No viable adapter found (${compiled.rejectedReasons.joinToString(", ")}). Try Reset Chamber in Settings."
+        }
+
         val committed = synchronized(lock) {
             if (targetGen != myGen) {
                 false
             } else {
-                lastVector = vec
-                lastChamber = chamber
-                lastGlovebox = glovebox
-                lastSealed = sealed
-                lastHasPrev = hasPrev
-                lastCandidates = orderedCandidates
+                lastCandidates = ordered
                 selectedIndex = 0
-                lastBlockedByDrm = compiled.blockedByDrmWall && orderedCandidates.isEmpty()
+                activeDeck = deck
+                solvedForCurrentTarget = true
+                lastBlockedByDrm = compiled.blockedByDrmWall && deck.isEmpty()
+                lastBlockerReason = blocker
                 true
             }
         }
         if (!committed) return synchronized(lock) { uiSnapshotLocked() }
 
-        val top = orderedCandidates.firstOrNull()
-        val msg = if (top != null) {
-            val sealedTag = if (sealed != null && top.adapterKey == sealed.adapterKey) " [SEALED]" else ""
-            "fp=${vec.fingerprint} candidates=${orderedCandidates.size} top=${top.shortLabel()}$sealedTag quarantined=${chamber.quarantined.size} elapsedMs=${compiled.elapsedMs}"
-        } else if (compiled.blockedByDrmWall) {
-            "fp=${vec.fingerprint} BLOCKED by closed DRM/auth wall (${compiled.rejectedReasons.joinToString(",")})"
+        if (deck.isNotEmpty()) {
+            val summary = "fp=${vec.fingerprint} top=${deck.size} of ${ordered.size} candidates (${compiled.elapsedMs}ms) quarantined=${chamber.quarantined.size}"
+            SessionTimeline.state("CONDUIT_SOLVE", summary)
+            log(ProbeLevel.OK, "CONDUIT_SOLVE", summary)
+            for (entry in deck) {
+                val tag = if (entry.isSealed) " [SEALED]" else ""
+                log(
+                    ProbeLevel.INFO,
+                    "CONDUIT_CAND",
+                    "#${entry.index + 1} ${entry.adapter.displayTitle()}$tag | ${entry.adapter.displaySubtitle()} | ir=${entry.ir.irHash}"
+                )
+            }
         } else {
-            "fp=${vec.fingerprint} no valid candidate (${compiled.rejectedReasons.joinToString(",")})"
+            SessionTimeline.state("CONDUIT_SOLVE", "fp=${vec.fingerprint} empty blocker=$blocker")
+            log(ProbeLevel.WARN, "CONDUIT_SOLVE", blocker)
         }
-        SessionTimeline.state("CONDUIT_SOLVE", msg)
-        log(if (top != null) ProbeLevel.OK else ProbeLevel.WARN, "CONDUIT_SOLVE", msg)
+
         return synchronized(lock) { uiSnapshotLocked() }
     }
 
-    fun currentCandidate(): Pair<CompiledCastAdapter, SinkGlovebox>? = synchronized(lock) {
-        val vec = lastVector ?: return null
-        val cand = lastCandidates.getOrNull(selectedIndex) ?: return null
-        val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
-        cand to box
+    /** Legacy alias kept for Settings workbench "Re-solve" button. */
+    fun resolveForCurrent(): ConduitUiSnapshot = solveTopCandidates(3)
+
+    /** Prepares a specific Home deck candidate for live launch and captures the starting timeline sequence. */
+    fun prepareDeckLaunch(deckIndex: Int): PreparedLaunch? {
+        val launch = synchronized(lock) {
+            val vec = lastVector ?: return null
+            val entry = activeDeck.getOrNull(deckIndex) ?: return null
+            val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
+            val ir = CastPipelineIrCompiler.compileIr(entry.adapter, vec, box, captureSourceMode)
+            val startSeq = SessionTimeline.currentSeq()
+            activeDeck = activeDeck.mapIndexed { idx, cur ->
+                if (idx == deckIndex) cur.copy(ir = ir, status = CandidateStatus.CASTING)
+                else if (cur.status == CandidateStatus.CASTING) cur.copy(status = if (cur.isSealed) CandidateStatus.SEALED else CandidateStatus.READY)
+                else cur
+            }
+            val fullIdx = lastCandidates.indexOfFirst { it.adapterKey == entry.adapter.adapterKey }
+            if (fullIdx >= 0) selectedIndex = fullIdx
+            PreparedLaunch(deckIndex, entry.adapter, ir, box, startSeq)
+        }
+        logLaunchIr(launch)
+        return launch
     }
 
-    fun currentVector(): SinkVector? = synchronized(lock) { lastVector }
+    /** Prepares the sealed Primary adapter directly (1-tap "Cast Sealed" shortcut on Home). */
+    fun prepareSealedLaunch(): PreparedLaunch? {
+        val hasDeck = synchronized(lock) { activeDeck.isNotEmpty() }
+        if (!hasDeck) solveTopCandidates(3)
+        val sealedIdx = synchronized(lock) {
+            val idx = activeDeck.indexOfFirst { it.isSealed }
+            if (idx >= 0) idx else if (activeDeck.isNotEmpty()) 0 else -1
+        }
+        return if (sealedIdx >= 0) prepareDeckLaunch(sealedIdx) else null
+    }
 
-    fun stepCandidate(delta: Int = 1): ConduitUiSnapshot? = synchronized(lock) {
-        if (lastVector == null || lastCandidates.size <= 1) return@synchronized null
-        val n = lastCandidates.size
-        selectedIndex = ((selectedIndex + delta) % n + n) % n
-        uiSnapshotLocked()
+    /** Prepares whichever candidate is currently selected in the Settings workbench. */
+    fun prepareCurrentWorkbenchLaunch(): PreparedLaunch? {
+        val launch = synchronized(lock) {
+            val vec = lastVector ?: return null
+            val cand = lastCandidates.getOrNull(selectedIndex) ?: return null
+            val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
+            val ir = CastPipelineIrCompiler.compileIr(cand, vec, box, captureSourceMode)
+            val deckIdx = activeDeck.indexOfFirst { it.adapter.adapterKey == cand.adapterKey }
+            PreparedLaunch(deckIdx, cand, ir, box, SessionTimeline.currentSeq())
+        }
+        logLaunchIr(launch)
+        return launch
+    }
+
+    private fun logLaunchIr(launch: PreparedLaunch) {
+        val tuple = CastSlot.ordered.joinToString(",") { launch.adapter.chosenRecipeIds[it] ?: "?" }
+        val header = "fp=${launch.ir.fingerprint} ir=${launch.ir.irHash} ${launch.adapter.displayTitle()} tuple=[$tuple]"
+        SessionTimeline.state("CONDUIT_EXEC", header)
+        log(ProbeLevel.STEP, "CONDUIT_EXEC", header)
+        for (slotLine in launch.ir.slotSummaryLines()) {
+            SessionTimeline.state("CONDUIT_IR", slotLine)
+        }
     }
 
     fun markLaunching(cand: CompiledCastAdapter) {
@@ -220,7 +439,210 @@ class CastConduitCoordinator(
         log(ProbeLevel.STEP, "CONDUIT_EXEC", msg)
     }
 
-    /** Records a visual marker against the active Conduit candidate; CRISP seals Primary, defects quarantine & re-solve. */
+    /**
+     * Handles the Home 3-button feedback sheet:
+     *  - [VisualFeedback.CRISP] ("Casting") -> seals adapter as Primary (+ .prev) & keeps streaming.
+     *  - [VisualFeedback.BLACK_SCREEN] / [VisualFeedback.LOADING] -> slices Master Log since [launch.startSeq],
+     *    attributes causal slots, updates Elimination Chamber, advances to the next untried candidate, OR runs
+     *    [MasterLogSelfHealer] when all deck candidates displayed nothing!
+     */
+    fun onAttemptFeedback(
+        feedback: VisualFeedback,
+        launch: PreparedLaunch,
+        detail: String = ""
+    ): FeedbackOutcome {
+        val myGen: Long
+        val vec: SinkVector
+        val chamber: CastEliminationChamberState
+        val glovebox: SinkGlovebox
+        val capSrc: CaptureSource
+        synchronized(lock) {
+            vec = lastVector ?: return FeedbackOutcome.NoActive
+            if (vec.fingerprint != launch.ir.fingerprint) return FeedbackOutcome.NoActive
+            myGen = targetGen
+            chamber = lastChamber ?: CastEliminationChamber.load(context, vec.fingerprint)
+            glovebox = lastGlovebox ?: SinkGloveboxStore.load(context, vec.fingerprint)
+            capSrc = captureSourceMode
+        }
+
+        if (feedback == VisualFeedback.CRISP) {
+            val sealedSnap = sealCandidate(myGen, vec, launch.adapter, chamber, glovebox, source = "sight_gate")
+                ?: return FeedbackOutcome.NoActive
+            synchronized(lock) {
+                if (targetGen == myGen) {
+                    activeDeck = activeDeck.mapIndexed { idx, e ->
+                        if (idx == launch.deckIndex || e.adapter.adapterKey == launch.adapter.adapterKey) {
+                            e.copy(status = CandidateStatus.SEALED, isSealed = true, lastDiagnosis = "Verified Casting")
+                        } else {
+                            e.copy(isSealed = false)
+                        }
+                    }
+                    lastBlockerReason = ""
+                }
+            }
+            return FeedbackOutcome.Sealed(
+                snapshot = snapshot(),
+                adapter = launch.adapter,
+                summary = "Sealed ${launch.adapter.displayTitle()} for ${vec.displayLabel}"
+            )
+        }
+
+        // Failure path: slice the Master Log for this exact attempt & perform causal wire audit
+        val endSeq = SessionTimeline.currentSeq()
+        val slice = SessionTimeline.sliceSince(launch.startSeq, endSeq)
+        val analysis = LogCausalAnalyzer.analyze(slice, launch.ir, feedback, vec)
+        val record = AttemptRecord(
+            adapter = launch.adapter,
+            ir = launch.ir,
+            startSeq = launch.startSeq,
+            endSeq = endSeq,
+            feedback = feedback,
+            analysis = analysis
+        )
+
+        val (updatedChamber, quarantineEntry) = CastEliminationChamber.recordFailure(
+            state = chamber,
+            adapter = launch.adapter,
+            vec = vec,
+            feedback = feedback,
+            detail = detail.ifBlank { analysis.summary },
+            causalSlots = analysis.causalSlots
+        )
+        CastEliminationChamber.save(context, updatedChamber)
+
+        val auditMsg = buildString {
+            append(analysis.summary)
+            if (quarantineEntry != null) {
+                append(" | quarantined ${quarantineEntry.slot.shortTag}:${quarantineEntry.recipeId}")
+            }
+        }
+        SessionTimeline.state("CONDUIT_AUDIT", auditMsg)
+        log(ProbeLevel.WARN, "CONDUIT_AUDIT", auditMsg)
+
+        val failedStatus = when (feedback) {
+            VisualFeedback.BLACK_SCREEN -> CandidateStatus.FAILED_BLACK
+            VisualFeedback.LOADING -> CandidateStatus.FAILED_LOADING
+            else -> CandidateStatus.FAILED_OTHER
+        }
+
+        val nextCandidate: CandidateDeckEntry?
+        val currentLedgerSnapshot: List<AttemptRecord>
+        val triedHashesSnapshot: Set<String>
+        val nextHealPass: Int
+        synchronized(lock) {
+            if (targetGen != myGen) return FeedbackOutcome.NoActive
+            lastChamber = updatedChamber
+            triedIrHashes += launch.ir.irHash
+            attemptLedger += record
+            activeDeck = activeDeck.mapIndexed { idx, e ->
+                if (idx == launch.deckIndex || e.ir.irHash == launch.ir.irHash) {
+                    e.copy(status = failedStatus, lastDiagnosis = analysis.summary)
+                } else e
+            }
+            nextCandidate = activeDeck.firstOrNull {
+                it.status == CandidateStatus.READY ||
+                    it.status == CandidateStatus.HEALED ||
+                    (it.status == CandidateStatus.SEALED && it.ir.irHash !in triedIrHashes)
+            }
+            currentLedgerSnapshot = attemptLedger.toList()
+            triedHashesSnapshot = triedIrHashes.toSet()
+            nextHealPass = sessionHealPass + 1
+        }
+
+        if (nextCandidate != null) {
+            log(
+                ProbeLevel.STEP,
+                "CONDUIT_NEXT",
+                "Advancing to #${nextCandidate.index + 1} ${nextCandidate.adapter.displayTitle()} (${nextCandidate.adapter.displaySubtitle()})"
+            )
+            return FeedbackOutcome.AdvanceToCandidate(
+                snapshot = snapshot(),
+                nextIndex = nextCandidate.index,
+                nextEntry = nextCandidate,
+                diagnosis = analysis.summary
+            )
+        }
+
+        // All current deck candidates displayed nothing -> run MasterLogSelfHealer!
+        log(
+            ProbeLevel.STEP,
+            "SELF_HEAL",
+            "All ${activeDeck.size} candidate(s) failed — auditing Master Log (${currentLedgerSnapshot.size} attempt slices) for self-heal pass $nextHealPass/${MasterLogSelfHealer.MAX_HEAL_PASSES}..."
+        )
+        SessionTimeline.state("SELF_HEAL", "Starting pass=$nextHealPass attempts=${currentLedgerSnapshot.size}")
+
+        val healResult = MasterLogSelfHealer.heal(
+            vec = vec,
+            chamber = updatedChamber,
+            glovebox = glovebox,
+            attempts = currentLedgerSnapshot,
+            healPass = nextHealPass,
+            triedIrHashes = triedHashesSnapshot,
+            captureSource = capSrc
+        )
+
+        SinkGloveboxStore.save(context, healResult.updatedGlovebox)
+        CastEliminationChamber.save(context, healResult.updatedChamber)
+
+        if (healResult.status == HealStatus.HEALED && healResult.healedCandidates.isNotEmpty()) {
+            val healedDeck = healResult.healedCandidates.mapIndexed { idx, adapter ->
+                val healedIr = CastPipelineIrCompiler.compileIr(adapter, vec, healResult.updatedGlovebox, capSrc)
+                CandidateDeckEntry(
+                    index = idx,
+                    adapter = adapter,
+                    ir = healedIr,
+                    status = CandidateStatus.HEALED,
+                    isSealed = false,
+                    isHealed = true,
+                    lastDiagnosis = "Repaired (pass ${healResult.healPass})"
+                )
+            }
+            synchronized(lock) {
+                if (targetGen != myGen) return FeedbackOutcome.NoActive
+                sessionHealPass = healResult.healPass
+                lastGlovebox = healResult.updatedGlovebox
+                lastChamber = healResult.updatedChamber
+                lastCandidates = healResult.healedCandidates
+                selectedIndex = 0
+                activeDeck = healedDeck
+                lastHealBanner = healResult.summary
+                lastBlockerReason = ""
+            }
+            for (m in healResult.mutations) {
+                SessionTimeline.state("SELF_HEAL", "PATCH: $m")
+                log(ProbeLevel.OK, "SELF_HEAL", "PATCH: $m")
+            }
+            log(ProbeLevel.OK, "SELF_HEAL", healResult.summary)
+            return FeedbackOutcome.SelfHealed(
+                snapshot = snapshot(),
+                healResult = healResult,
+                nextIndex = 0,
+                nextEntry = healedDeck.first(),
+                diagnosis = analysis.summary
+            )
+        } else {
+            val reason = healResult.blockerReason.ifBlank { healResult.summary }
+            synchronized(lock) {
+                if (targetGen == myGen) {
+                    sessionHealPass = healResult.healPass
+                    lastGlovebox = healResult.updatedGlovebox
+                    lastChamber = healResult.updatedChamber
+                    lastHealBanner = healResult.summary
+                    lastBlockerReason = reason
+                    lastBlockedByDrm = healResult.status == HealStatus.HARD_BLOCKED && vec.drmWallDetected
+                }
+            }
+            SessionTimeline.state("SELF_HEAL", "STOP status=${healResult.status.name} reason=$reason")
+            log(ProbeLevel.FAIL, "SELF_HEAL", reason)
+            return FeedbackOutcome.Blocked(
+                snapshot = snapshot(),
+                reason = reason,
+                diagnosis = analysis.summary
+            )
+        }
+    }
+
+    /** Legacy TvScreenMarkerBar callback (Settings Diagnostics workbench). */
     fun onVisualFeedback(
         stateName: String,
         detail: String = "",
@@ -228,51 +650,43 @@ class CastConduitCoordinator(
         expectedAdapterKey: String? = null
     ): ConduitUiSnapshot? {
         val feedback = VisualFeedback.fromMarkerState(stateName) ?: return null
-        val myGen: Long
-        val vec: SinkVector
-        val cand: CompiledCastAdapter
-        val chamber: CastEliminationChamberState
-        val glovebox: SinkGlovebox
-        val sealed: ResolvedCastAdapter?
-        synchronized(lock) {
-            vec = lastVector ?: return null
+        val launch = synchronized(lock) {
+            val vec = lastVector ?: return null
             if (expectedFingerprint != null && vec.fingerprint != expectedFingerprint) return null
-            cand = lastCandidates.getOrNull(selectedIndex) ?: return null
+            val cand = lastCandidates.getOrNull(selectedIndex) ?: return null
             if (expectedAdapterKey != null && cand.adapterKey != expectedAdapterKey) return null
-            myGen = targetGen
-            chamber = lastChamber ?: CastEliminationChamber.load(context, vec.fingerprint)
-            glovebox = lastGlovebox ?: SinkGloveboxStore.load(context, vec.fingerprint)
-            sealed = lastSealed
+            val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
+            val ir = CastPipelineIrCompiler.compileIr(cand, vec, box, captureSourceMode)
+            val deckIdx = activeDeck.indexOfFirst { it.adapter.adapterKey == cand.adapterKey }
+            PreparedLaunch(deckIdx, cand, ir, box, (SessionTimeline.currentSeq() - 80L).coerceAtLeast(0L))
         }
+        onAttemptFeedback(feedback, launch, detail)
+        return snapshot()
+    }
 
-        if (feedback == VisualFeedback.CRISP) {
-            return sealCandidate(myGen, vec, cand, chamber, glovebox, source = "sight_gate")
-        }
+    fun currentCandidate(): Pair<CompiledCastAdapter, SinkGlovebox>? = synchronized(lock) {
+        val vec = lastVector ?: return null
+        val cand = lastCandidates.getOrNull(selectedIndex) ?: activeDeck.firstOrNull()?.adapter ?: return null
+        val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
+        cand to box
+    }
 
-        val (updatedChamber, entry) = CastEliminationChamber.recordFailure(chamber, cand, vec, feedback, detail)
-        CastEliminationChamber.save(context, updatedChamber)
-        val recompiled = CastCubeCompiler.compile(CompileRequest(vector = vec, chamber = updatedChamber))
-        val keepSealed = sealed?.takeIf { it.adapterKey != cand.adapterKey }
-        val nextList = promoteSealed(vec, updatedChamber, recompiled.candidates, keepSealed)
-        val nextCand = nextList.firstOrNull()
-        val msg = buildString {
-            append("fp=${vec.fingerprint} feedback=${feedback.name}")
-            if (entry != null) append(" attrSlot=${entry.slot.name} quarantined=${entry.recipeId}")
-            else append(" quarantined=none")
-            append(" nextRank=${if (nextCand != null) "1/${nextList.size}" else "0"}")
-        }
-        SessionTimeline.state("CONDUIT_CHAMBER", msg)
-        log(ProbeLevel.WARN, "CONDUIT_CHAMBER", msg)
+    fun currentIr(): CastPipelineIR? = synchronized(lock) {
+        val vec = lastVector ?: return null
+        val cand = lastCandidates.getOrNull(selectedIndex) ?: activeDeck.firstOrNull()?.adapter ?: return null
+        val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
+        CastPipelineIrCompiler.compileIr(cand, vec, box, captureSourceMode)
+    }
 
-        return synchronized(lock) {
-            if (targetGen == myGen) {
-                lastChamber = updatedChamber
-                lastCandidates = nextList
-                selectedIndex = 0
-                lastBlockedByDrm = recompiled.blockedByDrmWall && nextList.isEmpty()
-            }
-            uiSnapshotLocked()
-        }
+    fun currentVector(): SinkVector? = synchronized(lock) { lastVector }
+
+    fun currentGlovebox(): SinkGlovebox? = synchronized(lock) { lastGlovebox }
+
+    fun stepCandidate(delta: Int = 1): ConduitUiSnapshot? = synchronized(lock) {
+        if (lastVector == null || lastCandidates.size <= 1) return@synchronized null
+        val n = lastCandidates.size
+        selectedIndex = ((selectedIndex + delta) % n + n) % n
+        uiSnapshotLocked()
     }
 
     fun sealCurrentManual(): ConduitUiSnapshot? {
@@ -283,12 +697,42 @@ class CastConduitCoordinator(
         val glovebox: SinkGlovebox
         synchronized(lock) {
             vec = lastVector ?: return null
-            cand = lastCandidates.getOrNull(selectedIndex) ?: return null
+            cand = lastCandidates.getOrNull(selectedIndex) ?: activeDeck.firstOrNull()?.adapter ?: return null
             myGen = targetGen
             chamber = lastChamber ?: CastEliminationChamber.load(context, vec.fingerprint)
             glovebox = lastGlovebox ?: SinkGloveboxStore.load(context, vec.fingerprint)
         }
         return sealCandidate(myGen, vec, cand, chamber, glovebox, source = "manual")
+    }
+
+    private fun promoteSealed(
+        vec: SinkVector,
+        chamber: CastEliminationChamberState,
+        glovebox: SinkGlovebox,
+        compiledCandidates: List<CompiledCastAdapter>,
+        sealed: ResolvedCastAdapter?,
+        capSrc: CaptureSource
+    ): List<CompiledCastAdapter> {
+        if (sealed == null || !sealed.scorecard.sightGatePassed || sealed.chosenRecipeIds.isEmpty()) {
+            return compiledCandidates
+        }
+        val existingIdx = compiledCandidates.indexOfFirst { it.adapterKey == sealed.adapterKey }
+        if (existingIdx == 0) return compiledCandidates
+        if (existingIdx > 0) {
+            val promoted = compiledCandidates[existingIdx]
+            return listOf(promoted) + compiledCandidates.filterIndexed { idx, _ -> idx != existingIdx }
+        }
+        val pinned = CastCubeCompiler.compile(
+            CompileRequest(
+                vector = vec,
+                chamber = chamber,
+                glovebox = glovebox,
+                pinnedByUser = sealed.chosenRecipeIds,
+                captureSource = capSrc,
+                maxCandidates = 1
+            )
+        ).candidates.firstOrNull() ?: return compiledCandidates
+        return listOf(pinned) + compiledCandidates.filterNot { it.adapterKey == pinned.adapterKey }
     }
 
     private fun sealCandidate(
@@ -307,7 +751,8 @@ class CastConduitCoordinator(
         }
         val updatedChamber = CastEliminationChamber.recordVerified(chamber, cand)
         CastEliminationChamber.save(context, updatedChamber)
-        val msg = "fp=${vec.fingerprint} primary=${resolved.scorecard.percentage}% latency=${resolved.latencyClass.name} source=$source prevRotated=$rotated"
+        SinkGloveboxStore.save(context, glovebox.copy(updatedAtMs = System.currentTimeMillis()))
+        val msg = "fp=${vec.fingerprint} primary=${cand.displayTitle()} (${resolved.scorecard.percentage}%) latency=${resolved.latencyClass.name} source=$source prevRotated=$rotated"
         SessionTimeline.state("CONDUIT_SEAL", msg)
         log(ProbeLevel.OK, "CONDUIT_SEAL", msg)
         val hasPrevNow = CastAdapterStore.hasPrevious(context, vec.fingerprint)
@@ -360,62 +805,98 @@ class CastConduitCoordinator(
         val msg = "fp=$fp restoredFromPrev=true key=${restored.adapterKey}"
         SessionTimeline.state("CONDUIT_ROLLBACK", msg)
         log(ProbeLevel.OK, "CONDUIT_ROLLBACK", msg)
-        val vec: SinkVector
-        val chamber: CastEliminationChamberState
-        val box: SinkGlovebox
-        val hasPrev = CastAdapterStore.hasPrevious(context, fp)
         synchronized(lock) {
             if (targetGen != myGen) return uiSnapshotLocked()
-            vec = lastVector ?: return null
-            chamber = lastChamber ?: CastEliminationChamber.load(context, fp)
-            box = lastGlovebox ?: SinkGloveboxStore.load(context, fp)
+            lastSealed = restored
+            lastHasPrev = CastAdapterStore.hasPrevious(context, fp)
         }
-        return resolveInternal(myGen, vec, chamber, box, restored, hasPrev)
+        return solveTopCandidates(3)
     }
 
     fun resetChamber(): ConduitUiSnapshot? {
-        val (myGen, fp) = synchronized(lock) {
-            val vec = lastVector ?: return null
-            targetGen to vec.fingerprint
+        val (myGen, fp, vec) = synchronized(lock) {
+            val v = lastVector ?: return null
+            Triple(targetGen, v.fingerprint, v)
         }
-        val clean = CastEliminationChamber.clear(context, fp)
-        SessionTimeline.state("CONDUIT_CHAMBER", "fp=$fp reset=true")
-        log(ProbeLevel.INFO, "CONDUIT_CHAMBER", "Cleared all quarantines for $fp")
-        val vec: SinkVector
-        val box: SinkGlovebox
-        val sealed: ResolvedCastAdapter?
-        val hasPrev: Boolean
+        val cleanChamber = CastEliminationChamber.clear(context, fp)
+        val cleanBox = SinkGloveboxStore.clear(context, fp).copy(
+            avTransportControlUrl = vec.avTransportControlUrl,
+            connectionManagerControlUrl = vec.connectionManagerControlUrl,
+            avTransportEventSubUrl = vec.avTransportEventSubUrl,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        SinkGloveboxStore.save(context, cleanBox)
+        SessionTimeline.state("CONDUIT_CHAMBER", "fp=$fp reset=true gloveboxReset=true")
+        log(ProbeLevel.INFO, "CONDUIT_CHAMBER", "Cleared chamber quarantines & self-heal overrides for $fp")
         synchronized(lock) {
             if (targetGen != myGen) return uiSnapshotLocked()
-            vec = lastVector ?: return null
-            box = lastGlovebox ?: SinkGloveboxStore.load(context, fp)
-            sealed = lastSealed
-            hasPrev = lastHasPrev
+            lastChamber = cleanChamber
+            lastGlovebox = cleanBox
+            triedIrHashes.clear()
+            attemptLedger.clear()
+            sessionHealPass = 0
+            lastHealBanner = ""
+            lastBlockerReason = ""
         }
-        return resolveInternal(myGen, vec, clean, box, sealed, hasPrev)
+        return solveTopCandidates(3)
+    }
+
+    fun causalLedgerSummary(): String = synchronized(lock) {
+        val vec = lastVector ?: return "No receiver probed yet."
+        val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
+        val ir = currentIr()
+        buildString {
+            appendLine("Receiver: ${vec.displayLabel} (${vec.targetHost}) fp=${vec.fingerprint}")
+            if (vec.stackArchetype.isNotBlank()) appendLine("Stack: ${vec.stackArchetype}")
+            appendLine("Glovebox: ${box.summaryText()}")
+            if (ir != null) {
+                appendLine("--- Active 7-Slot CastPipelineIR (${ir.irHash}) ---")
+                ir.slotSummaryLines().forEach { appendLine(it) }
+            }
+            if (attemptLedger.isNotEmpty()) {
+                appendLine("--- Attempt Audit Ledger (${attemptLedger.size}) ---")
+                attemptLedger.forEachIndexed { idx, rec ->
+                    appendLine("#${idx + 1} [${rec.ir.irHash}] ${rec.analysis.summary}")
+                }
+            }
+            if (lastHealBanner.isNotBlank()) {
+                appendLine("Last Self-Heal: $lastHealBanner")
+            }
+        }.trim()
     }
 
     fun snapshot(): ConduitUiSnapshot = synchronized(lock) { uiSnapshotLocked() }
 
     private fun uiSnapshotLocked(): ConduitUiSnapshot {
         val vec = lastVector ?: return ConduitUiSnapshot()
-        val top = lastCandidates.getOrNull(selectedIndex)
+        val top = lastCandidates.getOrNull(selectedIndex) ?: activeDeck.firstOrNull()?.adapter
         val active = when {
             top != null -> top.shortLabel()
-            lastBlockedByDrm -> "Blocked by DRM/auth wall (FairPlay / Cast TLS)"
+            vec.proxyIntercepted -> "VPN/proxy intercept on ${vec.targetHost}"
+            lastBlockedByDrm -> "Blocked by FairPlay / closed DRM"
+            !solvedForCurrentTarget -> "Ready to solve (${vec.stackArchetype.ifBlank { "probed" }})"
             else -> "No viable candidate"
         }
         val sealed = lastSealed?.let { "${it.latencyClass.label} (${it.scorecard.percentage}%, ${it.source})" } ?: "None"
         return ConduitUiSnapshot(
             fingerprint = vec.fingerprint,
             label = vec.displayLabel,
+            targetHost = vec.targetHost,
+            stackArchetype = vec.stackArchetype,
             candidateCount = lastCandidates.size,
             selectedRank = if (top != null) selectedIndex + 1 else 0,
             activeSummary = active,
             sealedSummary = sealed,
+            hasSealedPrimary = lastSealed != null && lastSealed!!.scorecard.sightGatePassed,
             quarantinedCount = lastChamber?.quarantined?.size ?: 0,
             hasPrev = lastHasPrev,
-            blockedByDrmWall = lastBlockedByDrm
+            blockedByDrmWall = lastBlockedByDrm,
+            proxyIntercepted = vec.proxyIntercepted,
+            solved = solvedForCurrentTarget,
+            healPassCount = sessionHealPass,
+            lastHealSummary = lastHealBanner,
+            blockerReason = lastBlockerReason,
+            deck = activeDeck
         )
     }
 

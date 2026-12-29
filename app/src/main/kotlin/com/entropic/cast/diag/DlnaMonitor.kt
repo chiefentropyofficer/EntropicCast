@@ -31,6 +31,7 @@ class DlnaMonitor(
     @Volatile private var subscriptionSid: String? = null
     @Volatile private var subscriptionHost: String? = null
     @Volatile private var subscriptionPort: Int = 0
+    @Volatile private var subscriptionPath: String = "/AVTransport/event"
     @Volatile private var queriedHost: String? = null
 
     fun postSoapLogged(
@@ -78,7 +79,11 @@ class DlnaMonitor(
         targetPort: Int,
         localIp: String,
         connId: Int,
-        controlUrlOverride: String? = null
+        controlUrlOverride: String? = null,
+        connectionManagerUrlOverride: String? = null,
+        eventSubUrlOverride: String? = null,
+        pollIntervalMs: Long = 1000L,
+        enableGenaSubscribe: Boolean = false
     ) {
         stopMonitoring()
         val myGen: Long
@@ -96,13 +101,15 @@ class DlnaMonitor(
                 else -> 80
             }
         }.getOrDefault(targetPort)
+        val cmUrl = connectionManagerUrlOverride?.takeIf { it.isNotBlank() }
+            ?: if (controlUrlOverride.isNullOrBlank()) "http://$targetHost:$ctrlPort/ConnectionManager/control" else ""
 
         runCatching {
             executor.execute {
                 val targetKey = "$targetHost:$ctrlPort"
-                if (queriedHost != targetKey) {
+                if (queriedHost != targetKey && cmUrl.isNotBlank()) {
                     val protoOk = postSoapLogged(
-                        "http://$targetHost:$ctrlPort/ConnectionManager/control",
+                        cmUrl,
                         "urn:schemas-upnp-org:service:ConnectionManager:1#GetProtocolInfo",
                         soapEnvelope("urn:schemas-upnp-org:service:ConnectionManager:1", "GetProtocolInfo", ""),
                         "GetProtocolInfo",
@@ -111,11 +118,14 @@ class DlnaMonitor(
                     if (protoOk) queriedHost = targetKey
                 }
                 if (sessionGen.get() != myGen || !monitoring.get()) return@execute
-                startEventSubscription(targetHost, ctrlPort, localIp, connId, myGen)
+                if (enableGenaSubscribe) {
+                    startEventSubscription(targetHost, ctrlPort, localIp, connId, myGen, eventSubUrlOverride)
+                }
 
                 val avNs = "urn:schemas-upnp-org:service:AVTransport:1"
                 val lastReplies = HashMap<String, String>()
                 val actions = listOf("GetTransportInfo", "GetPositionInfo", "GetMediaInfo")
+                val sleepMs = pollIntervalMs.coerceIn(500L, 5000L)
 
                 while (monitoring.get() && sessionGen.get() == myGen) {
                     for (action in actions) {
@@ -135,7 +145,7 @@ class DlnaMonitor(
                         }
                     }
                     if (!monitoring.get() || sessionGen.get() != myGen) break
-                    runCatching { Thread.sleep(1000L) }
+                    runCatching { Thread.sleep(sleepMs) }
                 }
             }
         }
@@ -146,6 +156,7 @@ class DlnaMonitor(
         val sid: String?
         val host: String?
         val port: Int
+        val path: String
         synchronized(lifecycleLock) {
             sessionGen.incrementAndGet()
             monitoring.set(false)
@@ -154,14 +165,16 @@ class DlnaMonitor(
             sid = subscriptionSid
             host = subscriptionHost
             port = subscriptionPort
+            path = subscriptionPath
             subscriptionSid = null
             subscriptionHost = null
             subscriptionPort = 0
+            subscriptionPath = "/AVTransport/event"
         }
         runCatching { ss?.close() }
         if (!sid.isNullOrBlank() && !host.isNullOrBlank() && port > 0 && !executor.isShutdown) {
             runCatching {
-                executor.execute { sendUnsubscribe(host, port, sid) }
+                executor.execute { sendUnsubscribe(host, port, path, sid) }
             }
         }
     }
@@ -171,12 +184,13 @@ class DlnaMonitor(
         executor.shutdownNow()
     }
 
-    private fun sendUnsubscribe(targetHost: String, targetPort: Int, sid: String) {
+    private fun sendUnsubscribe(targetHost: String, targetPort: Int, eventPath: String, sid: String) {
         runCatching {
             Socket().use { sock ->
                 sock.connect(InetSocketAddress(targetHost, targetPort), 1500)
                 sock.soTimeout = 1500
-                val req = "UNSUBSCRIBE /AVTransport/event HTTP/1.1\r\n" +
+                val cleanPath = if (eventPath.startsWith("/")) eventPath else "/$eventPath"
+                val req = "UNSUBSCRIBE $cleanPath HTTP/1.1\r\n" +
                     "HOST: $targetHost:$targetPort\r\n" +
                     "SID: $sid\r\n\r\n"
                 sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
@@ -185,8 +199,26 @@ class DlnaMonitor(
         }
     }
 
-    private fun startEventSubscription(targetHost: String, targetPort: Int, localIp: String, connId: Int, myGen: Long) {
+    private fun startEventSubscription(
+        targetHost: String,
+        targetPort: Int,
+        localIp: String,
+        connId: Int,
+        myGen: Long,
+        eventSubUrlOverride: String? = null
+    ) {
         if (localIp.isBlank()) return
+        val resolvedUrl = eventSubUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/event"
+        val parsed = runCatching { URL(resolvedUrl) }.getOrNull()
+        val subHost = parsed?.host?.takeIf { it.isNotBlank() } ?: targetHost
+        val subPort = parsed?.let { u ->
+            when {
+                u.port > 0 -> u.port
+                u.protocol.equals("https", ignoreCase = true) -> 443
+                else -> 80
+            }
+        } ?: targetPort
+        val subPath = parsed?.file?.takeIf { it.isNotBlank() } ?: "/AVTransport/event"
         val ss = runCatching { ServerSocket(0) }.getOrNull() ?: return
         synchronized(lifecycleLock) {
             if (sessionGen.get() != myGen || !monitoring.get()) {
@@ -211,14 +243,13 @@ class DlnaMonitor(
         runCatching {
             executor.execute {
                 runCatching {
-                    val url = "http://$targetHost:$targetPort/AVTransport/event"
                     val callback = "<http://$localIp:$callbackPort/notify>"
-                    SessionTimeline.tx("UPNP_SUB", "SUBSCRIBE $url CALLBACK=$callback", connId)
+                    SessionTimeline.tx("UPNP_SUB", "SUBSCRIBE $resolvedUrl CALLBACK=$callback", connId)
                     Socket().use { sock ->
-                        sock.connect(InetSocketAddress(targetHost, targetPort), 2500)
+                        sock.connect(InetSocketAddress(subHost, subPort), 2500)
                         sock.soTimeout = 3000
-                        val req = "SUBSCRIBE /AVTransport/event HTTP/1.1\r\n" +
-                            "HOST: $targetHost:$targetPort\r\n" +
+                        val req = "SUBSCRIBE $subPath HTTP/1.1\r\n" +
+                            "HOST: $subHost:$subPort\r\n" +
                             "CALLBACK: $callback\r\n" +
                             "NT: upnp:event\r\n" +
                             "TIMEOUT: Second-300\r\n\r\n"
@@ -244,8 +275,9 @@ class DlnaMonitor(
                         synchronized(lifecycleLock) {
                             if (is2xx && sid != null && sessionGen.get() == myGen) {
                                 subscriptionSid = sid
-                                subscriptionHost = targetHost
-                                subscriptionPort = targetPort
+                                subscriptionHost = subHost
+                                subscriptionPort = subPort
+                                subscriptionPath = subPath
                             }
                         }
                         SessionTimeline.rx("UPNP_SUB", "resp=[$resp] sid=${sid ?: "none"}", connId)

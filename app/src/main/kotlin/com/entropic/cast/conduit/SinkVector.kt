@@ -8,7 +8,7 @@ import java.util.Locale
 
 /**
  * 7-slot topological DAG for wireless casting adapters.
- * Mirrors EntropicLinux's CtorSlot order with wireless display concerns.
+ * Every slot compiles into a concrete section of [CastPipelineIR].
  */
 enum class CastSlot(val index: Int, val shortTag: String, val label: String) {
     LINK(0, "LINK", "Network Link"),
@@ -34,6 +34,7 @@ enum class CastCapToken {
     TRUST_OPEN,
     TRUST_AIRPLAY_CLEAR,
     TRUST_DLNA_OPEN,
+    TRUST_CAST_OPEN,
     TRUST_BLOCKED_DRM,
     RTSP_7000_READY,
     CLASSIC_7100_OPEN,
@@ -43,44 +44,65 @@ enum class CastCapToken {
     ENC_HLS_CBR_READY,
     ENC_720P,
     ENC_1080P,
+    ENC_540P,
     ENC_BASELINE,
     PACK_AVCC_READY,
     PACK_TS_SIZED_READY,
+    PACK_TS_LIVE_READY,
     PACK_HLS_READY,
     SEND_LIVE_MIRROR,
     SEND_HTTP_PULL,
+    SEND_HTTP_LIVE,
     SUSTAIN_ACTIVE
 }
 
 enum class LatencyClass(val rank: Int, val label: String) {
-    REALTIME_MIRROR(0, "Realtime mirror"),
-    LOW_LATENCY(1, "Low latency"),
-    VIEWING_FLOOR(2, "Viewing floor (~14-15s)"),
+    REALTIME_MIRROR(0, "Realtime mirror (~150ms)"),
+    LOW_LATENCY(1, "Low latency (~2-5s)"),
+    VIEWING_FLOOR(2, "Viewing floor (~6-15s)"),
     BLOCKED(3, "Blocked (DRM / auth)")
 }
 
 /**
- * Raw wire facts emitted by CastProbeEngine without breaking ReceiverVector.
+ * Raw wire facts emitted by Stack Probe v2 without breaking ReceiverVector.
  */
 data class SinkProbeSnapshot(
     val targetHost: String = "",
     val openPorts: List<Int> = emptyList(),
     val portResults: Map<Int, PortProbeResult> = emptyMap(),
     val ssdpLocations: List<String> = emptyList(),
+    val ssdpServerHeader: String = "",
     val mdnsReplies: List<String> = emptyList(),
+    val mdnsTxt: Map<String, String> = emptyMap(),
     val upnpUdn: String = "",
     val upnpFriendlyName: String = "",
     val upnpModelName: String = "",
+    val upnpManufacturer: String = "",
     val upnpServices: List<String> = emptyList(),
     val avTransportControlUrl: String = "",
+    val avTransportEventSubUrl: String = "",
+    val connectionManagerControlUrl: String = "",
+    val dlnaSinkMimes: List<String> = emptyList(),
+    val dialApplicationUrl: String = "",
+    val airPlayPort: Int = 0,
     val airPlayServerHeader: String = "",
     val airPlayStreamWidth: Int = 0,
     val airPlayStreamHeight: Int = 0,
     val airPlayRefreshRate: Double = 0.0,
     val airPlayFeaturesHex: String = "",
     val airPlayRequiresFairPlay: Boolean = false,
+    val airPlayHapPairable: Boolean = false,
+    val airPlayRtspResponded: Boolean = false,
     val port7100DirectXmlOk: Boolean = false,
     val castTls8009Open: Boolean = false,
+    val tizenOs: String = "",
+    val tizenModel: String = "",
+    val tizenTokenAuth: Boolean = false,
+    val rokuModel: String = "",
+    val androidTvCertCn: String = "",
+    val msMice7250Open: Boolean = false,
+    val proxyIntercepted: Boolean = false,
+    val stackArchetype: String = "",
     val probedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -91,10 +113,12 @@ object SinkFingerprint {
             .substringBefore("::")
             .trim()
             .lowercase(Locale.ROOT)
-        val mdnsDeviceId = extractMdnsDeviceId(snap.mdnsReplies)
+        val mdnsDeviceId = snap.mdnsTxt["deviceid"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            .ifBlank { extractMdnsDeviceId(snap.mdnsReplies) }
         val keyMaterial = when {
             udn.isNotEmpty() -> "udn:$udn"
             mdnsDeviceId.isNotEmpty() -> "mdns:$mdnsDeviceId"
+            snap.androidTvCertCn.isNotBlank() -> "atv:${snap.androidTvCertCn.lowercase(Locale.ROOT)}"
             else -> "host:${snap.targetHost.trim().lowercase(Locale.ROOT)}"
         }
         return "sink_${sha256Hex(keyMaterial).take(16)}"
@@ -118,12 +142,13 @@ object SinkFingerprint {
 }
 
 /**
- * Pure measured wire + link + phone-encoder facts (zero model-name switches).
+ * Pure measured wire + link + phone-encoder facts (zero retail brand switches).
  */
 data class SinkVector(
     val fingerprint: String,
     val displayLabel: String,
     val targetHost: String,
+    val stackArchetype: String = "",
     // Link facts
     val wifiConnected: Boolean = false,
     val hasInternet: Boolean = false,
@@ -132,19 +157,37 @@ data class SinkVector(
     val frequencyMhz: Int = 0,
     val rssiDbm: Int = 0,
     val linkSpeedMbps: Int = 0,
+    val proxyIntercepted: Boolean = false,
     // Probed receiver wire facts
     val openPorts: List<Int> = emptyList(),
+    val ssdpLocations: List<String> = emptyList(),
+    val ssdpServerHeader: String = "",
     val upnpUdn: String = "",
+    val upnpManufacturer: String = "",
     val upnpServices: List<String> = emptyList(),
     val avTransportControlUrl: String = "",
+    val avTransportEventSubUrl: String = "",
+    val connectionManagerControlUrl: String = "",
+    val dlnaSinkMimes: List<String> = emptyList(),
+    val dialApplicationUrl: String = "",
     val mdnsReplies: List<String> = emptyList(),
+    val mdnsTxt: Map<String, String> = emptyMap(),
+    val airPlayPort: Int = 0,
     val airPlayServerHeader: String = "",
     val airPlayStreamWidth: Int = 0,
     val airPlayStreamHeight: Int = 0,
     val airPlayFeaturesHex: String = "",
     val airPlayRequiresFairPlay: Boolean = false,
+    val airPlayHapPairable: Boolean = false,
+    val airPlayRtspResponded: Boolean = false,
     val port7100DirectXmlOk: Boolean = false,
     val castTls8009Open: Boolean = false,
+    val tizenOs: String = "",
+    val tizenModel: String = "",
+    val tizenTokenAuth: Boolean = false,
+    val rokuModel: String = "",
+    val androidTvCertCn: String = "",
+    val msMice7250Open: Boolean = false,
     val rtsp7000HardRefused: Boolean = false,
     // Local encoder facts
     val hasHwAvcEncoder: Boolean = true,
@@ -154,25 +197,50 @@ data class SinkVector(
     val encoderMaxBitrateBps: Int = 8_000_000
 ) {
     val hasUpnpAvTransport: Boolean
-        get() = upnpServices.any { it.contains("AVTransport", ignoreCase = true) }
+        get() = upnpServices.any { it.contains("AVTransport", ignoreCase = true) } || avTransportControlUrl.isNotBlank()
 
     val hasAirPlayPorts: Boolean
-        get() = 7000 in openPorts && 7100 in openPorts
+        get() = (7000 in openPorts && 7100 in openPorts) ||
+            (airPlayPort > 0 && airPlayRtspResponded && !airPlayRequiresFairPlay && 7100 in openPorts)
+
+    val effectiveAirPlayRtspPort: Int
+        get() = when {
+            7000 in openPorts -> 7000
+            airPlayPort > 0 -> airPlayPort
+            else -> 7000
+        }
 
     val hasDlnaPort: Boolean
         get() = hasUpnpAvTransport || 60099 in openPorts
 
+    val hasLegacyMicroStack: Boolean
+        get() = ssdpServerHeader.contains("MicroStack", ignoreCase = true) ||
+            ssdpServerHeader.contains("Android/4.", ignoreCase = true) ||
+            (60099 in openPorts && avTransportControlUrl.contains(":60099"))
+
+    /** Modern UPnP stacks (Cling, Samsung_UPnP_SDK, Linux/5+) prefer endless live MPEG-TS over 1h sized TS. */
+    val prefersEndlessLiveTs: Boolean
+        get() = hasDlnaPort && !hasLegacyMicroStack
+
     val drmWallDetected: Boolean
-        get() = (!hasAirPlayPorts || airPlayRequiresFairPlay) &&
+        get() = !proxyIntercepted &&
+            (!hasAirPlayPorts || airPlayRequiresFairPlay) &&
             !hasDlnaPort &&
-            (airPlayRequiresFairPlay || castTls8009Open)
+            airPlayRequiresFairPlay
 
     fun compactSummary(): String = buildString {
-        append("fp=$fingerprint ports=$openPorts")
+        append("fp=$fingerprint")
+        if (stackArchetype.isNotBlank()) append(" stack=[$stackArchetype]")
+        append(" ports=$openPorts")
         append(" airplayClear=${hasAirPlayPorts && !airPlayRequiresFairPlay}")
+        if (airPlayPort > 0) append(" apPort=$airPlayPort")
         append(" upnpAvt=$hasUpnpAvTransport")
+        if (dlnaSinkMimes.isNotEmpty()) append(" mimes=${dlnaSinkMimes.size}")
         if (castTls8009Open) append(" cast8009=true")
+        if (msMice7250Open) append(" mice7250=true")
+        if (tizenOs.isNotBlank()) append(" tizen=$tizenOs")
         if (airPlayRequiresFairPlay) append(" fairplay=true")
+        if (proxyIntercepted) append(" vpnIntercept=true")
         append(" enc=${encoderName.ifBlank { "none" }}")
         append(" band=${frequencyMhz}MHz")
     }
@@ -181,6 +249,7 @@ data class SinkVector(
         put("fingerprint", fingerprint)
         put("display_label", displayLabel)
         put("target_host", targetHost)
+        put("stack_archetype", stackArchetype)
         put("wifi_connected", wifiConnected)
         put("has_internet", hasInternet)
         put("phone_ip", phoneIp)
@@ -188,18 +257,36 @@ data class SinkVector(
         put("frequency_mhz", frequencyMhz)
         put("rssi_dbm", rssiDbm)
         put("link_speed_mbps", linkSpeedMbps)
+        put("proxy_intercepted", proxyIntercepted)
         put("open_ports", JSONArray(openPorts))
+        put("ssdp_locations", JSONArray(ssdpLocations))
+        put("ssdp_server_header", ssdpServerHeader)
         put("upnp_udn", upnpUdn)
+        put("upnp_manufacturer", upnpManufacturer)
         put("upnp_services", JSONArray(upnpServices))
         put("av_transport_control_url", avTransportControlUrl)
+        put("av_transport_event_url", avTransportEventSubUrl)
+        put("conn_mgr_control_url", connectionManagerControlUrl)
+        put("dlna_sink_mimes", JSONArray(dlnaSinkMimes))
+        put("dial_app_url", dialApplicationUrl)
         put("mdns_replies", JSONArray(mdnsReplies))
+        put("mdns_txt", JSONObject().apply { mdnsTxt.forEach { (k, v) -> put(k, v) } })
+        put("airplay_port", airPlayPort)
         put("airplay_server_header", airPlayServerHeader)
         put("airplay_stream_w", airPlayStreamWidth)
         put("airplay_stream_h", airPlayStreamHeight)
         put("airplay_features_hex", airPlayFeaturesHex)
         put("airplay_requires_fairplay", airPlayRequiresFairPlay)
+        put("airplay_hap_pairable", airPlayHapPairable)
+        put("airplay_rtsp_responded", airPlayRtspResponded)
         put("port_7100_direct_xml_ok", port7100DirectXmlOk)
         put("cast_tls_8009_open", castTls8009Open)
+        put("tizen_os", tizenOs)
+        put("tizen_model", tizenModel)
+        put("tizen_token_auth", tizenTokenAuth)
+        put("roku_model", rokuModel)
+        put("atv_cert_cn", androidTvCertCn)
+        put("ms_mice_7250_open", msMice7250Open)
         put("rtsp_7000_hard_refused", rtsp7000HardRefused)
         put("has_hw_avc_encoder", hasHwAvcEncoder)
         put("encoder_name", encoderName)
@@ -218,10 +305,19 @@ data class SinkVector(
                 val arr = o.optJSONArray(key) ?: return emptyList()
                 return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
             }
+            val txtMap = LinkedHashMap<String, String>()
+            o.optJSONObject("mdns_txt")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    txtMap[k] = obj.optString(k, "")
+                }
+            }
             return SinkVector(
                 fingerprint = o.optString("fingerprint", ""),
                 displayLabel = o.optString("display_label", ""),
                 targetHost = o.optString("target_host", ""),
+                stackArchetype = o.optString("stack_archetype", ""),
                 wifiConnected = o.optBoolean("wifi_connected", false),
                 hasInternet = o.optBoolean("has_internet", false),
                 phoneIp = o.optString("phone_ip", ""),
@@ -229,18 +325,36 @@ data class SinkVector(
                 frequencyMhz = o.optInt("frequency_mhz", 0),
                 rssiDbm = o.optInt("rssi_dbm", 0),
                 linkSpeedMbps = o.optInt("link_speed_mbps", 0),
+                proxyIntercepted = o.optBoolean("proxy_intercepted", false),
                 openPorts = intList("open_ports"),
+                ssdpLocations = strList("ssdp_locations"),
+                ssdpServerHeader = o.optString("ssdp_server_header", ""),
                 upnpUdn = o.optString("upnp_udn", ""),
+                upnpManufacturer = o.optString("upnp_manufacturer", ""),
                 upnpServices = strList("upnp_services"),
                 avTransportControlUrl = o.optString("av_transport_control_url", ""),
+                avTransportEventSubUrl = o.optString("av_transport_event_url", ""),
+                connectionManagerControlUrl = o.optString("conn_mgr_control_url", ""),
+                dlnaSinkMimes = strList("dlna_sink_mimes"),
+                dialApplicationUrl = o.optString("dial_app_url", ""),
                 mdnsReplies = strList("mdns_replies"),
+                mdnsTxt = txtMap,
+                airPlayPort = o.optInt("airplay_port", 0),
                 airPlayServerHeader = o.optString("airplay_server_header", ""),
                 airPlayStreamWidth = o.optInt("airplay_stream_w", 0),
                 airPlayStreamHeight = o.optInt("airplay_stream_h", 0),
                 airPlayFeaturesHex = o.optString("airplay_features_hex", ""),
                 airPlayRequiresFairPlay = o.optBoolean("airplay_requires_fairplay", false),
+                airPlayHapPairable = o.optBoolean("airplay_hap_pairable", false),
+                airPlayRtspResponded = o.optBoolean("airplay_rtsp_responded", false),
                 port7100DirectXmlOk = o.optBoolean("port_7100_direct_xml_ok", false),
                 castTls8009Open = o.optBoolean("cast_tls_8009_open", false),
+                tizenOs = o.optString("tizen_os", ""),
+                tizenModel = o.optString("tizen_model", ""),
+                tizenTokenAuth = o.optBoolean("tizen_token_auth", false),
+                rokuModel = o.optString("roku_model", ""),
+                androidTvCertCn = o.optString("atv_cert_cn", ""),
+                msMice7250Open = o.optBoolean("ms_mice_7250_open", false),
                 rtsp7000HardRefused = o.optBoolean("rtsp_7000_hard_refused", false),
                 hasHwAvcEncoder = o.optBoolean("has_hw_avc_encoder", true),
                 encoderName = o.optString("encoder_name", ""),

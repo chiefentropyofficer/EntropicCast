@@ -5,8 +5,8 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * Empirically learned per-receiver quirks persisted in private app storage (Phase D.1).
- * Keyed solely by hashed SinkFingerprint (no raw SSIDs/MACs/IPs in filenames).
+ * Empirically learned per-receiver quirks and self-heal parameter overrides persisted in private app storage.
+ * Keyed solely by hashed SinkFingerprint (never alters another receiver's working baseline).
  */
 data class SinkGlovebox(
     val fingerprint: String,
@@ -16,10 +16,40 @@ data class SinkGlovebox(
     val postStreamReplyExpected: Boolean = false,
     val pollsTimingPort7010: Boolean = false,
     val avTransportControlUrl: String = "",
+    val connectionManagerControlUrl: String = "",
+    val avTransportEventSubUrl: String = "",
+    val dlnaStopBeforeSetUri: Boolean = false,
+    val dlnaOmitOrgPn: Boolean = false,
+    val dlnaEmptyDidl: Boolean = false,
+    val dlnaMimeOverride: String = "",
+    val dlnaRangePolicy: String = "416_NONZERO",
+    val dlnaUseGena: Boolean = false,
+    val dlnaHttpPortOverride: Int = 0,
+    val hlsSegmentSecOverride: Int = 0,
+    val hlsStartSegmentsOverride: Int = 0,
+    val videoForceBaseline: Boolean = false,
+    val videoBitrateCapBps: Int = 0,
+    val healPassCount: Int = 0,
+    val lastHealSummary: String = "",
     val lastCooldownAtMs: Long = 0L,
     val cooldownCount: Int = 0,
     val updatedAtMs: Long = System.currentTimeMillis()
 ) {
+    fun summaryText(): String = buildString {
+        append("rtspRetry=$rtspMaxAttempts cooldown=${rtspCooldownMs}ms lat=${mirrorLatencyMs}ms")
+        if (dlnaStopBeforeSetUri) append(" stopFirst")
+        if (dlnaOmitOrgPn) append(" omitPN")
+        if (dlnaEmptyDidl) append(" emptyDIDL")
+        if (dlnaMimeOverride.isNotBlank()) append(" mime=$dlnaMimeOverride")
+        if (dlnaRangePolicy != "416_NONZERO") append(" range=$dlnaRangePolicy")
+        if (dlnaHttpPortOverride > 0) append(" httpPort=$dlnaHttpPortOverride")
+        if (hlsSegmentSecOverride > 0) append(" hlsSeg=${hlsSegmentSecOverride}s")
+        if (hlsStartSegmentsOverride > 0) append(" hlsStart=$hlsStartSegmentsOverride")
+        if (videoForceBaseline) append(" forceBaseline")
+        if (videoBitrateCapBps > 0) append(" capBps=${videoBitrateCapBps / 1000}k")
+        if (healPassCount > 0) append(" heals=$healPassCount")
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("fingerprint", fingerprint)
         put("rtsp_cooldown_ms", rtspCooldownMs)
@@ -28,6 +58,21 @@ data class SinkGlovebox(
         put("post_stream_reply_expected", postStreamReplyExpected)
         put("polls_timing_7010", pollsTimingPort7010)
         put("av_transport_control_url", avTransportControlUrl)
+        put("conn_mgr_control_url", connectionManagerControlUrl)
+        put("av_transport_event_url", avTransportEventSubUrl)
+        put("dlna_stop_before_set_uri", dlnaStopBeforeSetUri)
+        put("dlna_omit_org_pn", dlnaOmitOrgPn)
+        put("dlna_empty_didl", dlnaEmptyDidl)
+        put("dlna_mime_override", dlnaMimeOverride)
+        put("dlna_range_policy", dlnaRangePolicy)
+        put("dlna_use_gena", dlnaUseGena)
+        put("dlna_http_port_override", dlnaHttpPortOverride)
+        put("hls_seg_sec_override", hlsSegmentSecOverride)
+        put("hls_start_segs_override", hlsStartSegmentsOverride)
+        put("video_force_baseline", videoForceBaseline)
+        put("video_bitrate_cap_bps", videoBitrateCapBps)
+        put("heal_pass_count", healPassCount)
+        put("last_heal_summary", lastHealSummary)
         put("last_cooldown_at_ms", lastCooldownAtMs)
         put("cooldown_count", cooldownCount)
         put("updated_at_ms", updatedAtMs)
@@ -42,6 +87,21 @@ data class SinkGlovebox(
             postStreamReplyExpected = o.optBoolean("post_stream_reply_expected", false),
             pollsTimingPort7010 = o.optBoolean("polls_timing_7010", false),
             avTransportControlUrl = o.optString("av_transport_control_url", ""),
+            connectionManagerControlUrl = o.optString("conn_mgr_control_url", ""),
+            avTransportEventSubUrl = o.optString("av_transport_event_url", ""),
+            dlnaStopBeforeSetUri = o.optBoolean("dlna_stop_before_set_uri", false),
+            dlnaOmitOrgPn = o.optBoolean("dlna_omit_org_pn", false),
+            dlnaEmptyDidl = o.optBoolean("dlna_empty_didl", false),
+            dlnaMimeOverride = o.optString("dlna_mime_override", ""),
+            dlnaRangePolicy = o.optString("dlna_range_policy", "416_NONZERO"),
+            dlnaUseGena = o.optBoolean("dlna_use_gena", false),
+            dlnaHttpPortOverride = o.optInt("dlna_http_port_override", 0),
+            hlsSegmentSecOverride = o.optInt("hls_seg_sec_override", 0),
+            hlsStartSegmentsOverride = o.optInt("hls_start_segs_override", 0),
+            videoForceBaseline = o.optBoolean("video_force_baseline", false),
+            videoBitrateCapBps = o.optInt("video_bitrate_cap_bps", 0),
+            healPassCount = o.optInt("heal_pass_count", 0),
+            lastHealSummary = o.optString("last_heal_summary", ""),
             lastCooldownAtMs = o.optLong("last_cooldown_at_ms", 0L),
             cooldownCount = o.optInt("cooldown_count", 0),
             updatedAtMs = o.optLong("updated_at_ms", 0L)
@@ -65,4 +125,10 @@ object SinkGloveboxStore {
 
     fun save(context: Context, box: SinkGlovebox): Boolean =
         CastAdapterStore.atomicWriteText(fileFor(context, box.fingerprint), box.toJson().toString(2))
+
+    fun clear(context: Context, fingerprint: String): SinkGlovebox {
+        val clean = SinkGlovebox(fingerprint)
+        save(context, clean)
+        return clean
+    }
 }

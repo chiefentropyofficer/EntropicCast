@@ -9,15 +9,14 @@ import com.entropic.cast.conduit.SinkVector
 import com.entropic.cast.stream.AirPlayVideoProfile
 
 /**
- * Classic unencrypted AirPlay mirroring pack (RTSP 7000 -> TCP 7100, 128B header + AVCC).
- * Anchored solely to measured wire facts (D1, D4, D5, D6, D8) — zero model-name switches.
+ * Classic unencrypted AirPlay mirroring pack (RTSP control -> TCP 7100, 128B header + AVCC).
+ * Uses discovered AirPlay RTSP port (7000 or dynamic) and measured wire facts — zero model-name switches.
  */
 object AirPlayClassicPack : ReceiverPack {
     override val packId = "airplay_classic"
-    override val label = "AirPlay Classic (7000+7100)"
+    override val label = "AirPlay Classic Mirror"
 
-    override fun matches(vec: SinkVector): Boolean =
-        7000 in vec.openPorts && 7100 in vec.openPorts
+    override fun matches(vec: SinkVector): Boolean = vec.hasAirPlayPorts
 
     override fun recipesForSlot(slot: CastSlot, vec: SinkVector): List<CastRecipe> = when (slot) {
         CastSlot.TRUST -> listOf(
@@ -26,10 +25,11 @@ object AirPlayClassicPack : ReceiverPack {
                 slot = CastSlot.TRUST,
                 packId = packId,
                 title = "Unencrypted AirPlay",
-                description = "Port 7000/7100 open without FairPlay/HAP enforcement.",
+                description = "AirPlay control & TCP 7100 open without FairPlay enforcement.",
                 priority = 100,
-                requires = { v, caps -> CastCapToken.LINK_READY in caps && !v.airPlayRequiresFairPlay },
+                requires = { v, caps -> CastCapToken.LINK_READY in caps && v.hasAirPlayPorts && !v.airPlayRequiresFairPlay },
                 provides = setOf(CastCapToken.TRUST_OPEN, CastCapToken.TRUST_AIRPLAY_CLEAR),
+                params = mapOf("authMode" to "airplay_clear"),
                 weightPoints = 10,
                 realizationRatio = 1.0
             )
@@ -40,17 +40,20 @@ object AirPlayClassicPack : ReceiverPack {
                 id = "TALK_RTSP_7000_THEN_7100",
                 slot = CastSlot.TALK,
                 packId = packId,
-                title = "RTSP 7000 -> TCP 7100",
-                description = "Mandatory RTSP 7000 handshake activating classic mirroring TCP 7100.",
+                title = "RTSP ${vec.effectiveAirPlayRtspPort} -> TCP 7100",
+                description = "Mandatory RTSP handshake activating classic mirroring TCP 7100.",
                 priority = 100,
                 requires = { v, caps ->
                     CastCapToken.TRUST_AIRPLAY_CLEAR in caps &&
-                        7000 in v.openPorts &&
-                        7100 in v.openPorts &&
+                        v.hasAirPlayPorts &&
                         !v.rtsp7000HardRefused
                 },
                 provides = setOf(CastCapToken.RTSP_7000_READY, CastCapToken.CLASSIC_7100_OPEN),
-                params = mapOf("lane" to "airplay", "rtspPort" to "7000", "mirrorPort" to "7100"),
+                params = mapOf(
+                    "lane" to "airplay",
+                    "rtspPort" to vec.effectiveAirPlayRtspPort.toString(),
+                    "mirrorPort" to "7100"
+                ),
                 latencyClass = LatencyClass.REALTIME_MIRROR,
                 weightPoints = 20,
                 realizationRatio = 1.0
@@ -113,7 +116,7 @@ object AirPlayClassicPack : ReceiverPack {
                 slot = CastSlot.PACK,
                 packId = packId,
                 title = "AirPlay 128B AVCC (bootUs)",
-                description = "128-byte LE header + AVCC NALs with boot-time µs timestamps.",
+                description = "128-byte LE header + AVCC NALs with boot-time us timestamps.",
                 priority = 100,
                 requires = { _, caps -> CastCapToken.CLASSIC_7100_OPEN in caps && CastCapToken.ENC_VBR_READY in caps },
                 provides = setOf(CastCapToken.PACK_AVCC_READY),

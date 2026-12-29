@@ -13,18 +13,17 @@ import android.widget.TextView
 import com.entropic.cast.R
 
 /**
- * Shared 4-slot bottom navigation bar for EntropicCast (portrait and landscape).
- * Matches EntropicLinux's EntropicNavBar geometry: 56dp height, icon + sentence-case label,
- * and 2dp top signal tick anchored via Gravity.TOP | FILL_HORIZONTAL.
+ * Shared 2-slot bottom navigation bar for EntropicCast (portrait and landscape):
+ * Probe (Home) and Settings (tucked debug/workbench controls).
+ * Matches EntropicLinux's EntropicNavBar geometry: 56dp height, centered equal-width cells,
+ * icon + sentence-case label, and 2dp top signal tick anchored via Gravity.TOP | FILL_HORIZONTAL.
  */
 enum class CastNavSlot(
     val label: String,
     val iconRes: Int
 ) {
-    CAST("Cast", R.drawable.ic_nav_cast),
-    TARGETS("Targets", R.drawable.ic_nav_targets),
-    LINK("Link", R.drawable.ic_nav_link),
-    LOG("Log", R.drawable.ic_nav_log)
+    PROBE("Probe", R.drawable.ic_nav_cast),
+    SETTINGS("Settings", R.drawable.ic_nav_settings)
 }
 
 object CastNavBar {

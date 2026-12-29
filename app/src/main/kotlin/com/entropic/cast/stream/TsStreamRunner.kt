@@ -7,6 +7,9 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.view.Surface
+import com.entropic.cast.capture.ScreenCaptureHub
+import com.entropic.cast.conduit.CaptureSource
+import com.entropic.cast.conduit.VideoPlan
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
@@ -19,7 +22,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Profile-driven MPEG-TS HTTP streaming runner (Spec v5 Sections 9 & 10):
+ * Profile- and VideoPlan-driven MPEG-TS HTTP streaming runner.
+ * Supports BOTH:
+ *  - Real live screen capture via [ScreenCaptureHub] (VirtualDisplay -> MediaCodec Surface -> 90 kHz PTS),
+ *  - Test-pattern canvas mode (when CaptureSource.TEST_PATTERN or no live capture hub).
+ * Preserves MuxProfile.MPEG_TS (1,799,999,984 B Andowl Q-713 baseline) verbatim while
+ * supporting MuxProfile.MPEG_TS_LIVE (endless strict-TV live TS).
  */
 object TsStreamRunner {
 
@@ -32,12 +40,14 @@ object TsStreamRunner {
         profile: MuxProfile,
         isServerRunning: () -> Boolean,
         drawPattern: (Canvas, Int, Int, Long, Paint) -> Unit,
-        onLog: (ProbeLogEntry) -> Unit
+        onLog: (ProbeLogEntry) -> Unit,
+        videoPlan: VideoPlan? = null,
+        captureHub: ScreenCaptureHub? = null
     ) {
         val contentLengthLine = profile.declaredContentLengthBytes?.let { "Content-Length: $it\r\n" } ?: ""
         val header = "HTTP/1.1 200 OK\r\n" +
             "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
-            "Content-Type: video/mp2t\r\n" +
+            "Content-Type: ${profile.mimeType}\r\n" +
             contentLengthLine +
             "Accept-Ranges: ${profile.acceptRanges}\r\n" +
             "TransferMode.dlna.org: Streaming\r\n" +
@@ -84,28 +94,59 @@ object TsStreamRunner {
 
         val bufferedOut = BufferedOutputStream(out, 16 * 1024)
         val countingOut = InstrumentedOutputStream(bufferedOut, capture)
-        val width = 1280; val height = 720; val fps = 30
+        val width = videoPlan?.width ?: 1280
+        val height = videoPlan?.height ?: 720
+        val fps = videoPlan?.fps ?: 30
+        val bitrate = videoPlan?.bitrateBps ?: 3_000_000
+        val iFrameSec = videoPlan?.iFrameIntervalSec ?: 1
+        val bitrateMode = videoPlan?.bitrateMode ?: MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+        val wantScreen = (videoPlan == null || videoPlan.captureSource == CaptureSource.LIVE_SCREEN) &&
+            captureHub?.isActive() == true
+
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
+        var attachedToHub = false
         var muxer: MpegTsMuxer? = null
+        val revoked = AtomicBoolean(false)
 
         try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameSec)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
                 setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                videoPlan?.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
+                videoPlan?.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
+                if (wantScreen) {
+                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, videoPlan?.repeatPreviousFrameAfterUs ?: 50_000L)
+                    setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+                }
             }
             val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             codec = enc
             enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = enc.createInputSurface()
+            val surf = enc.createInputSurface()
+            inputSurface = surf
             enc.start()
 
+            val useRealScreen = if (wantScreen && captureHub != null) {
+                val ok = captureHub.attachOutputSurface(surf, width, height, connId) {
+                    revoked.set(true)
+                }
+                attachedToHub = ok
+                ok
+            } else {
+                false
+            }
+
             runCatching {
-                SessionTimeline.state("ENC_FMT", "profile=${profile.id} input=${codec.inputFormat} output=${codec.outputFormat}", connId)
+                SessionTimeline.state(
+                    "ENC_FMT",
+                    "profile=${profile.id} src=${if (useRealScreen) "screen" else "pattern"} ${width}x${height}@${fps} bps=$bitrate input=${enc.inputFormat} output=${enc.outputFormat}",
+                    connId
+                )
             }
 
             val m = MpegTsMuxer(countingOut, profile = profile).apply { writePatAndPmt() }
@@ -115,6 +156,9 @@ object TsStreamRunner {
             val t0 = SystemClock.elapsedRealtime()
             var frameIndex = 0L
             var audioIndex = 0L
+            var firstPtsUs = -1L
+            var lastPatMs = t0
+            var sawFirstIdr = false
             var buffersLogged = 0
             var buffersSinceStat = 0
             var lastStatMs = t0
@@ -123,15 +167,24 @@ object TsStreamRunner {
             var lastPacketsForStat = 0L
             val targetTotalBytes = profile.declaredContentLengthBytes ?: Long.MAX_VALUE
 
-            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "MPEG_TS", "Started ${profile.id} for $remote (conn=c$connId, targetBytes=${if (profile.declareLength) targetTotalBytes else "unbounded"})"))
+            onLog(
+                ProbeLogEntry(
+                    System.currentTimeMillis(),
+                    ProbeLevel.OK,
+                    "MPEG_TS",
+                    "Started ${profile.id} (${if (useRealScreen) "REAL SCREEN" else "test pattern"}, ${width}x${height}, ${bitrate / 1000}k) for $remote (conn=c$connId)"
+                )
+            )
 
             var streaming = true
-            while (isServerRunning() && streaming && !sock.isClosed) {
-                val dueAt = profile.videoFrameDueMs(t0, frameIndex, fps)
-                val waitMs = dueAt - SystemClock.elapsedRealtime()
-                if (waitMs > 0) runCatching { Thread.sleep(waitMs) }
-                if (!isServerRunning()) break
-                frameIndex++
+            while (isServerRunning() && streaming && !sock.isClosed && !revoked.get()) {
+                if (!useRealScreen) {
+                    val dueAt = profile.videoFrameDueMs(t0, frameIndex, fps)
+                    val waitMs = dueAt - SystemClock.elapsedRealtime()
+                    if (waitMs > 0) runCatching { Thread.sleep(waitMs) }
+                    if (!isServerRunning()) break
+                    frameIndex++
+                }
 
                 val audioNowMs = SystemClock.elapsedRealtime()
                 while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
@@ -144,19 +197,22 @@ object TsStreamRunner {
                 }
                 if (!streaming) break
 
-                val canvas = inputSurface.lockHardwareCanvas()
-                drawPattern(canvas, width, height, frameIndex, renderPaint)
-                inputSurface.unlockCanvasAndPost(canvas)
+                if (!useRealScreen) {
+                    val canvas = surf.lockHardwareCanvas()
+                    drawPattern(canvas, width, height, frameIndex, renderPaint)
+                    surf.unlockCanvasAndPost(canvas)
+                }
 
+                val dequeueTimeoutUs = if (useRealScreen) 20_000L else 10_000L
                 var drained = false
-                while (!drained && streaming && isServerRunning()) {
-                    val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
+                while (!drained && streaming && isServerRunning() && !revoked.get()) {
+                    val outIndex = enc.dequeueOutputBuffer(bufferInfo, dequeueTimeoutUs)
                     when {
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            SessionTimeline.state("ENC_FMT", "INFO_OUTPUT_FORMAT_CHANGED ${codec.outputFormat}", connId)
+                            SessionTimeline.state("ENC_FMT", "INFO_OUTPUT_FORMAT_CHANGED ${enc.outputFormat}", connId)
                         }
                         outIndex >= 0 -> {
-                            val outBuf = codec.getOutputBuffer(outIndex)
+                            val outBuf = enc.getOutputBuffer(outIndex)
                             if (outBuf != null && bufferInfo.size > 0) {
                                 val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                                 val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
@@ -168,11 +224,21 @@ object TsStreamRunner {
 
                                 if (isConfig && profile.filterCodecConfig) {
                                     SessionTimeline.state("ENC_CFG", "Skipped BUFFER_FLAG_CODEC_CONFIG (${bufferInfo.size}B) for ${profile.id}", connId)
+                                } else if (!profile.declareLength && !sawFirstIdr && !isKey && !isConfig) {
+                                    // Live endless TS starts strictly on first IDR so TV decoders lock cleanly
                                 } else {
+                                    if (isKey) sawFirstIdr = true
                                     outBuf.position(bufferInfo.offset)
                                     outBuf.limit(bufferInfo.offset + bufferInfo.size)
                                     val nalData = ByteArray(bufferInfo.size)
                                     outBuf.get(nalData)
+                                    val explicitPts: Long? = if (useRealScreen && !isConfig) {
+                                        if (firstPtsUs < 0L) firstPtsUs = bufferInfo.presentationTimeUs
+                                        val relUs = (bufferInfo.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
+                                        (relUs * 90L) / 1000L
+                                    } else {
+                                        null
+                                    }
                                     runCatching {
                                         val estTsPackets = (nalData.size + 14 + 183) / 184 + (if (isKey) 2 else 0) + 1
                                         val estTsBytes = estTsPackets * MpegTsMuxer.TS_PACKET_SIZE
@@ -183,8 +249,12 @@ object TsStreamRunner {
                                             firstCloser.compareAndSet("unknown", "sender_EOF_declared_length")
                                             streaming = false
                                         } else {
-                                            if (isKey) m.writePatAndPmt()
-                                            m.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
+                                            val nowPat = SystemClock.elapsedRealtime()
+                                            if (isKey || (!profile.declareLength && nowPat - lastPatMs >= 150L)) {
+                                                m.writePatAndPmt()
+                                                lastPatMs = nowPat
+                                            }
+                                            m.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps, explicitPtsTick = explicitPts)
                                             if (profile.declareLength) {
                                                 val desired = profile.targetBytesForElapsedMs(SystemClock.elapsedRealtime() - t0)
                                                 while (m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE <= desired &&
@@ -213,7 +283,7 @@ object TsStreamRunner {
                                     }
                                 }
                             }
-                            codec.releaseOutputBuffer(outIndex, false)
+                            enc.releaseOutputBuffer(outIndex, false)
                         }
                         outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> drained = true
                     }
@@ -260,6 +330,9 @@ object TsStreamRunner {
         } finally {
             rxStopped.set(true)
             runCatching { rxThread.interrupt() }
+            if (attachedToHub) {
+                runCatching { captureHub?.detachOutputSurface(inputSurface, connId) }
+            }
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { inputSurface?.release() }
@@ -269,7 +342,6 @@ object TsStreamRunner {
         }
     }
 
-    /** Wraps the socket stream to record first-2-MB capture and worst blocked write latency. */
     private class InstrumentedOutputStream(
         private val delegate: OutputStream,
         private val capture: SessionTimeline.TsCaptureSink

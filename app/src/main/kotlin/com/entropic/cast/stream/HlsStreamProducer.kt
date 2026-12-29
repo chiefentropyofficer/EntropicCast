@@ -9,6 +9,9 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.view.Surface
+import com.entropic.cast.capture.ScreenCaptureHub
+import com.entropic.cast.conduit.CaptureSource
+import com.entropic.cast.conduit.VideoPlan
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
@@ -25,8 +28,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Live HLS 2-second segment generator and HTTP playlist/segment responder.
- * Extracted from TestStreamServer (Spec v5 D7) for modularity and readability (aiming for ~500 lines as a guideline, not a hard limit).
+ * Parameterized Live HLS segment producer supporting BOTH:
+ *  - Real live screen capture via [ScreenCaptureHub] (VirtualDisplay -> MediaCodec Surface),
+ *  - Test-pattern canvas mode (when CaptureSource.TEST_PATTERN or no live capture hub).
+ * Honors PackPlan segment duration (1s fast vs 2s cushioned) and start cushion (2 vs 4-6 segments).
  */
 class HlsStreamProducer(
     private val executor: ExecutorService,
@@ -38,6 +43,8 @@ class HlsStreamProducer(
     private val hlsActive = AtomicBoolean(false)
     @Volatile private var activeDoneLatch: CountDownLatch? = null
     @Volatile private var hlsSeq = 0
+    @Volatile private var activeSegmentSec = 2
+    @Volatile private var activeStartSegments = 2
     private val hlsSegments = ConcurrentHashMap<Int, ByteArray>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
@@ -56,50 +63,63 @@ class HlsStreamProducer(
         }
     }
 
-    fun ensureStarted() {
+    fun ensureStarted(
+        videoPlan: VideoPlan? = null,
+        segmentDurationSec: Int = 2,
+        startSegments: Int = 2,
+        captureHub: ScreenCaptureHub? = null
+    ) {
         synchronized(startLock) {
             if (!hlsActive.get()) {
+                activeSegmentSec = segmentDurationSec.coerceIn(1, 4)
+                activeStartSegments = startSegments.coerceIn(1, 6)
+                hlsSeq = 0
+                hlsSegments.clear()
                 val myGen = sessionGen.incrementAndGet()
                 val prevLatch = activeDoneLatch
                 val myLatch = CountDownLatch(1)
                 activeDoneLatch = myLatch
                 hlsActive.set(true)
-                startEncoder(myGen, prevLatch, myLatch)
+                startEncoder(myGen, prevLatch, myLatch, videoPlan, activeSegmentSec, captureHub)
             }
         }
     }
 
     fun waitForLiveStartWindow() {
         var waited = 0
-        while (isServerRunning() && hlsActive.get() && hlsSeq < LIVE_START_SEGMENTS && waited++ < WAIT_STEPS_BUDGET) {
+        val target = activeStartSegments.coerceIn(1, 6)
+        while (isServerRunning() && hlsActive.get() && hlsSeq < target && waited++ < WAIT_STEPS_BUDGET) {
             runCatching { Thread.sleep(100) }
         }
     }
 
     fun servePlaylist(out: OutputStream, connId: Int = 0, isHeadOnly: Boolean = false) {
         val cur = hlsSeq
-        if (cur < LIVE_START_SEGMENTS) {
+        val minStart = activeStartSegments.coerceIn(1, 6)
+        if (cur < minStart) {
             val header = "HTTP/1.1 503 Service Unavailable\r\n" +
                 "Content-Type: application/vnd.apple.mpegurl\r\n" +
                 "Content-Length: 0\r\n" +
                 "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
                 "Retry-After: 1\r\n" +
                 "Connection: close\r\n\r\n"
-            SessionTimeline.tx("HTTP_RESP", "playlist withheld cur=$cur headers=[$header]", connId)
+            SessionTimeline.tx("HTTP_RESP", "playlist withheld cur=$cur min=$minStart headers=[$header]", connId)
             out.write(header.toByteArray(Charsets.US_ASCII))
             out.flush()
-            log(ProbeLevel.INFO, "HLS", "Live-start: only $cur segment(s) ready - playlist withheld, receiver retries")
+            log(ProbeLevel.INFO, "HLS", "Live-start: $cur/$minStart segment(s) ready - playlist withheld, receiver retries")
             return
         }
         val windowSize = 5
         val startSeq = (cur - windowSize + 1).coerceAtLeast(1)
+        val segSec = activeSegmentSec.coerceIn(1, 4)
+        val targetDur = segSec + 1
         val playlist = buildString {
             appendLine("#EXTM3U")
             appendLine("#EXT-X-VERSION:3")
-            appendLine("#EXT-X-TARGETDURATION:3")
+            appendLine("#EXT-X-TARGETDURATION:$targetDur")
             appendLine("#EXT-X-MEDIA-SEQUENCE:$startSeq")
             for (s in startSeq..cur) {
-                appendLine("#EXTINF:2.0,")
+                appendLine("#EXTINF:${segSec}.0,")
                 appendLine("segment_$s.ts")
             }
         }
@@ -111,11 +131,11 @@ class HlsStreamProducer(
             "Pragma: no-cache\r\n" +
             "Expires: 0\r\n" +
             "Connection: close\r\n\r\n"
-        SessionTimeline.tx("HTTP_RESP", "playlist startSeq=$startSeq cur=$cur headers=[$header]", connId)
+        SessionTimeline.tx("HTTP_RESP", "playlist startSeq=$startSeq cur=$cur segSec=$segSec headers=[$header]", connId)
         out.write(header.toByteArray(Charsets.US_ASCII))
         if (!isHeadOnly) out.write(bytes)
         out.flush()
-        log(ProbeLevel.OK, "HLS", "Served live.m3u8 (startSeq=$startSeq, cur=$cur)")
+        log(ProbeLevel.OK, "HLS", "Served live.m3u8 (startSeq=$startSeq, cur=$cur, ${segSec}s segs)")
     }
 
     fun serveSegment(path: String, out: OutputStream, isHeadOnly: Boolean, connId: Int = 0) {
@@ -176,15 +196,24 @@ class HlsStreamProducer(
         val timeStr = synchronized(timeFmt) { timeFmt.format(Date()) }
         canvas.drawText("FRAME #$seq | CLOCK: $timeStr", 70f, 320f, paint)
         paint.color = Color.parseColor("#7DA678"); paint.textSize = 28f
-        canvas.drawText("1280x720 @ 30 FPS | 2.0s Segments | Monotonic PTS", 70f, 400f, paint)
+        canvas.drawText("${w}x${h} @ 30 FPS | ${activeSegmentSec}s Segments | Monotonic PTS", 70f, 400f, paint)
     }
 
-    private fun startEncoder(myGen: Long, prevLatch: CountDownLatch?, myLatch: CountDownLatch) {
+    private fun startEncoder(
+        myGen: Long,
+        prevLatch: CountDownLatch?,
+        myLatch: CountDownLatch,
+        videoPlan: VideoPlan?,
+        segmentDurationSec: Int,
+        captureHub: ScreenCaptureHub?
+    ) {
         runCatching {
             executor.execute {
-                val isCurrent = { isServerRunning() && hlsActive.get() && sessionGen.get() == myGen }
+                val revoked = AtomicBoolean(false)
+                val isCurrent = { isServerRunning() && hlsActive.get() && sessionGen.get() == myGen && !revoked.get() }
                 var codec: MediaCodec? = null
                 var inputSurface: Surface? = null
+                var attachedToHub = false
                 try {
                     if (prevLatch != null) {
                         val released = runCatching { prevLatch.await(3_000, TimeUnit.MILLISECONDS) }.getOrDefault(false)
@@ -195,24 +224,50 @@ class HlsStreamProducer(
                     }
                     if (!isCurrent()) return@execute
 
-                    log(ProbeLevel.STEP, "HLS", "Starting live HLS 2-second segment generator with 30fps pacing & monotonic PTS...")
-                    val width = 1280; val height = 720; val fps = 30
-                    val segmentDurationSec = 2
+                    val width = videoPlan?.width ?: 1280
+                    val height = videoPlan?.height ?: 720
+                    val fps = videoPlan?.fps ?: 30
+                    val bitrate = videoPlan?.bitrateBps ?: 3_000_000
+                    val bitrateMode = videoPlan?.bitrateMode ?: MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                    val wantScreen = (videoPlan == null || videoPlan.captureSource == CaptureSource.LIVE_SCREEN) &&
+                        captureHub?.isActive() == true
                     val framesPerSegment = fps * segmentDurationSec
 
                     val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                         setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                        setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
+                        setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                         setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, segmentDurationSec)
-                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
                         setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                        videoPlan?.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
+                        videoPlan?.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
+                        if (wantScreen) {
+                            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, videoPlan?.repeatPreviousFrameAfterUs ?: 50_000L)
+                            setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+                        }
                     }
                     val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
                     codec = enc
                     enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    inputSurface = enc.createInputSurface()
+                    val surf = enc.createInputSurface()
+                    inputSurface = surf
                     enc.start()
+
+                    val useRealScreen = if (wantScreen && captureHub != null) {
+                        val ok = captureHub.attachOutputSurface(surf, width, height) {
+                            revoked.set(true)
+                        }
+                        attachedToHub = ok
+                        ok
+                    } else {
+                        false
+                    }
+                    log(
+                        ProbeLevel.STEP,
+                        "HLS",
+                        "Starting live HLS (${if (useRealScreen) "REAL SCREEN" else "test pattern"}, ${width}x${height}, ${segmentDurationSec}s segs, start=$activeStartSegments)..."
+                    )
 
                     val bufferInfo = MediaCodec.BufferInfo()
                     var localSeq = 0L
@@ -220,79 +275,160 @@ class HlsStreamProducer(
                     var globalAudioPtsF = 0L
                     var globalCcVideo = 0
                     var globalCcAudio = 0
+                    var firstPtsUs = -1L
                     val renderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
                     val t0 = SystemClock.elapsedRealtime()
                     var frameIndex = 0L
                     var audioIndex = 0L
 
-                    while (isCurrent()) {
-                        val segStream = ByteArrayOutputStream()
-                        val muxer = MpegTsMuxer(
+                    if (useRealScreen) {
+                        // Event-driven live-screen HLS segmenter: cuts cleanly on elapsed duration + IDR boundary
+                        var segStream = ByteArrayOutputStream()
+                        var muxer = MpegTsMuxer(
                             segStream,
                             initialVideoPts = globalVideoPts,
                             initialAudioPtsF = globalAudioPtsF,
                             initialCcVideo = globalCcVideo,
                             initialCcAudio = globalCcAudio
                         ).apply { writePatAndPmt() }
+                        var segStartMs = SystemClock.elapsedRealtime()
+                        var segFrames = 0
+                        val segTargetMs = segmentDurationSec * 1000L
 
-                        for (f in 0 until framesPerSegment) {
-                            if (!isCurrent()) break
-                            val dueAt = t0 + (1000L * frameIndex) / fps
-                            val waitMs = dueAt - SystemClock.elapsedRealtime()
-                            if (waitMs > 0) runCatching { Thread.sleep(waitMs) }
-                            if (!isCurrent()) break
-                            frameIndex++
-                            val audioNowMs = SystemClock.elapsedRealtime()
-                            while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
+                        fun finalizeSegment() {
+                            if (segFrames <= 0) return
+                            globalVideoPts = muxer.currentVideoPts
+                            globalAudioPtsF = muxer.currentAudioPtsF
+                            globalCcVideo = muxer.currentCcVideo
+                            globalCcAudio = muxer.currentCcAudio
+                            val segBytes = segStream.toByteArray()
+                            synchronized(startLock) {
+                                if (sessionGen.get() == myGen) {
+                                    val curSeq = ++hlsSeq
+                                    hlsSegments[curSeq] = segBytes
+                                    if (hlsSegments.size > 30) hlsSegments.remove(curSeq - 30)
+                                    log(ProbeLevel.OK, "HLS", "Generated screen segment_$curSeq.ts (${segBytes.size}B, frames=$segFrames)")
+                                }
+                            }
+                            segStream = ByteArrayOutputStream()
+                            muxer = MpegTsMuxer(
+                                segStream,
+                                initialVideoPts = globalVideoPts,
+                                initialAudioPtsF = globalAudioPtsF,
+                                initialCcVideo = globalCcVideo,
+                                initialCcAudio = globalCcAudio
+                            ).apply { writePatAndPmt() }
+                            segStartMs = SystemClock.elapsedRealtime()
+                            segFrames = 0
+                        }
+
+                        while (isCurrent()) {
+                            val nowMs = SystemClock.elapsedRealtime()
+                            while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= nowMs) {
                                 muxer.writeSilentAudioFrame()
                                 audioIndex++
                             }
-                            localSeq++
-                            val canvas = inputSurface.lockHardwareCanvas()
-                            drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
-                            inputSurface.unlockCanvasAndPost(canvas)
-
-                            var drained = false
-                            while (!drained && isCurrent()) {
-                                val outIndex = codec.dequeueOutputBuffer(bufferInfo, 5_000)
-                                when {
-                                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                                        SessionTimeline.state("HLS_ENC_FMT", "${codec.outputFormat}")
-                                    }
-                                    outIndex >= 0 -> {
-                                        val outBuf = codec.getOutputBuffer(outIndex)
-                                        if (outBuf != null && bufferInfo.size > 0) {
-                                            val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                                            if (!isConfig) {
-                                                outBuf.position(bufferInfo.offset)
-                                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                                val nalData = ByteArray(bufferInfo.size)
-                                                outBuf.get(nalData)
-                                                val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                                                if (isKey) muxer.writePatAndPmt()
-                                                muxer.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
+                            val outIndex = enc.dequeueOutputBuffer(bufferInfo, 25_000)
+                            when {
+                                outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                    SessionTimeline.state("HLS_ENC_FMT", "src=screen ${enc.outputFormat}")
+                                }
+                                outIndex >= 0 -> {
+                                    val outBuf = enc.getOutputBuffer(outIndex)
+                                    if (outBuf != null && bufferInfo.size > 0) {
+                                        val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                        if (!isConfig) {
+                                            val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                            val elapsedSegMs = SystemClock.elapsedRealtime() - segStartMs
+                                            if (segFrames > 0 && ((isKey && elapsedSegMs >= segTargetMs) || elapsedSegMs >= segTargetMs + 1500L)) {
+                                                finalizeSegment()
                                             }
+                                            if (firstPtsUs < 0L) firstPtsUs = bufferInfo.presentationTimeUs
+                                            val relUs = (bufferInfo.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
+                                            val explicitPts = (relUs * 90L) / 1000L
+                                            outBuf.position(bufferInfo.offset)
+                                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                            val nalData = ByteArray(bufferInfo.size)
+                                            outBuf.get(nalData)
+                                            if (isKey) muxer.writePatAndPmt()
+                                            muxer.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps, explicitPtsTick = explicitPts)
+                                            segFrames++
                                         }
-                                        codec.releaseOutputBuffer(outIndex, false)
                                     }
-                                    outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> drained = true
+                                    enc.releaseOutputBuffer(outIndex, false)
                                 }
                             }
                         }
+                    } else {
+                        while (isCurrent()) {
+                            val segStream = ByteArrayOutputStream()
+                            val muxer = MpegTsMuxer(
+                                segStream,
+                                initialVideoPts = globalVideoPts,
+                                initialAudioPtsF = globalAudioPtsF,
+                                initialCcVideo = globalCcVideo,
+                                initialCcAudio = globalCcAudio
+                            ).apply { writePatAndPmt() }
 
-                        if (!isCurrent()) break
-                        globalVideoPts = muxer.currentVideoPts
-                        globalAudioPtsF = muxer.currentAudioPtsF
-                        globalCcVideo = muxer.currentCcVideo
-                        globalCcAudio = muxer.currentCcAudio
+                            for (f in 0 until framesPerSegment) {
+                                if (!isCurrent()) break
+                                val dueAt = t0 + (1000L * frameIndex) / fps
+                                val waitMs = dueAt - SystemClock.elapsedRealtime()
+                                if (waitMs > 0) runCatching { Thread.sleep(waitMs) }
+                                if (!isCurrent()) break
+                                frameIndex++
+                                val audioNowMs = SystemClock.elapsedRealtime()
+                                while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
+                                    muxer.writeSilentAudioFrame()
+                                    audioIndex++
+                                }
+                                localSeq++
+                                val canvas = surf.lockHardwareCanvas()
+                                drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
+                                surf.unlockCanvasAndPost(canvas)
 
-                        val segBytes = segStream.toByteArray()
-                        synchronized(startLock) {
-                            if (sessionGen.get() == myGen) {
-                                val curSeq = ++hlsSeq
-                                hlsSegments[curSeq] = segBytes
-                                if (hlsSegments.size > 30) hlsSegments.remove(curSeq - 30)
-                                log(ProbeLevel.OK, "HLS", "Generated segment_$curSeq.ts (${segBytes.size}B, PTS: $globalVideoPts)")
+                                var drained = false
+                                while (!drained && isCurrent()) {
+                                    val outIndex = enc.dequeueOutputBuffer(bufferInfo, 5_000)
+                                    when {
+                                        outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                            SessionTimeline.state("HLS_ENC_FMT", "${enc.outputFormat}")
+                                        }
+                                        outIndex >= 0 -> {
+                                            val outBuf = enc.getOutputBuffer(outIndex)
+                                            if (outBuf != null && bufferInfo.size > 0) {
+                                                val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                                if (!isConfig) {
+                                                    outBuf.position(bufferInfo.offset)
+                                                    outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                                    val nalData = ByteArray(bufferInfo.size)
+                                                    outBuf.get(nalData)
+                                                    val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                                    if (isKey) muxer.writePatAndPmt()
+                                                    muxer.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
+                                                }
+                                            }
+                                            enc.releaseOutputBuffer(outIndex, false)
+                                        }
+                                        outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> drained = true
+                                    }
+                                }
+                            }
+
+                            if (!isCurrent()) break
+                            globalVideoPts = muxer.currentVideoPts
+                            globalAudioPtsF = muxer.currentAudioPtsF
+                            globalCcVideo = muxer.currentCcVideo
+                            globalCcAudio = muxer.currentCcAudio
+
+                            val segBytes = segStream.toByteArray()
+                            synchronized(startLock) {
+                                if (sessionGen.get() == myGen) {
+                                    val curSeq = ++hlsSeq
+                                    hlsSegments[curSeq] = segBytes
+                                    if (hlsSegments.size > 30) hlsSegments.remove(curSeq - 30)
+                                    log(ProbeLevel.OK, "HLS", "Generated segment_$curSeq.ts (${segBytes.size}B, PTS: $globalVideoPts)")
+                                }
                             }
                         }
                     }
@@ -300,6 +436,9 @@ class HlsStreamProducer(
                     SessionTimeline.err("HLS", "HLS Generator error", t)
                     log(ProbeLevel.FAIL, "HLS", "HLS Generator error: ${t.message}")
                 } finally {
+                    if (attachedToHub) {
+                        runCatching { captureHub?.detachOutputSurface(inputSurface) }
+                    }
                     runCatching { codec?.stop() }
                     runCatching { codec?.release() }
                     runCatching { inputSurface?.release() }
@@ -329,9 +468,7 @@ class HlsStreamProducer(
     }
 
     companion object {
-        /** 6 x 2 s segments = 12 s live-start cushion before advertising the playlist. */
-        private const val LIVE_START_SEGMENTS = 6
-        private const val WAIT_STEPS_BUDGET = 300
+        private const val WAIT_STEPS_BUDGET = 250
         private val SEGMENT_RX = Regex("segment_(\\d+)\\.ts")
     }
 }

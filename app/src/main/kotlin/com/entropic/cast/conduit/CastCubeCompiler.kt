@@ -10,9 +10,13 @@ data class ConflictCheckResult(
 data class CompileRequest(
     val vector: SinkVector,
     val chamber: CastEliminationChamberState = CastEliminationChamberState.empty(vector.fingerprint),
+    val glovebox: SinkGlovebox? = null,
     val pinnedByUser: Map<CastSlot, String> = emptyMap(),
     val extraBannedIds: Set<String> = emptySet(),
-    val maxCandidates: Int = 16
+    val excludedIrHashes: Set<String> = emptySet(),
+    val ignoreFailedAdaptersIfIrNovel: Boolean = false,
+    val captureSource: CaptureSource = CaptureSource.LIVE_SCREEN,
+    val maxCandidates: Int = 24
 )
 
 data class CompileResult(
@@ -24,10 +28,10 @@ data class CompileResult(
 
 /**
  * Deterministic 7-slot DFS backtracking compiler producing a ranked list of
- * viable candidate adapters (never stops at the first match, never seals without Sight Gate).
+ * viable, conflict-free candidate adapters plus Top-N distinct strategy selection.
  */
 object CastCubeCompiler {
-    private const val MAX_VISITED_NODES = 256
+    private const val MAX_VISITED_NODES = 512
 
     fun validateSelection(
         vec: SinkVector,
@@ -63,10 +67,37 @@ object CastCubeCompiler {
         return ConflictCheckResult(errors.isEmpty(), errors)
     }
 
+    /**
+     * Picks up to [maxCount] strongest genuinely distinct candidates:
+     *  1. First takes the #1 ranked adapter from each distinct [CompiledCastAdapter.diversityGroupKey]
+     *     (e.g. AirPlay Mirror, Endless Live TS, Fast HLS, Sized TS, Cushioned HLS).
+     *  2. Fills any remaining slots with the strongest alternate profiles not yet chosen.
+     */
+    fun pickTopDistinct(candidates: List<CompiledCastAdapter>, maxCount: Int = 3): List<CompiledCastAdapter> {
+        if (candidates.size <= maxCount) return candidates
+        val picked = ArrayList<CompiledCastAdapter>(maxCount)
+        val seenGroups = HashSet<String>()
+        val seenKeys = HashSet<String>()
+        for (c in candidates) {
+            if (picked.size >= maxCount) break
+            if (seenGroups.add(c.diversityGroupKey()) && seenKeys.add(c.adapterKey)) {
+                picked += c
+            }
+        }
+        for (c in candidates) {
+            if (picked.size >= maxCount) break
+            if (seenKeys.add(c.adapterKey)) {
+                picked += c
+            }
+        }
+        return picked
+    }
+
     fun compile(req: CompileRequest): CompileResult {
         val t0 = SystemClock.elapsedRealtime()
         val vec = req.vector
         val chamber = req.chamber
+        val box = req.glovebox ?: SinkGlovebox(vec.fingerprint)
         val rejected = ArrayList<String>()
         val results = ArrayList<CompiledCastAdapter>()
         val chosen = arrayOfNulls<CastRecipe>(CastSlot.ordered.size)
@@ -82,7 +113,8 @@ object CastCubeCompiler {
                 val recipeIds = list.joinToString("|") { "${it.slot.name}:${it.id}" }
                 val adapterKey = SinkFingerprint.sha256Hex(recipeIds).take(16)
                 val hasPin = req.pinnedByUser.isNotEmpty()
-                if (!hasPin && chamber.isAdapterFailed(adapterKey)) {
+                val allowNovelRetry = req.ignoreFailedAdaptersIfIrNovel && req.excludedIrHashes.isNotEmpty()
+                if (!hasPin && !allowNovelRetry && chamber.isAdapterFailed(adapterKey)) {
                     rejected += "skipped_failed_adapter:$adapterKey"
                     return
                 }
@@ -101,7 +133,7 @@ object CastCubeCompiler {
                     }
                 }
                 val scorecard = computeScorecard(list, latency, sightGatePassed = false)
-                results += CompiledCastAdapter(
+                val candidate = CompiledCastAdapter(
                     adapterKey = adapterKey,
                     fingerprint = vec.fingerprint,
                     recipes = map,
@@ -110,6 +142,14 @@ object CastCubeCompiler {
                     latencyClass = latency,
                     scorecard = scorecard
                 )
+                if (!hasPin && req.excludedIrHashes.isNotEmpty()) {
+                    val ir = CastPipelineIrCompiler.compileIr(candidate, vec, box, req.captureSource)
+                    if (ir.irHash in req.excludedIrHashes) {
+                        rejected += "skipped_tried_ir:${ir.irHash}"
+                        return
+                    }
+                }
+                results += candidate
                 return
             }
 
@@ -127,8 +167,6 @@ object CastCubeCompiler {
                     }
                 }
 
-            // Pick only the top-priority valid LINK recipe unless user pinned one,
-            // preventing duplicate AirPlay/DLNA entries per Wi-Fi band.
             val candidates = if (slot == CastSlot.LINK && pinnedId == null) {
                 rawCandidates.take(1)
             } else {
@@ -157,8 +195,8 @@ object CastCubeCompiler {
 
         val sorted = results.sortedWith(
             compareBy<CompiledCastAdapter> { it.latencyClass.rank }
-                .thenByDescending { it.scorecard.percentage }
                 .thenByDescending { it.prioritySum }
+                .thenByDescending { it.scorecard.percentage }
         )
 
         return CompileResult(

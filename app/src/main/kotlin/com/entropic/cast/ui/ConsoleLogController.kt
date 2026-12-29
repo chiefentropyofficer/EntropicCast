@@ -50,12 +50,36 @@ internal class ConsoleLogController(
     ) {
         val ts = timeFmt.format(Date(entry.timestampMs))
         val line = "[$ts] [${entry.level.name}] ${entry.tag}: ${entry.message}"
-        logLines.addLast(line)
+        appendFormattedLine(line, diagText, diagScroll)
         audit.record(line)
         when (entry.level) {
             ProbeLevel.FAIL -> SessionTimeline.err(entry.tag, entry.message)
             else -> SessionTimeline.state(entry.tag, "[${entry.level.name}] ${entry.message}")
         }
+    }
+
+    /**
+     * Mirrors select wire-level [SessionTimeline.TimelineEvent]s (HTTP, SOAP, TCP, AirPlay,
+     * CaptureHub, 7-slot IR) directly into the live Home console without duplicating ProbeLogEntry rows.
+     */
+    fun appendWireEvent(
+        evt: SessionTimeline.TimelineEvent,
+        diagText: TextView,
+        diagScroll: ScrollView
+    ) {
+        if (evt.tag !in MIRRORED_WIRE_TAGS) return
+        val detail = if (evt.detail.length > MAX_WIRE_DETAIL_CHARS) {
+            evt.detail.take(MAX_WIRE_DETAIL_CHARS) + "..."
+        } else {
+            evt.detail
+        }
+        val wallShort = evt.wallTime.substringAfter(' ').substringBefore('.')
+        val line = "[$wallShort] [${evt.dir.name}] ${evt.tag}: $detail"
+        appendFormattedLine(line, diagText, diagScroll)
+    }
+
+    private fun appendFormattedLine(line: String, diagText: TextView, diagScroll: ScrollView) {
+        logLines.addLast(line)
         while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()
         pendingDiagText = diagText
         pendingDiagScroll = diagScroll
@@ -125,7 +149,23 @@ internal class ConsoleLogController(
     }
 
     companion object {
-        private const val MAX_LOG_LINES = 300
+        private const val MAX_LOG_LINES = 400
         private const val REDRAW_COALESCE_MS = 80L
+        private const val MAX_WIRE_DETAIL_CHARS = 240
+        private val MIRRORED_WIRE_TAGS = setOf(
+            "CONDUIT_IR",
+            "CAPTURE_HUB_START",
+            "CAPTURE_ATTACH",
+            "CAPTURE_REVOKED",
+            "SOAP_RESP",
+            "SOAP_ERR",
+            "DLNA_NO_FETCH",
+            "DLNA_STATE",
+            "HTTP_REQ",
+            "HTTP_RESP",
+            "TCP_CLOSE",
+            "AIRPLAY_CODEC",
+            "AIRPLAY_7100_RX"
+        )
     }
 }

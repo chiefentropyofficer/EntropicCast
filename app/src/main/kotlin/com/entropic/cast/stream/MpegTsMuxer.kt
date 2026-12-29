@@ -186,10 +186,22 @@ class MpegTsMuxer(
      * Packs an H.264 Access Unit into PES and chunks it into TS packets.
      * Always prepends Access Unit Delimiter (AUD) so decoders cleanly recognize frame boundaries.
      */
-    fun writeAccessUnit(nalData: ByteArray, isKeyframe: Boolean, fps: Int = 30) {
-        val ptsIncrement = 90000L / fps
-        val pts = videoPtsTick
-        videoPtsTick += ptsIncrement
+    fun writeAccessUnit(
+        nalData: ByteArray,
+        isKeyframe: Boolean,
+        fps: Int = 30,
+        explicitPtsTick: Long? = null
+    ) {
+        val ptsIncrement = 90000L / fps.coerceAtLeast(1)
+        val pts = if (explicitPtsTick != null) {
+            val monotonic = maxOf(explicitPtsTick, if (videoFramesSent > 0L) lastVideoPtsTick + 1L else explicitPtsTick)
+            videoPtsTick = monotonic + ptsIncrement
+            monotonic
+        } else {
+            val cur = videoPtsTick
+            videoPtsTick += ptsIncrement
+            cur
+        }
         val pcrValue = (pts - profile.ptsLeadsPcrTicks).coerceAtLeast(0L)
         val includePcrOnFirst = isKeyframe || profile.pcrOnEveryFrame
         lastVideoPtsTick = pts
