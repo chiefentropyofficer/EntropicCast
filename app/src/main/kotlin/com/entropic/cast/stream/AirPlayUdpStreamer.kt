@@ -50,6 +50,7 @@ class AirPlayUdpStreamer(
 
     @Volatile private var targetHost: String = ""
     @Volatile private var targetPort: Int = 0
+    @Volatile var useQ3232Timestamps: Boolean = false
 
     /** Classic mirroring TCP link (port 7100); null = the UDP path. */
     @Volatile private var mirrorLink: ClassicMirrorClient.MirrorLink? = null
@@ -403,7 +404,8 @@ class AirPlayUdpStreamer(
      * streaming loop tears down through its error path.
      */
     private fun sendAirPlayPacket(socket: DatagramSocket?, addr: InetAddress?, port: Int, out: OutputStream?, payload: ByteArray, type: Int, tsUs: Long): Boolean {
-        val pkt = AirPlayPacketFramer.buildPacket(payload, type, tsUs)
+        val wireTs = if (useQ3232Timestamps) AirPlayPacketFramer.toNtpQ3232(tsUs) else tsUs
+        val pkt = AirPlayPacketFramer.buildPacket(payload, type, wireTs)
         if (out != null) {
             out.write(pkt)   // classic mirroring: same record framing, TCP transport
             out.flush()

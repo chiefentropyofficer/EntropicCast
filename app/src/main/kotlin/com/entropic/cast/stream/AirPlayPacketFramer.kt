@@ -27,9 +27,17 @@ internal object AirPlayPacketFramer {
         writeLeInt(pkt, 0, payload.size)   // bytes 0-3: payload size
         writeLeShort(pkt, 4, type)          // bytes 4-5: payload type
         writeLeShort(pkt, 6, if (type == PAYLOAD_TYPE_HEARTBEAT) 0x1e else 6) // bytes 6-7: option
-        for (i in 0 until 7) pkt[8 + i] = ((tsUs shr (8 * i)) and 0xFF).toByte() // bytes 8-15: 64-bit LE timestamp
+        for (i in 0 until 8) pkt[8 + i] = ((tsUs shr (8 * i)) and 0xFF).toByte() // bytes 8-15: 64-bit LE timestamp
         if (payload.isNotEmpty()) System.arraycopy(payload, 0, pkt, HEADER_SIZE, payload.size)
         return pkt
+    }
+
+    /** Converts microseconds since boot into NTP 32.32 fixed-point format for D1 isolated testing. */
+    fun toNtpQ3232(bootUs: Long): Long {
+        val sec = bootUs / 1_000_000L
+        val remUs = bootUs % 1_000_000L
+        val frac = (remUs shl 32) / 1_000_000L
+        return (sec shl 32) or (frac and 0xFFFFFFFFL)
     }
 
     private fun writeLeInt(b: ByteArray, off: Int, v: Int) {

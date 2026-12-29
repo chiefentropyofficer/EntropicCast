@@ -82,6 +82,7 @@ class MainActivity : Activity() {
 
     private var activeTab: CastNavSlot = CastNavSlot.CAST
     private var markersExpanded: Boolean = false
+    private var phaseAExpanded: Boolean = false
     private var wifiQuery: String = ""
     private var targets: List<WifiTarget> = emptyList()
 
@@ -385,6 +386,117 @@ class MainActivity : Activity() {
         markersWrapper.addView(headerRow)
         markersWrapper.addView(markersContent)
         col.addView(markersWrapper)
+
+        // Collapsible Phase A single-variable test toggles (one build for A0/A1/A2)
+        val phaseAWrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val phaseAContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (phaseAExpanded) View.VISIBLE else View.GONE
+            setPadding(dp(10), dp(10), dp(10), dp(12))
+            background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.GROUND, bottom = true)
+        }
+        val phaseASummary = TextView(this).apply {
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(dp(2), 0, 0, dp(8))
+        }
+        lateinit var d1Btn: TextView
+        lateinit var d4Btn: TextView
+        fun refreshPhaseA() {
+            val q32 = airPlayStreamer.useQ3232Timestamps
+            val skip7000 = castLauncher.skipRtsp7000
+            val runTag = when {
+                !q32 && !skip7000 -> "A0 baseline (bootUs + 7000+7100)"
+                q32 && !skip7000 -> "A1 D1 isolated (q3232 + 7000+7100)"
+                !q32 && skip7000 -> "A2 D4 isolated (bootUs + 7100 only)"
+                else -> "Combined q3232 + 7100 only (not isolated)"
+            }
+            phaseASummary.text = "Next AirPlay run: $runTag"
+            d1Btn.text = if (q32) "D1 timestamp: q3232" else "D1 timestamp: bootUs"
+            d1Btn.setTextColor(if (q32) DatumTokens.CAUTION else DatumTokens.INK)
+            d1Btn.background = DatumDrawables.flatPlate(
+                this, if (q32) DatumTokens.WELL else DatumTokens.PLATE,
+                if (q32) DatumTokens.CAUTION else DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP
+            )
+            d4Btn.text = if (skip7000) "D4 handshake: 7100 only" else "D4 handshake: 7000+7100"
+            d4Btn.setTextColor(if (skip7000) DatumTokens.CAUTION else DatumTokens.INK)
+            d4Btn.background = DatumDrawables.flatPlate(
+                this, if (skip7000) DatumTokens.WELL else DatumTokens.PLATE,
+                if (skip7000) DatumTokens.CAUTION else DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP
+            )
+        }
+        d1Btn = makeActionButton("D1 timestamp: bootUs", DatumTokens.PLATE, DatumTokens.INK) {
+            airPlayStreamer.useQ3232Timestamps = !airPlayStreamer.useQ3232Timestamps
+            refreshPhaseA()
+        }
+        d4Btn = makeActionButton("D4 handshake: 7000+7100", DatumTokens.PLATE, DatumTokens.INK) {
+            castLauncher.skipRtsp7000 = !castLauncher.skipRtsp7000
+            refreshPhaseA()
+        }
+        phaseAContent.addView(phaseASummary)
+        phaseAContent.addView(d1Btn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+        phaseAContent.addView(d4Btn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        refreshPhaseA()
+
+        val phaseAArrow = TextView(this).apply {
+            text = if (phaseAExpanded) "▾" else "▸"
+            setTextColor(DatumTokens.INK_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(dp(18), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val phaseAHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.PLATE, bottom = true)
+            setOnClickListener {
+                phaseAExpanded = !phaseAExpanded
+                phaseAContent.visibility = if (phaseAExpanded) View.VISIBLE else View.GONE
+                phaseAArrow.text = if (phaseAExpanded) "▾" else "▸"
+                background = if (phaseAExpanded) {
+                    DatumDrawables.selectionRow(this@MainActivity, DatumTokens.GROUND)
+                } else {
+                    DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.PLATE, bottom = true)
+                }
+                if (phaseAExpanded) {
+                    phaseAWrapper.post {
+                        val availH = scroll.height - scroll.paddingTop - scroll.paddingBottom
+                        if (phaseAWrapper.height <= availH) {
+                            val bottomTarget = (scroll.paddingTop + phaseAWrapper.bottom + scroll.paddingBottom - scroll.height).coerceAtLeast(0)
+                            if (bottomTarget > scroll.scrollY) scroll.smoothScrollTo(0, bottomTarget)
+                        } else {
+                            scroll.smoothScrollTo(0, phaseAWrapper.top.coerceAtLeast(0))
+                        }
+                    }
+                }
+            }
+        }
+        val phaseAText = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        phaseAText.addView(TextView(this).apply {
+            text = "Phase A tests"
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = EntropicCastTheme.FONT_MEDIUM
+        })
+        phaseAText.addView(TextView(this).apply {
+            text = "Toggle D1 timestamp & D4 handshake (one build)"
+            setTextColor(DatumTokens.INK_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        })
+        phaseAHeader.addView(phaseAArrow)
+        phaseAHeader.addView(phaseAText)
+        phaseAWrapper.addView(phaseAHeader)
+        phaseAWrapper.addView(phaseAContent)
+        col.addView(phaseAWrapper)
 
         scroll.addView(col)
         return scroll

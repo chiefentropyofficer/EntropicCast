@@ -27,6 +27,8 @@ class CastLauncher(
     private val onMasterLog: (tag: String, message: String) -> Unit,
     private val onProbeLog: (ProbeLogEntry) -> Unit
 ) {
+    /** Phase A runtime toggle (D4): skip RTSP 7000 handshake and open TCP 7100 directly. */
+    @Volatile var skipRtsp7000: Boolean = false
 
     /** True when a start was authorized; false = the handler refused (same-mode start already pending). */
     fun startCast(
@@ -85,20 +87,30 @@ class CastLauncher(
                 // refuse connections for a while (12:29-12:31: ECONNREFUSED burst).
                 // Bounded retry turns a first refused touch into a self-heal and
                 // logs every attempt; the ticket dies if anything else intervenes.
-                var res = rtspClient.executeRtspHandshake(host, 7000)
-                var rtspAttempt = 1
-                while (!(res.success && res.serverUdpPort > 0) && rtspAttempt < 3 && ticket.stillValid) {
-                    handler.emit(ProbeLevel.WARN, "AIRPLAY", "RTSP handshake attempt $rtspAttempt refused - retry ${rtspAttempt + 1}/3 in 5s")
-                    Thread.sleep(5000)
-                    if (!ticket.stillValid) { r.stop(); mn.stop(); return@Thread }
-                    res = rtspClient.executeRtspHandshake(host, 7000)
-                    rtspAttempt++
-                }
-                onMasterLog("AIRPLAY_RTSP", res.summary)
-                if (!(res.success && res.serverUdpPort > 0)) {
-                    r.stop(); mn.stop() // handshake failed: never leave advertised ports bound
-                    handler.abandon(ticket, "RTSP handshake failed after $rtspAttempt attempt(s) - receiver may still be tearing down; wait a minute")
-                    return@Thread
+                val skip7000 = skipRtsp7000
+                val tsMode = if (udpStreamer.useQ3232Timestamps) "q3232" else "bootUs"
+                val cfgSummary = "tsMode=$tsMode skipRtsp7000=$skip7000"
+                handler.emit(ProbeLevel.INFO, "PHASE_A_CONFIG", cfgSummary)
+                onMasterLog("PHASE_A_CONFIG", cfgSummary)
+
+                if (skip7000) {
+                    onMasterLog("AIRPLAY_RTSP", "skipped (D4 isolated test)")
+                } else {
+                    var res = rtspClient.executeRtspHandshake(host, 7000)
+                    var rtspAttempt = 1
+                    while (!(res.success && res.serverUdpPort > 0) && rtspAttempt < 3 && ticket.stillValid) {
+                        handler.emit(ProbeLevel.WARN, "AIRPLAY", "RTSP handshake attempt $rtspAttempt refused - retry ${rtspAttempt + 1}/3 in 5s")
+                        Thread.sleep(5000)
+                        if (!ticket.stillValid) { r.stop(); mn.stop(); return@Thread }
+                        res = rtspClient.executeRtspHandshake(host, 7000)
+                        rtspAttempt++
+                    }
+                    onMasterLog("AIRPLAY_RTSP", res.summary)
+                    if (!(res.success && res.serverUdpPort > 0)) {
+                        r.stop(); mn.stop() // handshake failed: never leave advertised ports bound
+                        handler.abandon(ticket, "RTSP handshake failed after $rtspAttempt attempt(s) - receiver may still be tearing down; wait a minute")
+                        return@Thread
+                    }
                 }
                 // Classic mirroring video link (openairplay spec 8.1): TCP 7100,
                 // GET /stream.xml then POST /stream; after that the same
@@ -110,7 +122,7 @@ class CastLauncher(
                     return@Thread
                 }
                 mirror = link
-                val session = AirPlaySession(handler, rtspClient, udpStreamer, r, mn, mirrorClient, link)
+                val session = AirPlaySession(handler, rtspClient, udpStreamer, r, mn, mirrorClient, link, skip7000)
                 if (!handler.activate(ticket, session)) { // superseded: start nothing
                     mirrorClient.stop(link); r.stop(); mn.stop()
                     return@Thread
@@ -181,7 +193,8 @@ private class AirPlaySession(
     private val responder: AirPlayTimingResponder?,
     private val mirrorNtp: AirPlayTimingResponder,
     private val mirrorClient: ClassicMirrorClient,
-    private val mirror: ClassicMirrorClient.MirrorLink
+    private val mirror: ClassicMirrorClient.MirrorLink,
+    private val skipRtsp7000: Boolean = false
 ) : CastStreamHandler.ManagedStream {
     override val mode = CastStreamHandler.Mode.AIRPLAY
     private val killed = AtomicBoolean(false)
@@ -189,16 +202,18 @@ private class AirPlaySession(
     fun start(host: String, capture: ScreenCapturePermission?) {
         if (killed.get()) return // stop() already ran before start(): never come alive
         udp.startStreaming(host, ClassicMirrorClient.MIRROR_PORT, mirror, capture)
-        Thread {
-            while (udp.isRunning() && rtsp.isConnected() && !killed.get()) {
-                Thread.sleep(3000)
-                if (udp.isRunning() && rtsp.isConnected() && !killed.get() && !rtsp.sendKeepAlive()) {
-                    handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Control link lost - AirPlay session stopped (see RTSP_CLOSE for the reason)")
-                    handler.stopMode(mode, "AirPlay control link lost")
-                    return@Thread
+        if (!skipRtsp7000) {
+            Thread {
+                while (udp.isRunning() && rtsp.isConnected() && !killed.get()) {
+                    Thread.sleep(3000)
+                    if (udp.isRunning() && rtsp.isConnected() && !killed.get() && !rtsp.sendKeepAlive()) {
+                        handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Control link lost - AirPlay session stopped (see RTSP_CLOSE for the reason)")
+                        handler.stopMode(mode, "AirPlay control link lost")
+                        return@Thread
+                    }
                 }
-            }
-        }.start()
+            }.start()
+        }
     }
 
     override fun stop() {
