@@ -3,30 +3,35 @@ package com.entropic.cast.diag
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Full-fidelity DLNA/UPnP receiver monitor (EntropicCast Spec v5 Section 10.2):
- * - Logs full SOAP request/response bodies, HTTP status, UPnP errorCode/errorDescription.
- * - Calls ConnectionManager:1 GetProtocolInfo once per session.
- * - Subscribes to AVTransport LastChange events and logs every NOTIFY verbatim.
- * - Polls GetTransportInfo, GetPositionInfo, GetMediaInfo at 1 Hz; logs raw reply on each change.
  */
 class DlnaMonitor(
     private val onLog: (ProbeLogEntry) -> Unit
 ) {
-    private val executor = Executors.newCachedThreadPool()
+    private val executor = Executors.newCachedThreadPool { r ->
+        Thread(r, "dlna-monitor").apply { isDaemon = true }
+    }
+    private val lifecycleLock = Any()
+    private val sessionGen = AtomicLong(0)
     private val monitoring = AtomicBoolean(false)
     @Volatile private var notifyServer: ServerSocket? = null
     @Volatile private var subscriptionSid: String? = null
-    @Volatile private var protocolInfoQueried = false
+    @Volatile private var subscriptionHost: String? = null
+    @Volatile private var subscriptionPort: Int = 0
+    @Volatile private var queriedHost: String? = null
 
     fun postSoapLogged(
         urlStr: String,
@@ -36,8 +41,9 @@ class DlnaMonitor(
         connId: Int = 0
     ): SoapReply {
         SessionTimeline.tx("SOAP_REQ", "label=$label url=$urlStr action=$soapAction body=$xmlBody", connId)
+        var conn: HttpURLConnection? = null
         return try {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2500
                 readTimeout = 3000
                 doOutput = true
@@ -45,11 +51,11 @@ class DlnaMonitor(
                 setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
                 setRequestProperty("SOAPAction", "\"$soapAction\"")
             }
-            conn.outputStream.use { it.write(xmlBody.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            conn.disconnect()
+            conn = c
+            c.outputStream.use { it.write(xmlBody.toByteArray(Charsets.UTF_8)) }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val body = stream?.let { readLimitedUtf8(it, MAX_SOAP_BODY_CHARS) }.orEmpty()
 
             val errCode = extractTag(body, "errorCode")
             val errDesc = extractTag(body, "errorDescription")
@@ -62,104 +68,168 @@ class DlnaMonitor(
             SessionTimeline.err("SOAP_ERR", "label=$label url=$urlStr", t, connId)
             log(ProbeLevel.FAIL, "SOAP", "$label error: ${t.message ?: t.javaClass.simpleName}")
             SoapReply(false, -1, "", null, t.message)
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
     fun startMonitoring(targetHost: String, targetPort: Int, localIp: String, connId: Int) {
         stopMonitoring()
-        monitoring.set(true)
+        val myGen: Long
+        synchronized(lifecycleLock) {
+            myGen = sessionGen.incrementAndGet()
+            monitoring.set(true)
+        }
 
-        // 1 Hz state poller + one-time GetProtocolInfo + event SUBSCRIBE
-        executor.execute {
-            if (!protocolInfoQueried) {
-                protocolInfoQueried = true
-                postSoapLogged(
-                    "http://$targetHost:$targetPort/ConnectionManager/control",
-                    "urn:schemas-upnp-org:service:ConnectionManager:1#GetProtocolInfo",
-                    soapEnvelope("urn:schemas-upnp-org:service:ConnectionManager:1", "GetProtocolInfo", ""),
-                    "GetProtocolInfo",
-                    connId
-                )
-            }
-            startEventSubscription(targetHost, targetPort, localIp, connId)
-
-            val avUrl = "http://$targetHost:$targetPort/AVTransport/control"
-            val avNs = "urn:schemas-upnp-org:service:AVTransport:1"
-            val lastReplies = HashMap<String, String>()
-            val actions = listOf("GetTransportInfo", "GetPositionInfo", "GetMediaInfo")
-
-            while (monitoring.get()) {
-                for (action in actions) {
-                    if (!monitoring.get()) break
-                    val reply = postSoapQuietly(
-                        avUrl,
-                        "$avNs#$action",
-                        soapEnvelope(avNs, action, "<InstanceID>0</InstanceID>"),
-                        action,
+        runCatching {
+            executor.execute {
+                val targetKey = "$targetHost:$targetPort"
+                if (queriedHost != targetKey) {
+                    queriedHost = targetKey
+                    postSoapLogged(
+                        "http://$targetHost:$targetPort/ConnectionManager/control",
+                        "urn:schemas-upnp-org:service:ConnectionManager:1#GetProtocolInfo",
+                        soapEnvelope("urn:schemas-upnp-org:service:ConnectionManager:1", "GetProtocolInfo", ""),
+                        "GetProtocolInfo",
                         connId
                     )
-                    val key = "${reply.status}:${reply.body}"
-                    if (lastReplies[action] != key) {
-                        lastReplies[action] = key
-                        val errInfo = if (reply.errorCode != null) " err=${reply.errorCode}:${reply.errorDesc}" else ""
-                        SessionTimeline.rx("DLNA_STATE", "action=$action status=${reply.status}$errInfo body=${reply.body}", connId)
-                    }
                 }
-                runCatching { Thread.sleep(1000L) }
+                if (sessionGen.get() != myGen || !monitoring.get()) return@execute
+                startEventSubscription(targetHost, targetPort, localIp, connId, myGen)
+
+                val avUrl = "http://$targetHost:$targetPort/AVTransport/control"
+                val avNs = "urn:schemas-upnp-org:service:AVTransport:1"
+                val lastReplies = HashMap<String, String>()
+                val actions = listOf("GetTransportInfo", "GetPositionInfo", "GetMediaInfo")
+
+                while (monitoring.get() && sessionGen.get() == myGen) {
+                    for (action in actions) {
+                        if (!monitoring.get() || sessionGen.get() != myGen) break
+                        val reply = postSoapQuietly(
+                            avUrl,
+                            "$avNs#$action",
+                            soapEnvelope(avNs, action, "<InstanceID>0</InstanceID>"),
+                            action,
+                            connId
+                        )
+                        val key = "${reply.status}:${reply.body}"
+                        if (lastReplies[action] != key) {
+                            lastReplies[action] = key
+                            val errInfo = if (reply.errorCode != null) " err=${reply.errorCode}:${reply.errorDesc}" else ""
+                            SessionTimeline.rx("DLNA_STATE", "action=$action status=${reply.status}$errInfo body=${reply.body}", connId)
+                        }
+                    }
+                    if (!monitoring.get() || sessionGen.get() != myGen) break
+                    runCatching { Thread.sleep(1000L) }
+                }
             }
         }
     }
 
     fun stopMonitoring() {
-        monitoring.set(false)
-        runCatching { notifyServer?.close() }
-        notifyServer = null
-        subscriptionSid = null
+        val ss: ServerSocket?
+        val sid: String?
+        val host: String?
+        val port: Int
+        synchronized(lifecycleLock) {
+            sessionGen.incrementAndGet()
+            monitoring.set(false)
+            ss = notifyServer
+            notifyServer = null
+            sid = subscriptionSid
+            host = subscriptionHost
+            port = subscriptionPort
+            subscriptionSid = null
+            subscriptionHost = null
+            subscriptionPort = 0
+        }
+        runCatching { ss?.close() }
+        if (!sid.isNullOrBlank() && !host.isNullOrBlank() && port > 0 && !executor.isShutdown) {
+            runCatching {
+                executor.execute { sendUnsubscribe(host, port, sid) }
+            }
+        }
     }
 
-    private fun startEventSubscription(targetHost: String, targetPort: Int, localIp: String, connId: Int) {
+    fun shutdown() {
+        stopMonitoring()
+        executor.shutdownNow()
+    }
+
+    private fun sendUnsubscribe(targetHost: String, targetPort: Int, sid: String) {
+        runCatching {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(targetHost, targetPort), 1500)
+                sock.soTimeout = 1500
+                val req = "UNSUBSCRIBE /AVTransport/event HTTP/1.1\r\n" +
+                    "HOST: $targetHost:$targetPort\r\n" +
+                    "SID: $sid\r\n\r\n"
+                sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+                sock.getOutputStream().flush()
+            }
+        }
+    }
+
+    private fun startEventSubscription(targetHost: String, targetPort: Int, localIp: String, connId: Int, myGen: Long) {
         if (localIp.isBlank()) return
         val ss = runCatching { ServerSocket(0) }.getOrNull() ?: return
-        notifyServer = ss
+        synchronized(lifecycleLock) {
+            if (sessionGen.get() != myGen || !monitoring.get()) {
+                runCatching { ss.close() }
+                return
+            }
+            notifyServer = ss
+        }
         val callbackPort = ss.localPort
 
-        executor.execute {
-            runCatching {
-                while (monitoring.get() && !ss.isClosed) {
-                    val sock = runCatching { ss.accept() }.getOrNull() ?: break
-                    handleNotify(sock, connId)
+        runCatching {
+            executor.execute {
+                runCatching {
+                    while (monitoring.get() && sessionGen.get() == myGen && !ss.isClosed) {
+                        val sock = runCatching { ss.accept() }.getOrNull() ?: break
+                        handleNotify(sock, connId)
+                    }
                 }
             }
         }
 
-        executor.execute {
-            runCatching {
-                val url = "http://$targetHost:$targetPort/AVTransport/event"
-                val callback = "<http://$localIp:$callbackPort/notify>"
-                SessionTimeline.tx("UPNP_SUB", "SUBSCRIBE $url CALLBACK=$callback", connId)
-                val sock = Socket(targetHost, targetPort)
-                sock.soTimeout = 3000
-                val req = "SUBSCRIBE /AVTransport/event HTTP/1.1\r\n" +
-                    "HOST: $targetHost:$targetPort\r\n" +
-                    "CALLBACK: $callback\r\n" +
-                    "NT: upnp:event\r\n" +
-                    "TIMEOUT: Second-300\r\n\r\n"
-                sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
-                sock.getOutputStream().flush()
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.ISO_8859_1))
-                val resp = StringBuilder()
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    if (line.isEmpty()) break
-                    resp.append(line).append(" | ")
-                    if (line.startsWith("SID:", ignoreCase = true)) {
-                        subscriptionSid = line.substringAfter(':').trim()
+        runCatching {
+            executor.execute {
+                runCatching {
+                    val url = "http://$targetHost:$targetPort/AVTransport/event"
+                    val callback = "<http://$localIp:$callbackPort/notify>"
+                    SessionTimeline.tx("UPNP_SUB", "SUBSCRIBE $url CALLBACK=$callback", connId)
+                    Socket().use { sock ->
+                        sock.connect(InetSocketAddress(targetHost, targetPort), 2500)
+                        sock.soTimeout = 3000
+                        val req = "SUBSCRIBE /AVTransport/event HTTP/1.1\r\n" +
+                            "HOST: $targetHost:$targetPort\r\n" +
+                            "CALLBACK: $callback\r\n" +
+                            "NT: upnp:event\r\n" +
+                            "TIMEOUT: Second-300\r\n\r\n"
+                        sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+                        sock.getOutputStream().flush()
+                        val input = BufferedInputStream(sock.getInputStream(), 2048)
+                        val resp = StringBuilder()
+                        var sid: String? = null
+                        while (true) {
+                            val line = readAsciiLine(input) ?: break
+                            if (line.isEmpty()) break
+                            resp.append(line).append(" | ")
+                            if (line.startsWith("SID:", ignoreCase = true)) {
+                                sid = line.substringAfter(':').trim()
+                            }
+                        }
+                        if (sid != null && sessionGen.get() == myGen) {
+                            subscriptionSid = sid
+                            subscriptionHost = targetHost
+                            subscriptionPort = targetPort
+                        }
+                        SessionTimeline.rx("UPNP_SUB", "resp=[$resp] sid=${sid ?: "none"}", connId)
                     }
+                }.onFailure { t ->
+                    SessionTimeline.err("UPNP_SUB", "SUBSCRIBE failed", t, connId)
                 }
-                sock.close()
-                SessionTimeline.rx("UPNP_SUB", "resp=[$resp] sid=$subscriptionSid", connId)
-            }.onFailure { t ->
-                SessionTimeline.err("UPNP_SUB", "SUBSCRIBE failed", t, connId)
             }
         }
     }
@@ -168,27 +238,27 @@ class DlnaMonitor(
         sock.use { s ->
             runCatching {
                 s.soTimeout = 2000
-                val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
-                val reqLine = reader.readLine() ?: return
+                val input = BufferedInputStream(s.getInputStream(), 4096)
+                val reqLine = readAsciiLine(input) ?: return
                 val headers = StringBuilder()
                 var contentLength = 0
                 while (true) {
-                    val line = reader.readLine() ?: break
+                    val line = readAsciiLine(input) ?: break
                     if (line.isEmpty()) break
                     headers.append(line).append(" | ")
                     if (line.startsWith("Content-Length:", ignoreCase = true)) {
                         contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
                     }
                 }
-                val body = if (contentLength > 0 && contentLength < 65536) {
-                    val buf = CharArray(contentLength)
+                val body = if (contentLength in 1..65535) {
+                    val buf = ByteArray(contentLength)
                     var read = 0
                     while (read < contentLength) {
-                        val n = reader.read(buf, read, contentLength - read)
+                        val n = input.read(buf, read, contentLength - read)
                         if (n <= 0) break
                         read += n
                     }
-                    String(buf, 0, read)
+                    String(buf, 0, read, Charsets.UTF_8)
                 } else ""
                 SessionTimeline.rx("UPNP_NOTIFY", "req=$reqLine hdr=[$headers] body=$body", connId)
                 s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -199,9 +269,21 @@ class DlnaMonitor(
         }
     }
 
+    private fun readAsciiLine(input: InputStream): String? {
+        val buf = ByteArrayOutputStream(128)
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (buf.size() == 0) null else buf.toString("ISO-8859-1")
+            if (b == 0x0A) break
+            if (b != 0x0D) buf.write(b)
+        }
+        return buf.toString("ISO-8859-1")
+    }
+
     private fun postSoapQuietly(urlStr: String, soapAction: String, xmlBody: String, label: String, connId: Int): SoapReply {
+        var conn: HttpURLConnection? = null
         return try {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2000
                 readTimeout = 2000
                 doOutput = true
@@ -209,17 +291,31 @@ class DlnaMonitor(
                 setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
                 setRequestProperty("SOAPAction", "\"$soapAction\"")
             }
-            conn.outputStream.use { it.write(xmlBody.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            conn.disconnect()
+            conn = c
+            c.outputStream.use { it.write(xmlBody.toByteArray(Charsets.UTF_8)) }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val body = stream?.let { readLimitedUtf8(it, MAX_SOAP_BODY_CHARS) }.orEmpty()
             SoapReply(code in 200..299, code, body, extractTag(body, "errorCode"), extractTag(body, "errorDescription"))
         } catch (t: Throwable) {
             SessionTimeline.err("DLNA_POLL", "label=$label", t, connId)
             SoapReply(false, -1, "", null, t.message)
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
+
+    private fun readLimitedUtf8(stream: InputStream, maxChars: Int): String =
+        stream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val buf = CharArray(minOf(maxChars, 1024).coerceAtLeast(1))
+            val sb = StringBuilder(buf.size)
+            while (sb.length < maxChars) {
+                val n = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                if (n <= 0) break
+                sb.append(buf, 0, n)
+            }
+            sb.toString()
+        }
 
     private fun log(level: ProbeLevel, tag: String, msg: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, msg))
@@ -234,6 +330,8 @@ class DlnaMonitor(
     )
 
     companion object {
+        private const val MAX_SOAP_BODY_CHARS = 32_000
+
         fun soapEnvelope(serviceNs: String, action: String, innerXml: String): String =
             """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:$action xmlns:u="$serviceNs">$innerXml</u:$action></s:Body></s:Envelope>"""
 

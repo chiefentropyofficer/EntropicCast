@@ -4,7 +4,6 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
-import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
@@ -12,6 +11,7 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * Single Master Log Manager for EntropicCast.
@@ -23,6 +23,7 @@ import java.util.Locale
  * Features:
  *  - Appends to existing master file (never overwrites).
  *  - Includes timestamped section banners (`=== LOG ENTRY [2026-12-26 02:00:15] - AIRPLAY_RTSP ===`).
+ *  - Runs banner appends on a dedicated single daemon thread so UI callers never block on MediaStore I/O.
  *  - Fallback error logging: If MediaStore fails, appends to app-private storage or legacy Downloads.
  *  - Internal error log file (`EntropicCast_Save_Errors.log`) for debugging save issues.
  */
@@ -31,109 +32,133 @@ object LogManager {
     private const val MASTER_LOG_FILENAME = "EntropicCast_Master_Log.txt"
     private const val SAVE_ERROR_FILENAME = "EntropicCast_Save_Errors.log"
     private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+    private val fileLock = Any()
+    private val writerExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "entropic-log-writer").apply { isDaemon = true }
+    }
 
-    @Synchronized
+    /**
+     * Appends a bannered section asynchronously on [writerExecutor] so callers on the
+     * main thread never block on MediaStore queries or file I/O.
+     * [onResult] is invoked on [writerExecutor].
+     */
     fun appendToMasterLog(
         context: Context,
         tag: String,
         content: String,
         onResult: ((ok: Boolean, message: String) -> Unit)? = null
     ) {
-        val timestamp = dateFmt.format(Date())
+        val appCtx = context.applicationContext
+        val timestamp = synchronized(dateFmt) { dateFmt.format(Date()) }
         val banner = "\n\n========================================================================\n" +
-                "=== LOG ENTRY [$timestamp] - ${tag.uppercase()}\n" +
-                "========================================================================\n"
+            "=== LOG ENTRY [$timestamp] - ${tag.uppercase(Locale.ROOT)}\n" +
+            "========================================================================\n"
         val entryText = banner + content.trim() + "\n"
 
-        var success = false
-        var logMsg = ""
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                success = appendViaMediaStore(context, MASTER_LOG_FILENAME, entryText)
-                if (success) {
-                    logMsg = "Appended to /Downloads/$MASTER_LOG_FILENAME"
-                } else {
-                    logMsg = "MediaStore append returned false, trying fallback"
-                }
+        runCatching {
+            writerExecutor.execute {
+                val (success, logMsg) = writeEntrySynchronized(appCtx, entryText)
+                onResult?.invoke(success, logMsg)
             }
-        } catch (t: Throwable) {
-            logSaveError(context, "MediaStore append error: ${t.message}")
+        }.onFailure { t ->
+            onResult?.invoke(false, "Log queue rejected write: ${t.message}")
         }
-
-        if (!success) {
-            try {
-                success = appendViaLegacyFile(MASTER_LOG_FILENAME, entryText)
-                if (success) {
-                    logMsg = "Appended via direct file to /Downloads/$MASTER_LOG_FILENAME"
-                }
-            } catch (t: Throwable) {
-                logSaveError(context, "Legacy file append error: ${t.message}")
-            }
-        }
-
-        if (!success) {
-            try {
-                success = appendToInternalFile(context, MASTER_LOG_FILENAME, entryText)
-                if (success) {
-                    logMsg = "Saved to internal app storage (Downloads inaccessible)"
-                }
-            } catch (t: Throwable) {
-                logSaveError(context, "Internal file append error: ${t.message}")
-                logMsg = "All save mechanisms failed: ${t.message}"
-            }
-        }
-
-        onResult?.invoke(success, logMsg)
     }
+
+    private fun writeEntrySynchronized(context: Context, entryText: String): Pair<Boolean, String> =
+        synchronized(fileLock) {
+            var success = false
+            var logMsg = ""
+
+            try {
+                success = appendViaMediaStore(context, MASTER_LOG_FILENAME, entryText)
+                logMsg = if (success) {
+                    "Appended to /Downloads/$MASTER_LOG_FILENAME"
+                } else {
+                    "MediaStore append returned false, trying fallback"
+                }
+            } catch (t: Throwable) {
+                logSaveError(context, "MediaStore append error: ${t.message}")
+            }
+
+            if (!success) {
+                try {
+                    success = appendViaLegacyFile(MASTER_LOG_FILENAME, entryText)
+                    if (success) {
+                        logMsg = "Appended via direct file to /Downloads/$MASTER_LOG_FILENAME"
+                    }
+                } catch (t: Throwable) {
+                    logSaveError(context, "Legacy file append error: ${t.message}")
+                }
+            }
+
+            if (!success) {
+                try {
+                    success = appendToInternalFile(context, MASTER_LOG_FILENAME, entryText)
+                    if (success) {
+                        logMsg = "Saved to internal app storage (Downloads inaccessible)"
+                    }
+                } catch (t: Throwable) {
+                    logSaveError(context, "Internal file append error: ${t.message}")
+                    logMsg = "All save mechanisms failed: ${t.message}"
+                }
+            }
+            success to logMsg
+        }
 
     /**
      * Appends raw pre-formatted timeline lines to the single master log file
      * without adding a section banner per line. Used by [SessionTimeline].
      */
-    @Synchronized
     fun appendRawBatch(context: Context, rawText: String): Boolean {
         if (rawText.isEmpty()) return true
+        val appCtx = context.applicationContext
         val bytes = rawText.toByteArray(Charsets.UTF_8)
-        var success = false
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                success = appendViaMediaStore(context, MASTER_LOG_FILENAME, bytes)
-            }
-        } catch (t: Throwable) {
-            logSaveError(context, "MediaStore raw batch error: ${t.message}")
-        }
-        if (!success) {
+        return synchronized(fileLock) {
+            var success = false
             try {
-                success = appendViaLegacyFile(MASTER_LOG_FILENAME, rawText)
+                success = appendViaMediaStore(appCtx, MASTER_LOG_FILENAME, bytes)
             } catch (t: Throwable) {
-                logSaveError(context, "Legacy raw batch error: ${t.message}")
+                logSaveError(appCtx, "MediaStore raw batch error: ${t.message}")
             }
-        }
-        if (!success) {
-            try {
-                success = appendToInternalFile(context, MASTER_LOG_FILENAME, rawText)
-            } catch (t: Throwable) {
-                logSaveError(context, "Internal raw batch error: ${t.message}")
+            if (!success) {
+                try {
+                    success = appendViaLegacyFile(MASTER_LOG_FILENAME, rawText)
+                } catch (t: Throwable) {
+                    logSaveError(appCtx, "Legacy raw batch error: ${t.message}")
+                }
             }
+            if (!success) {
+                try {
+                    success = appendToInternalFile(appCtx, MASTER_LOG_FILENAME, rawText)
+                } catch (t: Throwable) {
+                    logSaveError(appCtx, "Internal raw batch error: ${t.message}")
+                }
+            }
+            success
         }
-        return success
     }
 
     private fun appendViaMediaStore(context: Context, fileName: String, text: ByteArray): Boolean {
         val resolver = context.contentResolver
         val uri = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        val downloadsRel = Environment.DIRECTORY_DOWNLOADS
+        val downloadsRelSlash = "$downloadsRel/"
 
-        // Check if master log already exists in MediaStore
-        val projection = arrayOf(MediaStore.Downloads._ID)
-        val selection = "${MediaStore.Downloads.DISPLAY_NAME} = ?"
-        val selectionArgs = arrayOf(fileName)
+        val projection = arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.RELATIVE_PATH)
+        val selection = "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
+        val selectionArgs = arrayOf(fileName, "$downloadsRel%")
 
         var existingUri: Uri? = null
         resolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID))
-                existingUri = ContentUris.withAppendedId(uri, id)
+            val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+            val relIdx = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
+            while (cursor.moveToNext()) {
+                val rel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty() else downloadsRelSlash
+                if (rel == downloadsRel || rel == downloadsRelSlash) {
+                    existingUri = ContentUris.withAppendedId(uri, cursor.getLong(idIdx))
+                    break
+                }
             }
         }
 
@@ -141,35 +166,19 @@ object LogManager {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 put(MediaStore.Downloads.MIME_TYPE, "text/plain")
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.RELATIVE_PATH, downloadsRel)
             }
             resolver.insert(uri, values)
         } ?: return false
 
+        // "wa" mode = write & append (documented ContentResolver mode).
         return runCatching {
-            // "wa" mode = Write & Append
-            val streamed = resolver.openOutputStream(targetUri, "wa")?.use { out ->
+            resolver.openOutputStream(targetUri, "wa")?.use { out ->
                 out.write(text)
                 out.flush()
                 true
             } ?: false
-            if (streamed) return@runCatching true
-
-            // Fallback to "a" mode if "wa" was not accepted
-            resolver.openOutputStream(targetUri, "a")?.use { out ->
-                out.write(text)
-                out.flush()
-                true
-            } ?: false
-        }.getOrElse {
-            runCatching {
-                resolver.openOutputStream(targetUri, "a")?.use { out ->
-                    out.write(text)
-                    out.flush()
-                    true
-                } ?: false
-            }.getOrDefault(false)
-        }
+        }.getOrDefault(false)
     }
 
     private fun appendViaMediaStore(context: Context, fileName: String, text: String): Boolean =

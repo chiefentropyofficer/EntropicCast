@@ -1,5 +1,6 @@
 package com.entropic.cast.stream
 
+import android.os.SystemClock
 import com.entropic.cast.capture.ScreenCapturePermission
 import com.entropic.cast.diag.AuditRunner
 import com.entropic.cast.model.ProbeLevel
@@ -10,13 +11,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Launches every cast mode through [CastStreamHandler], so the app has a
  * single race-free path from button to running stream.
- *
- * Each start: beginStart() (kills all casts, refuses duplicates) -> grace wait
- * for the previous mode's encoder to release -> mode-specific setup ->
- * activate() -> session.start(). Every path ends in activate() or abandon();
- * a session whose activate() was refused never starts a thread, encoder or
- * socket. Every session latches "killed" in stop(), so a stop that lands
- * BEFORE start() still prevents the cast from ever coming alive.
  */
 class CastLauncher(
     private val handler: CastStreamHandler,
@@ -56,26 +50,27 @@ class CastLauncher(
         if (!validateTargetHost(host, "AIRPLAY")) return false
         val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "AirPlay start") ?: return false
         val mirrorClient = ClassicMirrorClient(onProbeLog)
-        Thread {
-            var responder: AirPlayTimingResponder? = null      // 42031/42030 (SETUP-advertised)
-            var mirrorNtp: AirPlayTimingResponder? = null      // 7010 (classic mirroring clock)
+        val skip7000 = skipRtsp7000
+        val useQ3232 = udpStreamer.useQ3232Timestamps
+        Thread({
+            var responder: AirPlayTimingResponder? = null
+            var mirrorNtp: AirPlayTimingResponder? = null
             var mirror: ClassicMirrorClient.MirrorLink? = null
             try {
-                Thread.sleep(400) // let the previous mode's encoder finish releasing
+                Thread.sleep(400)
                 if (!ticket.stillValid) return@Thread
-                // Bind the advertised timing/control ports BEFORE the SETUP goes out:
-                // the receiver's timing burst starts immediately after SETUP/RECORD.
-                val r = AirPlayTimingResponder(onLog = onProbeLog)
+                val bootClock = { SystemClock.elapsedRealtimeNanos() }
+                val r = AirPlayTimingResponder(clock = bootClock, onLog = onProbeLog)
                 responder = r
                 if (!r.start()) {
                     handler.abandon(ticket, "timing/control ports unavailable")
                     return@Thread
                 }
-                // Classic mirroring: the receiver NTP-polls our 7010 as soon as it
-                // has the POST /stream request (openairplay spec 8.3) - so the
-                // mirror clock is up before any connection to the receiver.
                 val mn = AirPlayTimingResponder(
-                    timingPort = AirPlayPorts.MIRROR_TIMING, controlPort = null, onLog = onProbeLog
+                    timingPort = AirPlayPorts.MIRROR_TIMING,
+                    controlPort = null,
+                    clock = bootClock,
+                    onLog = onProbeLog
                 )
                 mirrorNtp = mn
                 if (!mn.start()) {
@@ -83,12 +78,8 @@ class CastLauncher(
                     handler.abandon(ticket, "mirror NTP port ${AirPlayPorts.MIRROR_TIMING} unavailable")
                     return@Thread
                 }
-                // WS6: after a long mirror session the dongle's 7000 listener can
-                // refuse connections for a while (12:29-12:31: ECONNREFUSED burst).
-                // Bounded retry turns a first refused touch into a self-heal and
-                // logs every attempt; the ticket dies if anything else intervenes.
-                val skip7000 = skipRtsp7000
-                val tsMode = if (udpStreamer.useQ3232Timestamps) "q3232" else "bootUs"
+
+                val tsMode = if (useQ3232) "q3232" else "bootUs"
                 val cfgSummary = "tsMode=$tsMode skipRtsp7000=$skip7000"
                 handler.emit(ProbeLevel.INFO, "PHASE_A_CONFIG", cfgSummary)
                 onMasterLog("PHASE_A_CONFIG", cfgSummary)
@@ -107,24 +98,29 @@ class CastLauncher(
                     }
                     onMasterLog("AIRPLAY_RTSP", res.summary)
                     if (!(res.success && res.serverUdpPort > 0)) {
-                        r.stop(); mn.stop() // handshake failed: never leave advertised ports bound
+                        r.stop(); mn.stop()
                         handler.abandon(ticket, "RTSP handshake failed after $rtspAttempt attempt(s) - receiver may still be tearing down; wait a minute")
                         return@Thread
                     }
                 }
-                // Classic mirroring video link (openairplay spec 8.1): TCP 7100,
-                // GET /stream.xml then POST /stream; after that the same
-                // connection becomes the raw 128-byte-header video stream.
-                val link = mirrorClient.start(host)
+                if (!ticket.stillValid) {
+                    r.stop(); mn.stop(); rtspClient.disconnect()
+                    return@Thread
+                }
+                val sessionRef = arrayOfNulls<AirPlaySession>(1)
+                val link = mirrorClient.start(host) { reason ->
+                    sessionRef[0]?.onTransportLost(reason)
+                }
                 if (link == null) {
-                    r.stop(); mn.stop()
+                    r.stop(); mn.stop(); rtspClient.disconnect()
                     handler.abandon(ticket, "classic mirroring link (7100) failed")
                     return@Thread
                 }
                 mirror = link
-                val session = AirPlaySession(handler, rtspClient, udpStreamer, r, mn, mirrorClient, link, skip7000)
-                if (!handler.activate(ticket, session)) { // superseded: start nothing
-                    mirrorClient.stop(link); r.stop(); mn.stop()
+                val session = AirPlaySession(handler, rtspClient, udpStreamer, r, mn, mirrorClient, link, skip7000, useQ3232)
+                sessionRef[0] = session
+                if (!handler.activate(ticket, session)) {
+                    mirrorClient.stop(link); r.stop(); mn.stop(); rtspClient.disconnect()
                     return@Thread
                 }
                 session.start(host, capture)
@@ -132,24 +128,23 @@ class CastLauncher(
                 mirrorClient.stop(mirror)
                 responder?.stop()
                 mirrorNtp?.stop()
+                if (!skip7000) rtspClient.disconnect()
                 handler.abandon(ticket, "AirPlay start error: ${t.message}")
             }
-        }.start()
+        }, "airplay-launcher").apply { isDaemon = true; start() }
         return true
     }
 
     private fun startDlna(host: String, modeKey: String, mode: CastStreamHandler.Mode): Boolean {
         if (!validateTargetHost(host, "CAST")) return false
         val ticket = handler.beginStart(mode, "${mode.label} start") ?: return false
-        Thread {
+        Thread({
             try {
-                Thread.sleep(400) // let the previous mode's encoder finish releasing
+                Thread.sleep(400)
                 if (!ticket.stillValid) return@Thread
                 val session = DlnaSession(mode, streamServer, host)
-                if (!handler.activate(ticket, session)) return@Thread // superseded: start nothing
+                if (!handler.activate(ticket, session)) return@Thread
                 session.start(modeKey) { ok, msg ->
-                    // A killed session's late onDone (retry aborted by a stop or a
-                    // newer cast) is moot - and must never stopMode the NEW live cast.
                     if (session.wasKilled()) return@start
                     handler.emit(if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg)
                     onMasterLog(if (modeKey == "hls") "DLNA_HLS" else "DLNA_MPEGTS", msg)
@@ -158,33 +153,31 @@ class CastLauncher(
             } catch (t: Throwable) {
                 handler.abandon(ticket, "${mode.label} start error: ${t.message}")
             }
-        }.start()
+        }, "dlna-launcher").apply { isDaemon = true; start() }
         return true
     }
 
     private fun startAudit(host: String, linkInfo: String): Boolean {
         if (!validateTargetHost(host, "AUDIT")) return false
         val ticket = handler.beginStart(CastStreamHandler.Mode.AUDIT, "audit run") ?: return false
-        Thread {
+        Thread({
             try {
-                Thread.sleep(600) // let the previous mode's encoder finish releasing
+                Thread.sleep(600)
                 if (!ticket.stillValid) return@Thread
                 val session = AuditSession(audit)
-                if (!handler.activate(ticket, session)) return@Thread // superseded: start nothing
+                if (!handler.activate(ticket, session)) return@Thread
                 audit.run(host, linkInfo)
                 if (!audit.isBusy()) handler.stopMode(CastStreamHandler.Mode.AUDIT, "audit refused to start (busy or empty target)")
             } catch (t: Throwable) {
                 handler.abandon(ticket, "audit start error: ${t.message}")
             }
-        }.start()
+        }, "audit-launcher").apply { isDaemon = true; start() }
         return true
     }
 }
 
 /**
- * AirPlay cast: RTSP control link + UDP video stream + keep-alive watchdog.
- * The watchdog runs inside the session, so killing the session kills the whole
- * tree; a dead control link tears the session down through the handler.
+ * AirPlay cast: RTSP control link + TCP 7100/UDP video stream + keep-alive watchdog.
  */
 private class AirPlaySession(
     private val handler: CastStreamHandler,
@@ -194,38 +187,76 @@ private class AirPlaySession(
     private val mirrorNtp: AirPlayTimingResponder,
     private val mirrorClient: ClassicMirrorClient,
     private val mirror: ClassicMirrorClient.MirrorLink,
-    private val skipRtsp7000: Boolean = false
+    private val skipRtsp7000: Boolean = false,
+    private val useQ3232: Boolean = false
 ) : CastStreamHandler.ManagedStream {
     override val mode = CastStreamHandler.Mode.AIRPLAY
     private val killed = AtomicBoolean(false)
+    @Volatile private var watchdogThread: Thread? = null
+
+    fun onTransportLost(reason: String) {
+        if (killed.get()) return
+        handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Transport ended: $reason - stopping session")
+        handler.stopMode(mode, reason)
+    }
 
     fun start(host: String, capture: ScreenCapturePermission?) {
-        if (killed.get()) return // stop() already ran before start(): never come alive
-        udp.startStreaming(host, ClassicMirrorClient.MIRROR_PORT, mirror, capture)
+        if (killed.get()) return
+        udp.startStreaming(
+            host = host,
+            port = ClassicMirrorClient.MIRROR_PORT,
+            mirror = mirror,
+            capture = capture,
+            useQ3232Override = useQ3232,
+            onStopped = { reason ->
+                if (!killed.get()) {
+                    handler.emit(ProbeLevel.INFO, "AIRPLAY", "Video stream stopped ($reason) - cleaning up session")
+                    handler.stopMode(mode, "video stopped: $reason")
+                }
+            }
+        )
         if (!skipRtsp7000) {
-            Thread {
+            val wt = Thread({
                 while (udp.isRunning() && rtsp.isConnected() && !killed.get()) {
-                    Thread.sleep(3000)
-                    if (udp.isRunning() && rtsp.isConnected() && !killed.get() && !rtsp.sendKeepAlive()) {
-                        handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Control link lost - AirPlay session stopped (see RTSP_CLOSE for the reason)")
-                        handler.stopMode(mode, "AirPlay control link lost")
+                    try {
+                        Thread.sleep(3000)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                    if (killed.get()) return@Thread
+                    if (!udp.isRunning()) {
+                        handler.stopMode(mode, "AirPlay video streamer exited")
+                        return@Thread
+                    }
+                    if (rtsp.isConnected() && !rtsp.sendKeepAlive()) {
+                        if (!killed.get()) {
+                            handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Control link lost - AirPlay session stopped (see RTSP_CLOSE for the reason)")
+                            handler.stopMode(mode, "AirPlay control link lost")
+                        }
                         return@Thread
                     }
                 }
-            }.start()
+                if (!killed.get()) {
+                    handler.stopMode(mode, "AirPlay session ended")
+                }
+            }, "airplay-watchdog").apply { isDaemon = true }
+            watchdogThread = wt
+            wt.start()
         }
     }
 
     override fun stop() {
         killed.set(true)
+        watchdogThread?.interrupt()
+        watchdogThread = null
         udp.stopStreaming()
-        rtsp.disconnect()
-        responder?.stop() // release the advertised timing/control ports with the session
-        mirrorNtp.stop() // release the classic mirroring clock port
-        mirrorClient.stop(mirror) // cut the 7100 video link
+        if (!skipRtsp7000) rtsp.disconnect()
+        responder?.stop()
+        mirrorNtp.stop()
+        mirrorClient.stop(mirror)
     }
 
-    override fun isAlive() = udp.isRunning() || rtsp.isConnected()
+    override fun isAlive() = !killed.get() && (udp.isRunning() || (!skipRtsp7000 && rtsp.isConnected()))
 }
 
 /** DLNA cast (HLS / MPEG-TS): local HTTP server. Stop also stops the receiver side. */

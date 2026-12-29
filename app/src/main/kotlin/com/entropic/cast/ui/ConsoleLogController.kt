@@ -22,11 +22,25 @@ import java.util.Locale
  * run snapshot formatting, and master-log badge feedback extracted from [MainActivity].
  */
 internal class ConsoleLogController(
-    private val context: Context,
-    private val mainHandler: Handler
+    context: Context,
+    private val mainHandler: Handler,
+    private val isAlive: () -> Boolean = { true }
 ) {
+    private val appContext = context.applicationContext
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val logLines = ArrayDeque<String>()
+    private var flushScheduled = false
+    private var pendingDiagText: TextView? = null
+    private var pendingDiagScroll: ScrollView? = null
+
+    private val flushRunnable = Runnable {
+        flushScheduled = false
+        if (!isAlive()) return@Runnable
+        val tv = pendingDiagText ?: return@Runnable
+        val sc = pendingDiagScroll
+        tv.text = logLines.joinToString("\n")
+        sc?.post { if (isAlive()) sc.fullScroll(View.FOCUS_DOWN) }
+    }
 
     fun append(
         entry: ProbeLogEntry,
@@ -43,8 +57,12 @@ internal class ConsoleLogController(
             else -> SessionTimeline.state(entry.tag, "[${entry.level.name}] ${entry.message}")
         }
         while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()
-        diagText.text = logLines.joinToString("\n")
-        diagScroll.post { diagScroll.fullScroll(View.FOCUS_DOWN) }
+        pendingDiagText = diagText
+        pendingDiagScroll = diagScroll
+        if (!flushScheduled) {
+            flushScheduled = true
+            mainHandler.postDelayed(flushRunnable, REDRAW_COALESCE_MS)
+        }
     }
 
     fun buildSnapshot(linkInfo: CharSequence, encoderInfo: CharSequence): String = buildString {
@@ -55,24 +73,36 @@ internal class ConsoleLogController(
         for (l in logLines) appendLine(l)
     }
 
-    fun appendToMasterLog(tag: String, content: String, badge: TextView) {
-        LogManager.appendToMasterLog(context, tag, content) { ok, _ ->
+    fun appendToMasterLog(tag: String, content: String, badge: TextView?) {
+        LogManager.appendToMasterLog(appContext, tag, content) { ok, detail ->
+            if (badge == null) return@appendToMasterLog
             mainHandler.post {
-                val fg = if (ok) DatumTokens.PROVEN else DatumTokens.STOP
-                badge.text = if (ok) "Log saved" else "Log err"
+                if (!isAlive()) return@post
+                val inDownloads = ok && detail.contains("/Downloads/")
+                val fg = when {
+                    !ok -> DatumTokens.STOP
+                    inDownloads -> DatumTokens.PROVEN
+                    else -> DatumTokens.CAUTION
+                }
+                badge.text = when {
+                    !ok -> "Log err"
+                    inDownloads -> "Log saved"
+                    else -> "Log local"
+                }
                 badge.setTextColor(fg)
-                badge.background = DatumDrawables.flatPlate(context, DatumTokens.WELL, fg, DatumTokens.RADIUS_WELL_DP)
+                badge.background = DatumDrawables.flatPlate(appContext, DatumTokens.WELL, fg, DatumTokens.RADIUS_WELL_DP)
                 if (tag == "MANUAL_EXPORT") {
                     Toast.makeText(
-                        context,
-                        if (ok) "Master log saved to Downloads" else "Log save failed",
+                        badge.context,
+                        detail.ifBlank { if (ok) "Master log saved" else "Log save failed" },
                         Toast.LENGTH_SHORT
                     ).show()
                     mainHandler.postDelayed({
+                        if (!isAlive()) return@postDelayed
                         badge.text = "Log idle"
                         badge.setTextColor(DatumTokens.INK_SECONDARY)
                         badge.background = DatumDrawables.flatPlate(
-                            context, DatumTokens.WELL, DatumTokens.INK_SECONDARY, DatumTokens.RADIUS_WELL_DP
+                            appContext, DatumTokens.WELL, DatumTokens.INK_SECONDARY, DatumTokens.RADIUS_WELL_DP
                         )
                     }, 2500)
                 }
@@ -80,7 +110,15 @@ internal class ConsoleLogController(
         }
     }
 
+    fun clear() {
+        mainHandler.removeCallbacks(flushRunnable)
+        flushScheduled = false
+        pendingDiagText = null
+        pendingDiagScroll = null
+    }
+
     companion object {
         private const val MAX_LOG_LINES = 300
+        private const val REDRAW_COALESCE_MS = 80L
     }
 }

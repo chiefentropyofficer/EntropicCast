@@ -79,19 +79,32 @@ object DatumDrawables {
         bgColor: Int = DatumTokens.GROUND,
         signalWash: Int = DatumTokens.SIGNAL_WASH,
         signalColor: Int = DatumTokens.SIGNAL,
-        bottomRuleColor: Int = DatumTokens.RULE
+        bottomRuleColor: Int = DatumTokens.RULE,
+        topRuleColor: Int = Color.TRANSPARENT
     ): Drawable {
         val rulePx = DatumTokens.dp(context, 1).coerceAtLeast(1)
         val tickPx = DatumTokens.dpF(context, DatumTokens.TICK_STROKE_DP).toInt().coerceAtLeast(2)
         val base = GradientDrawable().apply { setColor(bgColor) }
         val wash = GradientDrawable().apply { setColor(signalWash) }
-        val rule = GradientDrawable().apply { setColor(bottomRuleColor) }
+        val bottomRule = GradientDrawable().apply { setColor(bottomRuleColor) }
         val tick = GradientDrawable().apply { setColor(signalColor) }
-        return LayerDrawable(arrayOf(base, wash, rule, tick)).apply {
-            setLayerGravity(2, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
-            setLayerHeight(2, rulePx)
-            setLayerGravity(3, Gravity.START or Gravity.FILL_VERTICAL)
-            setLayerWidth(3, tickPx)
+        return if (topRuleColor != Color.TRANSPARENT) {
+            val topRule = GradientDrawable().apply { setColor(topRuleColor) }
+            LayerDrawable(arrayOf(base, wash, topRule, bottomRule, tick)).apply {
+                setLayerGravity(2, Gravity.TOP or Gravity.FILL_HORIZONTAL)
+                setLayerHeight(2, rulePx)
+                setLayerGravity(3, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
+                setLayerHeight(3, rulePx)
+                setLayerGravity(4, Gravity.START or Gravity.FILL_VERTICAL)
+                setLayerWidth(4, tickPx)
+            }
+        } else {
+            LayerDrawable(arrayOf(base, wash, bottomRule, tick)).apply {
+                setLayerGravity(2, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
+                setLayerHeight(2, rulePx)
+                setLayerGravity(3, Gravity.START or Gravity.FILL_VERTICAL)
+                setLayerWidth(3, tickPx)
+            }
         }
     }
 

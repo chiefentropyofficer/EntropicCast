@@ -10,20 +10,16 @@ import android.view.Surface
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
+import java.io.BufferedOutputStream
 import java.io.OutputStream
 import java.net.Socket
 import java.net.SocketException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Profile-driven MPEG-TS HTTP streaming runner (Spec v5 Sections 9 & 10):
- * - Serves the finalized [MuxProfile.MPEG_TS] profile with declared length and
- *   fixed mux rate padding (PID 0x1FFF null packets).
- * - Captures the first 2 MB of every TS connection to disk, numbered to match the log.
- * - Reads the TCP input side on a dedicated thread to detect FIN vs RST and who closed first.
- * - Logs verbatim HTTP response headers, encoder negotiated formats, first 100 buffers
- *   then 1 Hz summaries, per-second TCP bytes/backpressure, and per-second muxer PCR/PTS deltas.
  */
 object TsStreamRunner {
 
@@ -57,11 +53,8 @@ object TsStreamRunner {
         val firstCloser = AtomicReference("unknown")
         val rxStopped = AtomicBoolean(false)
 
-        // Clear the HTTP-header read timeout so the idle input reader waits
-        // quietly for a real FIN/RST instead of firing SocketTimeoutException every 8 s.
         runCatching { sock.soTimeout = 0 }
 
-        // Dedicated input-side reader thread to detect receiver FIN vs RST
         val rxThread = Thread({
             val buf = ByteArray(1024)
             try {
@@ -89,7 +82,8 @@ object TsStreamRunner {
             }
         }, "ts-rx-c$connId").apply { isDaemon = true; start() }
 
-        val countingOut = InstrumentedOutputStream(out, capture)
+        val bufferedOut = BufferedOutputStream(out, 16 * 1024)
+        val countingOut = InstrumentedOutputStream(bufferedOut, capture)
         val width = 1280; val height = 720; val fps = 30
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
@@ -135,12 +129,14 @@ object TsStreamRunner {
             while (isServerRunning() && streaming && !sock.isClosed) {
                 val dueAt = profile.videoFrameDueMs(t0, frameIndex, fps)
                 val waitMs = dueAt - SystemClock.elapsedRealtime()
-                if (waitMs > 0) Thread.sleep(waitMs)
+                if (waitMs > 0) runCatching { Thread.sleep(waitMs) }
+                if (!isServerRunning()) break
                 frameIndex++
 
                 val audioNowMs = SystemClock.elapsedRealtime()
                 while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
                     if (m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE > targetTotalBytes) {
+                        firstCloser.compareAndSet("unknown", "sender_EOF_declared_length")
                         streaming = false; break
                     }
                     m.writeSilentAudioFrame()
@@ -153,7 +149,7 @@ object TsStreamRunner {
                 inputSurface.unlockCanvasAndPost(canvas)
 
                 var drained = false
-                while (!drained && streaming) {
+                while (!drained && streaming && isServerRunning()) {
                     val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
                     when {
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -180,7 +176,6 @@ object TsStreamRunner {
                                     runCatching {
                                         if (isKey) m.writePatAndPmt()
                                         m.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
-                                        // Pad with PID 0x1FFF null packets to hold fixed mux rate
                                         if (profile.declareLength) {
                                             val desired = profile.targetBytesForElapsedMs(SystemClock.elapsedRealtime() - t0)
                                             while (m.totalBytesSent + MpegTsMuxer.TS_PACKET_SIZE <= desired &&
@@ -208,7 +203,6 @@ object TsStreamRunner {
                     }
                 }
 
-                // Per-second TCP, encoder, and muxer telemetry (Section 10.2 & 10.3)
                 val now = SystemClock.elapsedRealtime()
                 val dt = now - lastStatMs
                 if (dt >= 1000L) {
@@ -229,7 +223,7 @@ object TsStreamRunner {
                     )
                     SessionTimeline.state(
                         "MUX_STAT",
-                        "profile=${profile.id} pcr=$pcr vPts=$vPts aPts=$aPts vMinusPcr=${vPts - pcr} aMinusPcr=${aPts - pcr} vMinusA=${vPts - aPts} nullPct=${"%.1f".format(nullPct)} rateMbps=${"%.2f".format(mbps)}",
+                        "profile=${profile.id} pcr=$pcr vPts=$vPts aPts=$aPts vMinusPcr=${vPts - pcr} aMinusPcr=${aPts - pcr} vMinusA=${vPts - aPts} nullPct=${"%.1f".format(Locale.US, nullPct)} rateMbps=${"%.2f".format(Locale.US, mbps)}",
                         connId
                     )
                     lastStatMs = now
@@ -238,6 +232,9 @@ object TsStreamRunner {
                     lastPacketsForStat = m.totalPacketsSent
                     buffersSinceStat = 0
                 }
+            }
+            if (firstCloser.get() == "sender_EOF_declared_length" || !isServerRunning()) {
+                runCatching { bufferedOut.flush() }
             }
             if (!isServerRunning()) firstCloser.compareAndSet("unknown", "sender_stop")
         } catch (t: Throwable) {

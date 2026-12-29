@@ -10,7 +10,6 @@ import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.view.Window
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -25,10 +24,12 @@ import com.entropic.cast.ui.datum.DatumTokens
  */
 object HandshakeConsoleDialog {
 
-    fun show(context: Context, targetHost: String) {
+    fun show(context: Context, targetHost: String): Dialog {
         val mainHandler = Handler(Looper.getMainLooper())
         val dialog = Dialog(context)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        var dismissed = false
+        dialog.setOnDismissListener { dismissed = true }
 
         val panel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -107,7 +108,7 @@ object HandshakeConsoleDialog {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = context.dp(8) }
             setOnClickListener {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@setOnClickListener
                 cm.setPrimaryClip(ClipData.newPlainText("EntropicCast Handshake", fullReport.ifBlank { sb.toString() }))
                 text = "Copied"
             }
@@ -129,32 +130,39 @@ object HandshakeConsoleDialog {
         DatumAnchors.anchorDialogBelowSpine(dialog, context, wrapHeight = true)
         dialog.show()
 
-        Thread {
+        val appCtx = context.applicationContext
+        Thread({
             HandshakeTester.run(
-                context = context.applicationContext,
+                context = appCtx,
                 targetHost = targetHost,
                 onLine = { line ->
                     mainHandler.post {
+                        if (dismissed || !dialog.isShowing) return@post
                         sb.appendLine(line)
                         consoleText.text = sb.toString()
-                        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                        scroll.post { if (!dismissed) scroll.fullScroll(View.FOCUS_DOWN) }
                     }
                 },
                 onComplete = { savedName, report ->
                     mainHandler.post {
+                        if (dismissed || !dialog.isShowing) return@post
                         fullReport = report
                         val failed = savedName.startsWith("FAILED")
                         statusBadge.text = if (failed) "Error" else "Saved"
-                        statusBadge.setTextColor(if (failed) DatumTokens.STOP else DatumTokens.PROVEN)
+                        val fg = if (failed) DatumTokens.STOP else DatumTokens.PROVEN
+                        statusBadge.setTextColor(fg)
                         statusBadge.background = DatumDrawables.flatPlate(
-                            context, DatumTokens.WELL,
-                            if (failed) DatumTokens.STOP else DatumTokens.PROVEN,
-                            DatumTokens.RADIUS_WELL_DP
+                            appCtx, DatumTokens.WELL, fg, DatumTokens.RADIUS_WELL_DP
                         )
-                        pathLabel.text = "Saved: /Downloads/$savedName"
+                        pathLabel.text = if (failed) {
+                            "Save failed: $savedName"
+                        } else {
+                            "Saved: /Downloads/$savedName"
+                        }
                     }
                 }
             )
-        }.start()
+        }, "handshake-console").apply { isDaemon = true; start() }
+        return dialog
     }
 }

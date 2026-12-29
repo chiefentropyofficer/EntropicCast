@@ -90,7 +90,11 @@ object HandshakeTester {
 
         val fileName = "entropiccast_handshake_${tsFile}.txt"
         val saved = saveToDownloads(context, fileName, buf.toString())
-        emit("[SAVED] Downloads/$saved")
+        if (saved.startsWith("FAILED")) {
+            emit("[SAVE_FAILED] $saved")
+        } else {
+            emit("[SAVED] Downloads/$saved")
+        }
         onComplete(saved, buf.toString())
     }
 
@@ -102,8 +106,7 @@ object HandshakeTester {
         emit("[XML] length=${xml.length}B | friendlyName=${tag(xml, "friendlyName") ?: "?"} | model=${tag(xml, "modelName") ?: "?"}")
 
         val services = ArrayList<UpnpService>()
-        val blockRx = Regex("<service>(.*?)</service>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-        for (m in blockRx.findAll(xml)) {
+        for (m in SERVICE_BLOCK_RX.findAll(xml)) {
             val b = m.groupValues[1]
             val st = tag(b, "serviceType").orEmpty()
             val ctrl = tag(b, "controlURL").orEmpty()
@@ -114,43 +117,49 @@ object HandshakeTester {
             }
         }
 
-        // Real SOAP: GetProtocolInfo tells us every codec/container the renderer claims to support.
         services.firstOrNull { it.type.contains("ConnectionManager", ignoreCase = true) }?.let { cm ->
             val url = resolveUrl(baseUrl, cm.controlUrl)
+            val safeType = xmlEscape(cm.type)
             val body = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-  <s:Body><u:GetProtocolInfo xmlns:u="${cm.type}"/></s:Body>
+  <s:Body><u:GetProtocolInfo xmlns:u="$safeType"/></s:Body>
 </s:Envelope>"""
             soapPost(url, "${cm.type}#GetProtocolInfo", body, "SOAP ConnectionManager#GetProtocolInfo", emit, maxBytes = 2400)
         }
 
-        // Real SOAP: GetTransportInfo proves live AVTransport control access.
         services.firstOrNull { it.type.contains("AVTransport", ignoreCase = true) }?.let { avt ->
             val url = resolveUrl(baseUrl, avt.controlUrl)
+            val safeType = xmlEscape(avt.type)
             val body = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-  <s:Body><u:GetTransportInfo xmlns:u="${avt.type}"><InstanceID>0</InstanceID></u:GetTransportInfo></s:Body>
+  <s:Body><u:GetTransportInfo xmlns:u="$safeType"><InstanceID>0</InstanceID></u:GetTransportInfo></s:Body>
 </s:Envelope>"""
             soapPost(url, "${avt.type}#GetTransportInfo", body, "SOAP AVTransport#GetTransportInfo", emit, maxBytes = 1200)
         }
         return services
     }
 
-    private fun httpGetText(urlStr: String, emit: (String) -> Unit, label: String): String? =
-        runCatching {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+    private fun httpGetText(urlStr: String, emit: (String) -> Unit, label: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2000
                 readTimeout = 2500
                 requestMethod = "GET"
             }
-            val code = conn.responseCode
-            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().take(16_000) }
-            emit("[OK] $label -> HTTP $code (${text.length}B)")
-            conn.disconnect()
-            text
-        }.onFailure { err ->
+            conn = c
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val text = stream?.let { readLimitedUtf8(it, 16_000) }.orEmpty()
+            emit("[${if (code in 200..299) "OK" else "WARN"}] $label -> HTTP $code (${text.length}B)")
+            if (code in 200..299) text else null
+        } catch (err: Throwable) {
             emit("[FAIL] $label -> ${err.message}")
-        }.getOrNull()
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
 
     private fun soapPost(
         urlStr: String,
@@ -160,8 +169,9 @@ object HandshakeTester {
         emit: (String) -> Unit,
         maxBytes: Int = 1800
     ) {
-        runCatching {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        var conn: HttpURLConnection? = null
+        try {
+            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2000
                 readTimeout = 3000
                 doOutput = true
@@ -169,17 +179,31 @@ object HandshakeTester {
                 setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
                 setRequestProperty("SOAPAction", "\"$soapAction\"")
             }
-            conn.outputStream.use { it.write(xmlBody.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val resp = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(maxBytes) }.orEmpty()
-            emit("[OK] $label -> HTTP $code")
+            conn = c
+            c.outputStream.use { it.write(xmlBody.toByteArray(Charsets.UTF_8)) }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val resp = stream?.let { readLimitedUtf8(it, maxBytes) }.orEmpty()
+            emit("[${if (code in 200..299) "OK" else "WARN"}] $label -> HTTP $code")
             emit(resp.trim())
-            conn.disconnect()
-        }.onFailure { err ->
+        } catch (err: Throwable) {
             emit("[FAIL] $label -> ${err.message}")
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
+
+    private fun readLimitedUtf8(stream: java.io.InputStream, maxChars: Int): String =
+        stream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val buf = CharArray(minOf(maxChars, 1024).coerceAtLeast(1))
+            val sb = StringBuilder(buf.size)
+            while (sb.length < maxChars) {
+                val n = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                if (n <= 0) break
+                sb.append(buf, 0, n)
+            }
+            sb.toString()
+        }
 
     private fun rawRequest(
         host: String,
@@ -200,11 +224,20 @@ object HandshakeTester {
                 }
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
                 val cbuf = CharArray(maxBytes)
-                val n = reader.read(cbuf)
+                var total = 0
+                while (total < maxBytes) {
+                    val n = try {
+                        reader.read(cbuf, total, maxBytes - total)
+                    } catch (_: SocketTimeoutException) {
+                        if (total > 0) break else throw SocketTimeoutException()
+                    }
+                    if (n <= 0) break
+                    total += n
+                }
                 val ms = (System.nanoTime() - t0) / 1_000_000L
-                if (n > 0) {
-                    emit("[OK] $label ($port) [${ms}ms] (${n} chars):")
-                    emit(String(cbuf, 0, n).trim())
+                if (total > 0) {
+                    emit("[OK] $label ($port) [${ms}ms] (${total} chars):")
+                    emit(String(cbuf, 0, total).trim())
                 } else {
                     emit("[WARN] $label ($port) [${ms}ms]: connected, 0 bytes returned (closed/silent)")
                 }
@@ -238,21 +271,27 @@ object HandshakeTester {
     }
 
     private fun saveToDownloads(context: Context, fileName: String, content: String): String {
-        return runCatching {
-            val resolver = context.contentResolver
+        val resolver = context.contentResolver
+        var insertedUri: android.net.Uri? = null
+        return try {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 put(MediaStore.Downloads.MIME_TYPE, "text/plain")
                 put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: return@runCatching "FAILED (MediaStore returned null)"
-            resolver.openOutputStream(uri)?.use { out ->
-                out.write(content.toByteArray(Charsets.UTF_8))
+                ?: return "FAILED (MediaStore returned null)"
+            insertedUri = uri
+            val out = resolver.openOutputStream(uri, "w")
+            if (out == null) {
+                runCatching { resolver.delete(uri, null, null) }
+                return "FAILED (openOutputStream returned null)"
             }
+            out.use { it.write(content.toByteArray(Charsets.UTF_8)); it.flush() }
             fileName
-        }.getOrElse { err ->
-            "FAILED (${err.message})"
+        } catch (err: Throwable) {
+            insertedUri?.let { u -> runCatching { resolver.delete(u, null, null) } }
+            "FAILED (${err.message ?: err.javaClass.simpleName})"
         }
     }
 
@@ -263,7 +302,16 @@ object HandshakeTester {
             else -> "$baseUrl/$path"
         }
 
+    private fun xmlEscape(s: String): String =
+        s.replace("&", "&amp;")
+            .replace("\"", "&quot;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+
     private fun tag(xml: String, name: String): String? =
         Regex("<$name>([^<]+)</$name>", RegexOption.IGNORE_CASE)
             .find(xml)?.groupValues?.get(1)?.trim()
+
+    private val SERVICE_BLOCK_RX =
+        Regex("<service>(.*?)</service>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
 }

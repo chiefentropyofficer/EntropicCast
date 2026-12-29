@@ -14,8 +14,13 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.concurrent.Executors
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Slim HTTP server facade for EntropicCast (Spec v5 D7 split):
@@ -27,14 +32,22 @@ class TestStreamServer(
     private val context: Context,
     private val onLog: (ProbeLogEntry) -> Unit
 ) {
-    private val executor = Executors.newCachedThreadPool()
+    private val executor = ThreadPoolExecutor(
+        4, 24, 30L, TimeUnit.SECONDS, SynchronousQueue(),
+        { r -> Thread(r, "cast-http-worker").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy()
+    )
+    private val lifecycleLock = Any()
+    private val serverGen = AtomicLong(0)
     private val running = AtomicBoolean(false)
+    private val tsEncoderBusy = AtomicBoolean(false)
 
     @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var bindLatch: CountDownLatch? = null
     @Volatile var localPort: Int = 8088
         private set
 
-    @Volatile private var frameSeq = 0L
+    private val frameSeq = AtomicLong(0)
 
     private val hls = HlsStreamProducer(
         executor = executor,
@@ -48,7 +61,10 @@ class TestStreamServer(
         ensureServerRunning = {
             if (!running.get()) {
                 startServer(localPort)
-                Thread.sleep(200)
+            }
+            val latch = bindLatch
+            if (latch != null) {
+                runCatching { latch.await(2_000, TimeUnit.MILLISECONDS) }
             }
         },
         getLocalPort = { localPort },
@@ -60,31 +76,69 @@ class TestStreamServer(
     fun isRunning(): Boolean = running.get()
 
     fun startServer(port: Int = 8088): String {
-        if (running.getAndSet(true)) return getLocalIpAddress()
-        localPort = port
+        val myGen: Long
+        val myLatch: CountDownLatch
+        synchronized(lifecycleLock) {
+            if (running.get()) return getLocalIpAddress()
+            running.set(true)
+            myGen = serverGen.incrementAndGet()
+            myLatch = CountDownLatch(1)
+            bindLatch = myLatch
+            localPort = port
+        }
         hls.reset()
-        executor.execute {
-            try {
-                val ss = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(port))
+        runCatching {
+            executor.execute {
+                var ss: ServerSocket? = null
+                try {
+                    val bound = ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(port))
+                    }
+                    ss = bound
+                    synchronized(lifecycleLock) {
+                        if (serverGen.get() != myGen) {
+                            runCatching { bound.close() }
+                            return@execute
+                        }
+                        serverSocket = bound
+                    }
+                    myLatch.countDown()
+                    log(ProbeLevel.OK, "HTTP_SRV", "Stream server listening on port $localPort")
+                    while (running.get() && serverGen.get() == myGen) {
+                        val client = runCatching { bound.accept() }.getOrNull() ?: break
+                        val dispatched = runCatching {
+                            executor.execute { handleClient(client) }
+                        }.isSuccess
+                        if (!dispatched) {
+                            runCatching { client.close() }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (running.get() && serverGen.get() == myGen) {
+                        SessionTimeline.err("HTTP_SRV", "Server error", t)
+                        log(ProbeLevel.FAIL, "HTTP_SRV", "Server error: ${t.message}")
+                    }
+                } finally {
+                    myLatch.countDown()
+                    runCatching { ss?.close() }
+                    synchronized(lifecycleLock) {
+                        if (serverGen.get() == myGen) {
+                            running.set(false)
+                            serverSocket = null
+                        }
+                    }
                 }
-                serverSocket = ss
-                log(ProbeLevel.OK, "HTTP_SRV", "Stream server listening on port $localPort")
-                while (running.get()) {
-                    val client = runCatching { ss.accept() }.getOrNull() ?: break
-                    executor.execute { handleClient(client) }
-                }
-            } catch (t: Throwable) {
-                if (running.get()) {
-                    SessionTimeline.err("HTTP_SRV", "Server error", t)
-                    log(ProbeLevel.FAIL, "HTTP_SRV", "Server error: ${t.message}")
-                }
-            } finally {
-                running.set(false)
-                runCatching { serverSocket?.close() }
-                serverSocket = null
             }
+        }.onFailure { t ->
+            myLatch.countDown()
+            synchronized(lifecycleLock) {
+                if (serverGen.get() == myGen) {
+                    running.set(false)
+                    serverSocket = null
+                }
+            }
+            log(ProbeLevel.FAIL, "HTTP_SRV", "Failed to start server: ${t.message}")
         }
         return getLocalIpAddress()
     }
@@ -92,10 +146,25 @@ class TestStreamServer(
     fun stopServer() {
         hls.stop()
         dlna.stopMonitoring()
-        if (!running.getAndSet(false)) return
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        log(ProbeLevel.INFO, "HTTP_SRV", "Stream server stopped")
+        val ss: ServerSocket?
+        val wasRunning: Boolean
+        synchronized(lifecycleLock) {
+            serverGen.incrementAndGet()
+            wasRunning = running.getAndSet(false)
+            ss = serverSocket
+            serverSocket = null
+            bindLatch?.countDown()
+        }
+        runCatching { ss?.close() }
+        if (wasRunning) {
+            log(ProbeLevel.INFO, "HTTP_SRV", "Stream server stopped")
+        }
+    }
+
+    fun shutdown() {
+        stopServer()
+        dlna.shutdown()
+        executor.shutdownNow()
     }
 
     fun sendDlnaStop(targetHost: String, targetPort: Int = 60099) =
@@ -119,7 +188,11 @@ class TestStreamServer(
                 sock.tcpNoDelay = true
                 val reader = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
                 val reqLine = reader.readLine() ?: return
-                val isHead = reqLine.startsWith("HEAD", ignoreCase = true)
+                val parts = reqLine.trim().split(WHITESPACE_RX)
+                val method = parts.getOrNull(0)?.uppercase(Locale.ROOT).orEmpty()
+                val rawTarget = parts.getOrNull(1).orEmpty()
+                val path = rawTarget.substringBefore('?')
+                val isHead = method == "HEAD"
                 log(ProbeLevel.OK, "HTTP_SRV", "Client $remote:$srcPort requested: $reqLine")
                 val headers = StringBuilder()
                 while (true) {
@@ -130,18 +203,33 @@ class TestStreamServer(
                 }
                 SessionTimeline.rx("HTTP_REQ", "remote=$remote srcPort=$srcPort req=[$reqLine] headers=[$headers]", connId)
                 val out = sock.getOutputStream()
+                if (method != "GET" && method != "HEAD") {
+                    out.write("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
                 when {
-                    reqLine.contains("/live.m3u8") -> hls.servePlaylist(out, connId)
-                    reqLine.contains("/segment_") -> hls.serveSegment(reqLine, out, isHead, connId)
-                    reqLine.contains(MuxProfile.MPEG_TS.streamPath) -> {
-                        TsStreamRunner.serve(
-                            sock, out, isHead, "$remote:$srcPort", connId, MuxProfile.MPEG_TS,
-                            isServerRunning = { running.get() },
-                            drawPattern = { c, w, h, seq, p -> hls.drawLiveTestPattern(c, w, h, seq, p) },
-                            onLog = onLog
-                        )
+                    path == "/live.m3u8" -> hls.servePlaylist(out, connId)
+                    path.startsWith("/segment_") -> hls.serveSegment(path, out, isHead, connId)
+                    path == MuxProfile.MPEG_TS.streamPath -> {
+                        if (!isHead && !tsEncoderBusy.compareAndSet(false, true)) {
+                            log(ProbeLevel.WARN, "MPEG_TS", "Rejecting concurrent /stream.ts request from $remote:$srcPort (encoder busy)")
+                            out.write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 2\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                            return
+                        }
+                        try {
+                            TsStreamRunner.serve(
+                                sock, out, isHead, "$remote:$srcPort", connId, MuxProfile.MPEG_TS,
+                                isServerRunning = { running.get() },
+                                drawPattern = { c, w, h, seq, p -> hls.drawLiveTestPattern(c, w, h, seq, p) },
+                                onLog = onLog
+                            )
+                        } finally {
+                            if (!isHead) tsEncoderBusy.set(false)
+                        }
                     }
-                    reqLine.contains("/photo.jpg") -> serveJpegPhoto(out, isHead)
+                    path == "/photo.jpg" -> serveJpegPhoto(out, isHead)
                     else -> serveIndexPage(out)
                 }
             }
@@ -153,7 +241,7 @@ class TestStreamServer(
     }
 
     private fun serveJpegPhoto(out: OutputStream, isHeadOnly: Boolean) {
-        val jpegBytes = generateTestFrameJpeg(++frameSeq)
+        val jpegBytes = generateTestFrameJpeg(frameSeq.incrementAndGet())
         val header = "HTTP/1.1 200 OK\r\n" +
             "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
             "Content-Type: image/jpeg\r\n" +
@@ -188,12 +276,12 @@ class TestStreamServer(
     }
 
     private fun getLocalIpAddress(): String = runCatching {
-        val interfaces = NetworkInterface.getNetworkInterfaces().toList()
+        val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
         for (intf in interfaces) {
             if (intf.isLoopback || !intf.isUp) continue
             for (addr in intf.inetAddresses) {
                 if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) {
-                    val host = addr.hostAddress
+                    val host = addr.hostAddress ?: continue
                     if (host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.")) return@runCatching host
                 }
             }
@@ -206,7 +294,7 @@ class TestStreamServer(
         val target = InetAddress.getByName(targetHost).address
         if (target.size != 4) return@runCatching getLocalIpAddress()
         var fallback: String? = null
-        val interfaces = NetworkInterface.getNetworkInterfaces().toList()
+        val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
         for (intf in interfaces) {
             if (intf.isLoopback || !intf.isUp) continue
             for (ia in intf.interfaceAddresses) {
@@ -238,5 +326,9 @@ class TestStreamServer(
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
+    }
+
+    companion object {
+        private val WHITESPACE_RX = Regex("\\s+")
     }
 }

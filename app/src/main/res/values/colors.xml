@@ -15,22 +15,4 @@
     <color name="datum_proven">#7DA678</color>
     <color name="datum_caution">#D4A14A</color>
     <color name="datum_stop">#C94A4A</color>
-
-    <!-- Legacy aliases mapped directly to DATUM tokens -->
-    <color name="entropic_bg">@color/datum_ground</color>
-    <color name="entropic_surface">@color/datum_plate</color>
-    <color name="entropic_surface_elevated">@color/datum_plate_hover</color>
-    <color name="entropic_border">@color/datum_rule</color>
-
-    <color name="entropic_cyan">@color/datum_signal</color>
-    <color name="entropic_cyan_dim">@color/datum_signal_wash</color>
-    <color name="entropic_amber">@color/datum_caution</color>
-    <color name="entropic_amber_dim">#24D4A14A</color>
-
-    <color name="entropic_emerald">@color/datum_proven</color>
-    <color name="entropic_crimson">@color/datum_stop</color>
-    <color name="entropic_text_primary">@color/datum_ink</color>
-    <color name="entropic_text_secondary">@color/datum_ink_secondary</color>
-    <color name="entropic_text_muted">@color/datum_ink_muted</color>
-    <color name="entropic_shell_bg">@color/datum_well</color>
 </resources>

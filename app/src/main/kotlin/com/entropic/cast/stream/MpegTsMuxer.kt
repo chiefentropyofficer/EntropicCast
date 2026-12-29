@@ -315,7 +315,7 @@ class MpegTsMuxer(
             if (adaptLen > 0) {
                 var flags = 0
                 if (includePcr) flags = flags or 0x10
-                if (isKeyframe) flags = flags or 0x40
+                if (isPayloadUnitStart && isKeyframe) flags = flags or 0x40
                 pkt[idx++] = flags.toByte()
 
                 if (includePcr) {

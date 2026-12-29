@@ -9,7 +9,9 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.MulticastSocket
 import java.net.SocketTimeoutException
+import java.util.Locale
 
 /**
  * Real multicast discovery for casting receivers:
@@ -43,7 +45,6 @@ object NetworkDiscovery {
 
             DatagramSocket().use { sock ->
                 sock.soTimeout = 600
-                sock.broadcast = true
                 // Send twice to improve reliability over 2.4 GHz hotspots
                 sock.send(DatagramPacket(msg, msg.size, group, 1900))
                 sock.send(DatagramPacket(msg, msg.size, group, 1900))
@@ -89,6 +90,7 @@ object NetworkDiscovery {
         return found.values.toList()
     }
 
+    @Suppress("DEPRECATION")
     fun discoverMdnsAirPlay(
         wifiManager: WifiManager,
         timeoutMs: Int = 2200,
@@ -102,34 +104,53 @@ object NetworkDiscovery {
         }.getOrNull()
 
         val replies = LinkedHashSet<String>()
+        var mcastSock: MulticastSocket? = null
+        var joined = false
+        val mdnsGroup = InetAddress.getByName("224.0.0.251")
         try {
-            val mdnsGroup = InetAddress.getByName("224.0.0.251")
             val q1 = buildDnsPtrQuery("_airplay._tcp.local")
             val q2 = buildDnsPtrQuery("_raop._tcp.local")
 
-            DatagramSocket(null).use { sock ->
-                sock.reuseAddress = true
-                sock.bind(InetSocketAddress(0))
-                sock.soTimeout = 500
-                sock.send(DatagramPacket(q1, q1.size, mdnsGroup, 5353))
-                sock.send(DatagramPacket(q2, q2.size, mdnsGroup, 5353))
-                onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "mDNS", "Queried _airplay._tcp.local & _raop._tcp.local"))
+            val sock: DatagramSocket = runCatching {
+                MulticastSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(5353))
+                    joinGroup(mdnsGroup)
+                    mcastSock = this
+                    joined = true
+                }
+            }.getOrElse {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(0))
+                }
+            }
 
-                val buf = ByteArray(2048)
-                val deadline = System.currentTimeMillis() + timeoutMs
-                while (System.currentTimeMillis() < deadline) {
-                    val pkt = DatagramPacket(buf, buf.size)
-                    try {
-                        sock.receive(pkt)
-                        val src = pkt.address?.hostAddress.orEmpty()
-                        val ascii = extractPrintableAscii(pkt.data, pkt.offset, pkt.length)
-                        val line = "$src (${pkt.length}B): ${ascii.take(140)}"
-                        if (replies.add(line)) {
-                            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "mDNS", line))
+            sock.use { s ->
+                try {
+                    s.soTimeout = 500
+                    s.send(DatagramPacket(q1, q1.size, mdnsGroup, 5353))
+                    s.send(DatagramPacket(q2, q2.size, mdnsGroup, 5353))
+                    onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "mDNS", "Queried _airplay._tcp.local & _raop._tcp.local (${if (joined) "multicast:5353" else "unicast:ephemeral"})"))
+
+                    val buf = ByteArray(2048)
+                    val deadline = System.currentTimeMillis() + timeoutMs
+                    while (System.currentTimeMillis() < deadline) {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        try {
+                            s.receive(pkt)
+                            val src = pkt.address?.hostAddress.orEmpty()
+                            val ascii = extractPrintableAscii(pkt.data, pkt.offset, pkt.length)
+                            val line = "$src (${pkt.length}B): ${ascii.take(140)}"
+                            if (replies.add(line)) {
+                                onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "mDNS", line))
+                            }
+                        } catch (_: SocketTimeoutException) {
+                            // continue until deadline
                         }
-                    } catch (_: SocketTimeoutException) {
-                        // continue until deadline
                     }
+                } finally {
+                    if (joined) runCatching { mcastSock?.leaveGroup(mdnsGroup) }
                 }
             }
             if (replies.isEmpty()) {
@@ -148,7 +169,7 @@ object NetworkDiscovery {
         for (line in raw.lineSequence()) {
             val idx = line.indexOf(':')
             if (idx > 0) {
-                val k = line.substring(0, idx).trim().lowercase()
+                val k = line.substring(0, idx).trim().lowercase(Locale.ROOT)
                 val v = line.substring(idx + 1).trim()
                 map[k] = v
             }

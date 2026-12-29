@@ -13,25 +13,25 @@ import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure Android-Native UDP H.264 Receiver & Decoder (Loopback / Phone-to-Phone Sink).
- *
- * Allows on-device testing on Galaxy A27 or phone-to-phone testing with Honor 200 without any PC:
- *  - Listens on UDP port 5004 (or configured port).
- *  - Receives incoming RTP/raw H.264 packets.
- *  - Decodes via Android `MediaCodec.createDecoderByType("video/avc")` directly onto a Surface.
- *  - Calculates exact glass-to-glass sub-millisecond latency from embedded timestamps.
+ * When [surface] is null, runs in monitor-only mode (counts datagrams without decoding).
  */
 class LoopbackSinkServer(
     private val context: Context,
     private val onLog: (ProbeLogEntry) -> Unit
 ) {
-    private val executor = Executors.newSingleThreadExecutor()
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "loopback-sink-rx").apply { isDaemon = true }
+    }
+    private val lifecycleLock = Any()
+    private val sessionGen = AtomicLong(0)
     private val running = AtomicBoolean(false)
     @Volatile private var datagramSocket: DatagramSocket? = null
     @Volatile var localPort: Int = 5004
-    private set
+        private set
 
     @Volatile private var receivedFrames = 0L
     @Volatile private var lastLatencyMs = 0L
@@ -40,97 +40,160 @@ class LoopbackSinkServer(
     fun frameCount(): Long = receivedFrames
     fun latestLatencyMs(): Long = lastLatencyMs
 
-    fun startReceiver(surface: Surface?, port: Int = 5004) {
-        if (running.getAndSet(true)) return
-        localPort = port
-        receivedFrames = 0L
+    fun startReceiver(
+        surface: Surface?,
+        port: Int = 5004,
+        onStateChanged: ((running: Boolean) -> Unit)? = null
+    ) {
+        val myGen: Long
+        synchronized(lifecycleLock) {
+            if (running.get()) return
+            running.set(true)
+            myGen = sessionGen.incrementAndGet()
+            localPort = port
+            receivedFrames = 0L
+            lastLatencyMs = 0L
+        }
 
-        executor.execute {
-            var codec: MediaCodec? = null
-            try {
-                val sock = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(port))
-                    soTimeout = 3000
-                }
-                datagramSocket = sock
-                log(ProbeLevel.OK, "SINK", "UDP Receiver active on port $localPort")
+        runCatching {
+            executor.execute {
+                var codec: MediaCodec? = null
+                var sock: DatagramSocket? = null
+                try {
+                    val bound = DatagramSocket(null).apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(port))
+                        soTimeout = 3000
+                    }
+                    sock = bound
+                    synchronized(lifecycleLock) {
+                        if (sessionGen.get() != myGen) {
+                            runCatching { bound.close() }
+                            return@execute
+                        }
+                        datagramSocket = bound
+                    }
+                    val modeText = if (surface != null) "decoder active" else "monitor-only (no Surface)"
+                    log(ProbeLevel.OK, "SINK", "UDP Receiver active on port $localPort ($modeText)")
+                    onStateChanged?.invoke(true)
 
-                // Configure Android MediaCodec H.264 Decoder
-                if (surface != null) {
-                    val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720)
-                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                    codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                    codec.configure(format, surface, null, 0)
-                    codec.start()
-                    log(ProbeLevel.OK, "SINK", "MediaCodec H.264 decoder active (720p Surface)")
-                }
+                    if (surface != null) {
+                        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720)
+                        format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                        codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                        codec.configure(format, surface, null, 0)
+                        codec.start()
+                        log(ProbeLevel.OK, "SINK", "MediaCodec H.264 decoder active (720p Surface)")
+                    }
 
-                val buf = ByteArray(65535)
-                val bufferInfo = MediaCodec.BufferInfo()
+                    val buf = ByteArray(65535)
+                    val bufferInfo = MediaCodec.BufferInfo()
 
-                while (running.get()) {
-                    val pkt = DatagramPacket(buf, buf.size)
-                    try {
-                        sock.receive(pkt)
-                        receivedFrames++
+                    while (running.get() && sessionGen.get() == myGen) {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        try {
+                            bound.receive(pkt)
+                            receivedFrames++
 
-                        val dataLen = pkt.length
-                        val srcIp = pkt.address?.hostAddress ?: "unknown"
+                            val baseOff = pkt.offset
+                            val dataLen = pkt.length
+                            val srcIp = pkt.address?.hostAddress ?: "unknown"
 
-                        // Extract optional 8-byte nanotime timestamp if present at packet offset 0
-                        if (dataLen >= 8) {
-                            val timestampNs = ByteBuffer.wrap(buf, pkt.offset, 8).long
-                            val nowNs = SystemClock.elapsedRealtimeNanos()
-                            if (timestampNs in 100_000L..nowNs) {
-                                lastLatencyMs = (nowNs - timestampNs) / 1_000_000L
+                            // Strip 8-byte elapsedRealtimeNanos prefix only when followed by Annex-B start code.
+                            var payloadOff = baseOff
+                            var payloadLen = dataLen
+                            if (dataLen > 12 && hasAnnexBStart(buf, baseOff + 8, dataLen - 8)) {
+                                val timestampNs = ByteBuffer.wrap(buf, baseOff, 8).long
+                                val nowNs = SystemClock.elapsedRealtimeNanos()
+                                if (timestampNs in 100_000L..nowNs) {
+                                    lastLatencyMs = (nowNs - timestampNs) / 1_000_000L
+                                }
+                                payloadOff = baseOff + 8
+                                payloadLen = dataLen - 8
                             }
-                        }
 
-                        if (receivedFrames % 30L == 0L) {
-                            log(ProbeLevel.INFO, "SINK", "RX frame #$receivedFrames from $srcIp (${dataLen}B, lag=${lastLatencyMs}ms)")
-                        }
+                            if (receivedFrames % 30L == 0L) {
+                                log(ProbeLevel.INFO, "SINK", "RX pkt #$receivedFrames from $srcIp (${dataLen}B, lag=${lastLatencyMs}ms)")
+                            }
 
-                        // Feed to MediaCodec decoder
-                        codec?.let { dec ->
-                            val inIndex = dec.dequeueInputBuffer(5000)
-                            if (inIndex >= 0) {
-                                val inBuf = dec.getInputBuffer(inIndex)
-                                if (inBuf != null) {
-                                    inBuf.clear()
-                                    inBuf.put(buf, pkt.offset, dataLen)
-                                    dec.queueInputBuffer(inIndex, 0, dataLen, SystemClock.elapsedRealtime() * 1000, 0)
+                            codec?.let { dec ->
+                                val inIndex = dec.dequeueInputBuffer(5000)
+                                if (inIndex >= 0) {
+                                    val inBuf = dec.getInputBuffer(inIndex)
+                                    if (inBuf != null && payloadLen > 0) {
+                                        inBuf.clear()
+                                        val writeLen = minOf(payloadLen, inBuf.remaining())
+                                        inBuf.put(buf, payloadOff, writeLen)
+                                        dec.queueInputBuffer(inIndex, 0, writeLen, SystemClock.elapsedRealtime() * 1000, 0)
+                                    }
+                                }
+
+                                var outIndex = dec.dequeueOutputBuffer(bufferInfo, 0)
+                                while (outIndex >= 0) {
+                                    dec.releaseOutputBuffer(outIndex, true)
+                                    outIndex = dec.dequeueOutputBuffer(bufferInfo, 0)
                                 }
                             }
-
-                            // Render decoded frame to Surface
-                            var outIndex = dec.dequeueOutputBuffer(bufferInfo, 0)
-                            while (outIndex >= 0) {
-                                dec.releaseOutputBuffer(outIndex, true)
-                                outIndex = dec.dequeueOutputBuffer(bufferInfo, 0)
-                            }
+                        } catch (_: java.net.SocketTimeoutException) {
+                            // Keep waiting
                         }
-                    } catch (_: java.net.SocketTimeoutException) {
-                        // Keep waiting
+                    }
+                } catch (t: Throwable) {
+                    if (running.get() && sessionGen.get() == myGen) {
+                        log(ProbeLevel.FAIL, "SINK", "Receiver error: ${t.message}")
+                    }
+                } finally {
+                    runCatching { codec?.stop() }
+                    runCatching { codec?.release() }
+                    runCatching { sock?.close() }
+                    val stillMine = synchronized(lifecycleLock) {
+                        if (sessionGen.get() == myGen) {
+                            running.set(false)
+                            datagramSocket = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (stillMine) {
+                        log(ProbeLevel.INFO, "SINK", "UDP Receiver stopped")
+                        onStateChanged?.invoke(false)
                     }
                 }
-            } catch (t: Throwable) {
-                if (running.get()) log(ProbeLevel.FAIL, "SINK", "Receiver error: ${t.message}")
-            } finally {
-                running.set(false)
-                runCatching { codec?.stop() }
-                runCatching { codec?.release() }
-                runCatching { datagramSocket?.close() }
-                datagramSocket = null
-                log(ProbeLevel.INFO, "SINK", "UDP Receiver stopped")
             }
+        }.onFailure { t ->
+            synchronized(lifecycleLock) {
+                if (sessionGen.get() == myGen) {
+                    running.set(false)
+                    datagramSocket = null
+                }
+            }
+            log(ProbeLevel.FAIL, "SINK", "Receiver start failed: ${t.message}")
+            onStateChanged?.invoke(false)
         }
     }
 
     fun stopReceiver() {
-        running.set(false)
-        runCatching { datagramSocket?.close() }
-        datagramSocket = null
+        val sock: DatagramSocket?
+        synchronized(lifecycleLock) {
+            sessionGen.incrementAndGet()
+            running.set(false)
+            sock = datagramSocket
+            datagramSocket = null
+        }
+        runCatching { sock?.close() }
+    }
+
+    fun shutdown() {
+        stopReceiver()
+        executor.shutdownNow()
+    }
+
+    private fun hasAnnexBStart(data: ByteArray, off: Int, len: Int): Boolean {
+        if (len < 3) return false
+        val is3 = data[off] == 0.toByte() && data[off + 1] == 0.toByte() && data[off + 2] == 1.toByte()
+        val is4 = len >= 4 && data[off] == 0.toByte() && data[off + 1] == 0.toByte() && data[off + 2] == 0.toByte() && data[off + 3] == 1.toByte()
+        return is3 || is4
     }
 
     private fun log(level: ProbeLevel, tag: String, message: String) {

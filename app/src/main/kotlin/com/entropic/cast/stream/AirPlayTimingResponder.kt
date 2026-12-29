@@ -6,6 +6,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.SocketException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
@@ -26,38 +27,18 @@ object AirPlayPorts {
 /**
  * Answers the AirPlay receiver timing (NTP-style) polls on the UDP ports our
  * RTSP SETUP advertises: control_port=42030, timing_port=42031.
- *
- * Built against verified receiver behavior (UxPlay lib/raop_ntp.c, RPiPlay,
- * openairplay spec 8.3): after SETUP/RECORD the receiver polls the advertised
- * timing port - a burst of 8 requests 250 ms apart, then one every 3 s. A
- * 32-byte request 80 D2 00 07 carries its send time at offset 24; a valid reply
- * is >= 32 bytes, 80 D3 00 07, echoing that timestamp at offset 8 (validated
- * against the ring of the last 8 values the receiver sent), with our receive
- * time at 16 and transmit time at 24. Classic receivers send 48/64-byte NTP v4
- * requests; a 64-byte request carries 16 extension bytes that are echoed back.
- * Classic MIRRORING (spec 8.3) is the odd one out: the receiver polls the sender's
- * UDP 7010 with a SHORT 32-byte NTP v4 client packet (flags 0x23, transmit at
- * 24-31); that short form gets the same 48-byte v4 server reply, origin = their
- * transmit.
- * The clock epoch is arbitrary: receivers self-calibrate against the first
- * reply. The 3 s poll doubles as a liveness check - with zero valid replies the
- * receiver never calibrates and tears the session down.
- *
- * The responder is deliberately dumb: no session state, no protocol
- * negotiation, no coupling to the video pipeline. Every inbound datagram is
- * logged (first 8 per port in full hex, every 100th after that) so one field
- * session closes the remaining unknowns (which request lengths the dongle
- * sends, whether it also polls the control port).
  */
 class AirPlayTimingResponder(
     private val timingPort: Int = AirPlayPorts.TIMING,
     /** Null = timing-only (the classic audit route binds just its advertised port). */
     private val controlPort: Int? = AirPlayPorts.CONTROL,
-    /** Session clock: monotonic nanoseconds (System.nanoTime - positive on Android/Linux). */
+    /** Session clock: monotonic nanoseconds (callers on Android pass elapsedRealtimeNanos). */
     private val clock: () -> Long = { System.nanoTime() },
     private val onLog: (ProbeLogEntry) -> Unit
 ) {
+    private val lifecycleLock = Any()
     private val running = AtomicBoolean(false)
+    private val startGen = AtomicLong(0)
     private val answered = AtomicLong(0)
     private val ignored = AtomicLong(0)
     /** Highest Q32.32 transmit word ever stamped; guarantees reply transmits stay distinct. */
@@ -67,20 +48,37 @@ class AirPlayTimingResponder(
     @Volatile private var controlSocket: DatagramSocket? = null
 
     /** Binds both ports before SETUP advertises them. Timing failure is fatal; control failure degrades. */
-    @Synchronized
     fun start(): Boolean {
-        if (running.get()) return true
-        answered.set(0)
-        ignored.set(0)
-        lastXmitQ.set(Long.MIN_VALUE)
-        val timing = bindWithRetry(timingPort, "timing") ?: return false
-        val control = if (controlPort != null) bindWithRetry(controlPort, "control") else null
+        val myGen: Long
+        synchronized(lifecycleLock) {
+            if (running.get()) return true
+            myGen = startGen.incrementAndGet()
+            answered.set(0)
+            ignored.set(0)
+            lastXmitQ.set(Long.MIN_VALUE)
+        }
+        val shouldContinue = { startGen.get() == myGen }
+        val timing = bindWithRetry(timingPort, "timing", shouldContinue) ?: return false
+        if (!shouldContinue()) { runCatching { timing.close() }; return false }
+        val control = if (controlPort != null) bindWithRetry(controlPort, "control", shouldContinue) else null
+        if (!shouldContinue()) {
+            runCatching { timing.close() }
+            runCatching { control?.close() }
+            return false
+        }
         if (controlPort != null && control == null) {
             log(ProbeLevel.WARN, "AIRTIMING", "control port $controlPort unavailable - degrading to timing-only")
         }
-        timingSocket = timing
-        controlSocket = control
-        running.set(true)
+        synchronized(lifecycleLock) {
+            if (startGen.get() != myGen) {
+                runCatching { timing.close() }
+                runCatching { control?.close() }
+                return false
+            }
+            timingSocket = timing
+            controlSocket = control
+            running.set(true)
+        }
         thread(name = "airplay-timing-udp") { serveLoop(timing, "TIMING") }
         if (control != null) {
             thread(name = "airplay-control-udp") { serveLoop(control, "CONTROL") }
@@ -90,23 +88,38 @@ class AirPlayTimingResponder(
         return true
     }
 
-    @Synchronized
     fun stop() {
-        if (!running.getAndSet(false)) return
-        runCatching { timingSocket?.close() }
-        runCatching { controlSocket?.close() }
-        timingSocket = null
-        controlSocket = null
-        log(ProbeLevel.INFO, "AIRTIMING",
-            "Responder stopped (answered=${answered.get()} ignored=${ignored.get()})")
+        val ts: DatagramSocket?
+        val cs: DatagramSocket?
+        val wasRunning: Boolean
+        synchronized(lifecycleLock) {
+            startGen.incrementAndGet() // cancels any in-flight bindWithRetry immediately
+            wasRunning = running.getAndSet(false)
+            ts = timingSocket
+            cs = controlSocket
+            timingSocket = null
+            controlSocket = null
+        }
+        runCatching { ts?.close() }
+        runCatching { cs?.close() }
+        if (wasRunning) {
+            log(ProbeLevel.INFO, "AIRTIMING",
+                "Responder stopped (answered=${answered.get()} ignored=${ignored.get()})")
+        }
     }
 
     fun isRunning(): Boolean = running.get()
 
-    /** SO_REUSEADDR with retry: five attempts, 100 ms doubling backoff. */
-    private fun bindWithRetry(port: Int, role: String, attempts: Int = 5): DatagramSocket? {
+    /** SO_REUSEADDR with retry: five attempts, 100 ms doubling backoff, sliced for prompt cancel. */
+    private fun bindWithRetry(
+        port: Int,
+        role: String,
+        shouldContinue: () -> Boolean,
+        attempts: Int = 5
+    ): DatagramSocket? {
         var backoffMs = 100L
         repeat(attempts) {
+            if (!shouldContinue()) return null
             try {
                 return DatagramSocket(null).apply {
                     reuseAddress = true
@@ -115,7 +128,12 @@ class AirPlayTimingResponder(
             } catch (e: SocketException) {
                 log(ProbeLevel.WARN, "AIRTIMING",
                     "$role port $port bind failed (${e.message}); retry in $backoffMs ms")
-                runCatching { Thread.sleep(backoffMs) }
+                var remaining = backoffMs
+                while (remaining > 0L && shouldContinue()) {
+                    val step = minOf(remaining, 50L)
+                    runCatching { Thread.sleep(step) }
+                    remaining -= step
+                }
                 backoffMs *= 2
             }
         }
@@ -130,18 +148,15 @@ class AirPlayTimingResponder(
             try {
                 socket.receive(pkt)
             } catch (e: Exception) {
-                if (running.get()) { runCatching { Thread.sleep(50) }; continue } else break
+                if (running.get() && !socket.isClosed) { runCatching { Thread.sleep(50) }; continue } else break
             }
             val request = ByteArray(pkt.length)
             System.arraycopy(buf, 0, request, 0, pkt.length)
-            // Read, stamp, build, send - all on this thread (R7): the receiver's
-            // process-time estimate (transmit minus receive) stays sub-millisecond
-            // and its dispersion filter is not polluted by queue hops.
             val recvQ = q3232(clock())
             val xmitQ = nextXmitQ(recvQ)
             val reply = buildReply(request, pkt.length, recvQ, xmitQ)
             val rxDump = com.entropic.cast.log.SessionTimeline.formatHexAndText(request, 0, pkt.length, 64)
-            com.entropic.cast.log.SessionTimeline.rx("AIRTIMING_$role", "from=${pkt.address.hostAddress}:${pkt.port} $rxDump")
+            com.entropic.cast.log.SessionTimeline.rx("AIRTIMING_$role", "from=${pkt.address?.hostAddress}:${pkt.port} $rxDump")
             if (reply != null) {
                 val sent = runCatching {
                     socket.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
@@ -150,7 +165,7 @@ class AirPlayTimingResponder(
                 if (sent) {
                     answered.incrementAndGet()
                     val txDump = com.entropic.cast.log.SessionTimeline.formatHexAndText(reply, 0, reply.size, 64)
-                    com.entropic.cast.log.SessionTimeline.tx("AIRTIMING_$role", "to=${pkt.address.hostAddress}:${pkt.port} $txDump")
+                    com.entropic.cast.log.SessionTimeline.tx("AIRTIMING_$role", "to=${pkt.address?.hostAddress}:${pkt.port} $txDump")
                 } else {
                     ignored.incrementAndGet()
                 }
@@ -181,6 +196,7 @@ class AirPlayTimingResponder(
      * Returns null for anything that is not a timing request.
      */
     internal fun buildReply(request: ByteArray, length: Int, recvQ: Long, xmitQ: Long): ByteArray? {
+        if (length <= 0 || length > request.size) return null
         // Modern RAOP short form: exactly 32 bytes, header 80 D2 00 07.
         if (length == RAOP_LEN && u8(request[0]) == 0x80 && u8(request[1]) == 0xD2) {
             val r = ByteArray(RAOP_LEN)
@@ -193,11 +209,11 @@ class AirPlayTimingResponder(
         }
         // Classic MIRRORING NTP (spec 8.3): short 32-byte v4 client poll against our 7010.
         if (length == RAOP_LEN && isNtpV4Client(request)) {
-            return buildNtpReply(request, transmitOffset = 24, recvQ, xmitQ)
+            return buildNtpReply(request, length, transmitOffset = 24, recvQ, xmitQ)
         }
         // Classic NTP v4 (AppleTV3,2 lineage): 48 bytes, or 64 with extension.
-        if (length >= NTP_CLASSIC_LEN) {
-            return buildNtpReply(request, transmitOffset = 40, recvQ, xmitQ)
+        if (length >= NTP_CLASSIC_LEN && isNtpV4Client(request)) {
+            return buildNtpReply(request, length, transmitOffset = 40, recvQ, xmitQ)
         }
         return null
     }
@@ -209,8 +225,14 @@ class AirPlayTimingResponder(
     }
 
     /** 48/64-byte NTP v4 server reply, origin = their transmit at [transmitOffset]. */
-    private fun buildNtpReply(request: ByteArray, transmitOffset: Int, recvQ: Long, xmitQ: Long): ByteArray {
-        val replyLen = if (request.size >= NTP_EXT_LEN) NTP_EXT_LEN else NTP_CLASSIC_LEN
+    private fun buildNtpReply(
+        request: ByteArray,
+        length: Int,
+        transmitOffset: Int,
+        recvQ: Long,
+        xmitQ: Long
+    ): ByteArray {
+        val replyLen = if (length >= NTP_EXT_LEN) NTP_EXT_LEN else NTP_CLASSIC_LEN
         val r = ByteArray(replyLen)
         r[0] = 0x24.toByte()   // LI=0, VN=4, mode=4 (server)
         r[1] = 0x01.toByte()   // stratum: primary
@@ -228,9 +250,9 @@ class AirPlayTimingResponder(
     }
 
     private fun logPacket(role: String, n: Int, pkt: DatagramPacket, req: ByteArray, reply: ByteArray?) {
-        val head = req.take(minOf(64, req.size)).joinToString(" ") { "%02X".format(u8(it)) }
+        val head = req.take(minOf(64, req.size)).joinToString(" ") { "%02X".format(Locale.ROOT, u8(it)) }
         log(ProbeLevel.INFO, "AIRTIMING",
-            "$role #$n ${pkt.length}B from ${pkt.address.hostAddress}:${pkt.port} [$head] -> ${reply?.size ?: 0}B reply")
+            "$role #$n ${pkt.length}B from ${pkt.address?.hostAddress}:${pkt.port} [$head] -> ${reply?.size ?: 0}B reply")
     }
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
@@ -248,11 +270,12 @@ class AirPlayTimingResponder(
         private const val NTP_CLASSIC_LEN = 48
         private const val NTP_EXT_LEN = 64
 
-        /** Nanoseconds -> 64-bit big-endian Q32.32 timestamp word (epoch arbitrary). */
+        /** Nanoseconds -> 64-bit big-endian Q32.32 timestamp word (clamped non-negative; epoch arbitrary). */
         internal fun q3232(nanos: Long): Long {
-            val secs = nanos / 1_000_000_000L
-            val frac = ((nanos % 1_000_000_000L) shl 32) / 1_000_000_000L
-            return (secs shl 32) or frac
+            val safe = nanos.coerceAtLeast(0L)
+            val secs = safe / 1_000_000_000L
+            val frac = ((safe % 1_000_000_000L) shl 32) / 1_000_000_000L
+            return (secs shl 32) or (frac and 0xFFFFFFFFL)
         }
     }
 }

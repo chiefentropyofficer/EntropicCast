@@ -10,7 +10,6 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Surface
 import com.entropic.cast.log.SessionTimeline
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** One-shot MediaProjection consent token captured from the system prompt. */
 data class ScreenCapturePermission(
@@ -29,10 +28,12 @@ data class ScreenCapturePermission(
  */
 class ScreenCaptureEngine(private val context: Context) {
 
+    private val lock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var projectionCallback: MediaProjection.Callback? = null
-    private val stopped = AtomicBoolean(false)
+    private var stopped: Boolean = false
 
     fun start(
         permission: ScreenCapturePermission,
@@ -44,10 +45,16 @@ class ScreenCaptureEngine(private val context: Context) {
         onResize: ((Int, Int) -> Unit)? = null,
         onRevoked: () -> Unit
     ): Boolean {
-        stopped.set(false)
+        synchronized(lock) { stopped = false }
         if (!ScreenCaptureService.startAndAwait(context)) {
             SessionTimeline.err("CAPTURE", "Foreground service did not become ready", connId = connId)
             return false
+        }
+        synchronized(lock) {
+            if (stopped) {
+                ScreenCaptureService.stop(context)
+                return false
+            }
         }
 
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
@@ -64,8 +71,6 @@ class ScreenCaptureEngine(private val context: Context) {
                 ScreenCaptureService.stop(context)
                 return false
             }
-            projection = mp
-
             val cb = object : MediaProjection.Callback() {
                 override fun onStop() {
                     SessionTimeline.state("CAPTURE_REVOKED", "MediaProjection stopped by system/user", connId)
@@ -81,8 +86,16 @@ class ScreenCaptureEngine(private val context: Context) {
                     SessionTimeline.state("CAPTURE_VIS", "isVisible=$isVisible", connId)
                 }
             }
-            projectionCallback = cb
-            mp.registerCallback(cb, Handler(Looper.getMainLooper()))
+            synchronized(lock) {
+                if (stopped) {
+                    runCatching { mp.stop() }
+                    ScreenCaptureService.stop(context)
+                    return false
+                }
+                projection = mp
+                projectionCallback = cb
+            }
+            mp.registerCallback(cb, mainHandler)
 
             val vd = mp.createVirtualDisplay(
                 "EntropicCast",
@@ -92,14 +105,28 @@ class ScreenCaptureEngine(private val context: Context) {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 targetSurface,
                 null,
-                Handler(Looper.getMainLooper())
+                mainHandler
             )
             if (vd == null) {
                 SessionTimeline.err("CAPTURE", "createVirtualDisplay() returned null", connId = connId)
                 stop(connId)
                 return false
             }
-            virtualDisplay = vd
+            val aborted = synchronized(lock) {
+                if (stopped) {
+                    true
+                } else {
+                    virtualDisplay = vd
+                    false
+                }
+            }
+            if (aborted) {
+                runCatching { vd.release() }
+                runCatching { mp.unregisterCallback(cb) }
+                runCatching { mp.stop() }
+                ScreenCaptureService.stop(context)
+                return false
+            }
             SessionTimeline.state(
                 "CAPTURE_START",
                 "VirtualDisplay active ${width}x${height} dpi=$densityDpi flags=AUTO_MIRROR",
@@ -114,13 +141,20 @@ class ScreenCaptureEngine(private val context: Context) {
     }
 
     fun stop(connId: Int = 0) {
-        if (!stopped.compareAndSet(false, true)) return
-        runCatching { virtualDisplay?.release() }
-        virtualDisplay = null
-        val mp = projection
-        val cb = projectionCallback
-        projection = null
-        projectionCallback = null
+        val vd: VirtualDisplay?
+        val mp: MediaProjection?
+        val cb: MediaProjection.Callback?
+        synchronized(lock) {
+            if (stopped) return
+            stopped = true
+            vd = virtualDisplay
+            mp = projection
+            cb = projectionCallback
+            virtualDisplay = null
+            projection = null
+            projectionCallback = null
+        }
+        runCatching { vd?.release() }
         if (mp != null && cb != null) {
             runCatching { mp.unregisterCallback(cb) }
         }

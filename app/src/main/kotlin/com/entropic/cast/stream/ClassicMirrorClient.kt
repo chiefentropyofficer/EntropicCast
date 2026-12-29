@@ -8,27 +8,12 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Classic AirPlay screen-mirroring link (AppleTV3,2 lineage, "Airplay/220.68"
  * receivers such as the Andowl dongle).
- *
- * Verified against the openairplay spec, screen mirroring chapter: mirroring
- * does NOT use the standard AirPlay RTSP service. The sender connects to the
- * receiver's hard-coded TCP port 7100, issues GET /stream.xml (display
- * plist) and POST /stream with a binary-property-list body describing the
- * stream; immediately after the POST /stream response the SAME connection is
- * no longer HTTP - it becomes the raw 128-byte-header video stream (type 1
- * codec data, type 0 frames, type 2 heartbeats; see AirPlayUdpStreamer).
- * As soon as the receiver has the /stream request, it starts polling the
- * sender's master clock with NTP on UDP 7010 (see AirPlayTimingResponder,
- * which must be listening there before [start] is called).
- *
- * FairPlay: param1/param2 (encrypted AES key + IV) are optional per the spec;
- * this sender omits them, matching receivers that accept unencrypted
- * mirroring (the dongle answered a plain Transport-header SETUP, and its
- * RAOP advertises encryption type 0 = none).
  */
 class ClassicMirrorClient(
     private val onLog: (ProbeLogEntry) -> Unit
@@ -39,12 +24,13 @@ class ClassicMirrorClient(
 
     /**
      * Opens the mirroring link: TCP connect, GET /stream.xml (tolerated if
-     * silent - the display size is already known from the RTSP handshake),
-     * then POST /stream with the binary plist body. Returns null on failure;
-     * every step is logged under AIRMIRROR so a field run shows exactly how
-     * far the receiver let us get.
+     * silent), then POST /stream with the binary plist body.
      */
-    fun start(host: String, port: Int = MIRROR_PORT): MirrorLink? {
+    fun start(
+        host: String,
+        port: Int = MIRROR_PORT,
+        onClosed: ((reason: String) -> Unit)? = null
+    ): MirrorLink? {
         val sock = Socket()
         try {
             sock.tcpNoDelay = true
@@ -54,23 +40,31 @@ class ClassicMirrorClient(
             sock.getOutputStream().write(buildGetStreamXmlRequest(host, port))
             sock.getOutputStream().flush()
             val xmlReply = readHttpResponse(sock.getInputStream())
-            log(
-                ProbeLevel.OK, "AIRMIRROR",
-                if (xmlReply != null) {
+            if (xmlReply != null) {
+                val ok = isHttp2xx(xmlReply.statusLine)
+                log(
+                    if (ok) ProbeLevel.OK else ProbeLevel.WARN,
+                    "AIRMIRROR",
                     "GET /stream.xml on $host:$port -> ${xmlReply.statusLine} (body=${xmlReply.bodyBytesConsumed}B)"
-                } else {
-                    "GET /stream.xml on $host:$port -> no reply (tolerated)"
-                }
-            )
+                )
+            } else {
+                log(ProbeLevel.OK, "AIRMIRROR", "GET /stream.xml on $host:$port -> no reply (tolerated)")
+            }
 
             val body = buildStreamPlist(deviceIdLong(), newSessionId(), LATENCY_MS)
             sock.getOutputStream().write(buildPostStreamRequest(host, port, deviceIdHex, body))
             sock.getOutputStream().flush()
             val postReply = readHttpResponse(sock.getInputStream())
             if (postReply != null) {
+                val ok = isHttp2xx(postReply.statusLine)
                 log(
-                    ProbeLevel.OK, "AIRMIRROR",
-                    "POST /stream (${body.size}B plist) -> ${postReply.statusLine} (body=${postReply.bodyBytesConsumed}B) - mirroring link acknowledged"
+                    if (ok) ProbeLevel.OK else ProbeLevel.WARN,
+                    "AIRMIRROR",
+                    if (ok) {
+                        "POST /stream (${body.size}B plist) -> ${postReply.statusLine} (body=${postReply.bodyBytesConsumed}B) - mirroring link acknowledged"
+                    } else {
+                        "POST /stream (${body.size}B plist) -> NON-2XX ${postReply.statusLine} (body=${postReply.bodyBytesConsumed}B)"
+                    }
                 )
             } else {
                 log(
@@ -81,7 +75,7 @@ class ClassicMirrorClient(
 
             sock.soTimeout = 0
             val connId = com.entropic.cast.log.SessionTimeline.nextConnId()
-            startRxMonitor(sock, host, port, connId)
+            startRxMonitor(sock, host, port, connId, onClosed)
             return MirrorLink(sock, sock.getOutputStream(), connId)
         } catch (t: Throwable) {
             runCatching { sock.close() }
@@ -91,15 +85,23 @@ class ClassicMirrorClient(
         }
     }
 
-    private fun startRxMonitor(sock: Socket, host: String, port: Int, connId: Int) {
+    private fun startRxMonitor(
+        sock: Socket,
+        host: String,
+        port: Int,
+        connId: Int,
+        onClosed: ((reason: String) -> Unit)?
+    ) {
         Thread({
             val buf = ByteArray(1024)
+            var closeReason: String? = null
             try {
                 val input = sock.getInputStream()
                 while (!sock.isClosed) {
                     val n = input.read(buf)
                     if (n < 0) {
                         com.entropic.cast.log.SessionTimeline.rx("AIRPLAY_7100_RX", "EOF (FIN) from $host:$port", connId)
+                        closeReason = "TCP 7100 EOF from $host:$port"
                         break
                     }
                     if (n > 0) {
@@ -113,7 +115,12 @@ class ClassicMirrorClient(
             } catch (t: Throwable) {
                 if (!sock.isClosed) {
                     com.entropic.cast.log.SessionTimeline.err("AIRPLAY_7100_RX", "Socket read ended $host:$port", t, connId)
+                    closeReason = "TCP 7100 read error: ${t.message ?: t.javaClass.simpleName}"
                 }
+            }
+            if (closeReason != null && !sock.isClosed) {
+                runCatching { sock.close() }
+                onClosed?.invoke(closeReason)
             }
         }, "airplay-7100-rx-c$connId").apply { isDaemon = true; start() }
     }
@@ -171,20 +178,25 @@ class ClassicMirrorClient(
     /**
      * Reads the HTTP response head (up to \r\n\r\n) and consumes any declared
      * Content-Length body within the socket's soTimeout; returns null when the
-     * receiver stayed silent (tolerated: the connection becomes the video stream next).
+     * receiver stayed silent.
      */
     internal fun readHttpResponse(input: InputStream): HttpReply? {
         return try {
             val head = ByteArrayOutputStream()
-            val b = ByteArray(1)
             var read = 0
+            var endState = 0 // 0=none, 1=\r, 2=\r\n, 3=\r\n\r, 4=\r\n\r\n
             while (read < MAX_HEADER_BYTES) {
-                val n = input.read(b)
-                if (n < 0) break
-                head.write(b, 0, n)
+                val c = input.read()
+                if (c < 0) break
+                head.write(c)
                 read++
-                val s = head.toString("ISO-8859-1")
-                if (s.endsWith("\r\n\r\n")) break
+                endState = when {
+                    c == 0x0D && (endState == 0 || endState == 2) -> endState + 1
+                    c == 0x0A && (endState == 1 || endState == 3) -> endState + 1
+                    c == 0x0D -> 1
+                    else -> 0
+                }
+                if (endState == 4) break
             }
             if (read == 0) return null
             val text = head.toString("ISO-8859-1")
@@ -208,9 +220,14 @@ class ClassicMirrorClient(
                 }
             }
             HttpReply(status, consumed)
-        } catch (t: Throwable) {
-            null // timeout or reset before any status line: tolerated, logged by caller
+        } catch (_: Throwable) {
+            null
         }
+    }
+
+    private fun isHttp2xx(statusLine: String): Boolean {
+        val code = HTTP_STATUS_RX.find(statusLine.trim())?.groupValues?.get(1)?.toIntOrNull() ?: return false
+        return code in 200..299
     }
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
@@ -228,6 +245,7 @@ class ClassicMirrorClient(
         private const val LATENCY_MS = 90
         private const val USER_AGENT_VERSION = "220.68"
         private const val USER_AGENT = "AirPlay/$USER_AGENT_VERSION"
+        private val HTTP_STATUS_RX = Regex("^HTTP/\\d+\\.\\d+\\s+(\\d{3})", RegexOption.IGNORE_CASE)
 
         /** fpsInfo names, verbatim from the spec's captured iPad request. */
         internal val FPS_INFO_NAMES = listOf("SubS", "B4En", "EnDp", "IdEn", "IdDp", "EQDp", "QueF", "Sent")
@@ -236,17 +254,12 @@ class ClassicMirrorClient(
         internal val TIMESTAMP_INFO_NAMES =
             listOf("SubSu", "BePxT", "AfPxT", "BefEn", "EmEnc", "QueFr", "SndFr")
 
-        /**
-         * Sender device ID: a stable locally-administered unicast MAC (first
-         * byte 0x02), generated once per app run - a sender identifier, not a
-         * secret. Published as 12 lowercase hex chars / an unsigned 48-bit int.
-         */
         internal val deviceIdHex: String by lazy {
             val rnd = SecureRandom()
             val mac = ByteArray(6)
             rnd.nextBytes(mac)
             mac[0] = 0x02 // locally administered, unicast
-            mac.joinToString("") { "%02x".format(it) }
+            mac.joinToString("") { "%02x".format(Locale.ROOT, it) }
         }
 
         internal fun deviceIdLong(): Long =

@@ -80,6 +80,7 @@ internal object AirPlayPacketFramer {
 
     /** Builds the avcC (NALUnitLength-size-4) record from raw SPS and PPS NALs. */
     fun buildAvcC(sps: ByteArray, pps: ByteArray): ByteArray {
+        if (sps.size < 4 || pps.isEmpty()) return ByteArray(0)
         val out = ByteArrayOutputStream()
         out.write(1)                               // version
         out.write(sps[1].toInt() and 0xFF)         // profile

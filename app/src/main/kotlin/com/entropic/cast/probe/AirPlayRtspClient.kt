@@ -3,38 +3,17 @@ package com.entropic.cast.probe
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import com.entropic.cast.stream.AirPlayPorts
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Real AirPlay RTSP Mirroring Control Link (Port 7000 / 7100).
- *
- * Grounded in verified evidence from Andowl EZAir1,1 / AppleTV3,2:
- *  - Port 7000 responded 200 OK to RTSP OPTIONS * and GET /stream.xml.
- *  - ANNOUNCE is unsupported by EZAir screen mirroring and causes read timeouts.
- *  - Maintaining a persistent RTSP control socket prevents the dongle from reverting
- *    to the home screen immediately after RECORD.
- *
- * Wire discipline (this revision):
- *  - PROVEN BUG FIXED: earlier versions never consumed reply bodies, so the
- *    GET /stream.xml XML body was parsed as the SETUP status line ("SETUP -> <?xml").
- *    Every response body is now consumed byte-exact via Content-Length.
- *  - Lines and bodies share one unbuffered byte stream - no char/byte double-buffering.
- *  - When the link dies, the reason is classified and logged (FIN vs RST vs read
- *    timeout vs EOF mid-body) with ms-after-handshake, ms-after-last-response, CSeq.
- *  - A failed keep-alive marks the session dead instead of leaving a zombie socket.
- *  - Handshake failure mid-way now closes the half-open socket (leak fix).
- *
- * Executes the complete RTSP setup sequence:
- *  1. OPTIONS * -> verify server capability
- *  2. GET /stream.xml -> query display metrics (body consumed byte-exact, preview logged)
- *  3. SETUP -> negotiate unicast UDP video transport port
- *  4. RECORD -> start playback state machine
- *  5. Periodic keep-alive (OPTIONS) with session-death classification
  */
 class AirPlayRtspClient(
     private val onLog: (ProbeLogEntry) -> Unit
@@ -46,6 +25,10 @@ class AirPlayRtspClient(
         val sessionId: String = "",
         val summary: String = ""
     )
+
+    private val ioLock = Any()
+    private val stateLock = Any()
+    private val ioInFlight = AtomicBoolean(false)
 
     @Volatile private var activeSocket: Socket? = null
     @Volatile private var activeWire: RtspWire? = null
@@ -59,16 +42,15 @@ class AirPlayRtspClient(
 
     fun isConnected(): Boolean = connected.get() && activeSocket?.isClosed == false
 
-    @Synchronized
-    fun executeRtspHandshake(targetHost: String, port: Int = 7000): RtspSessionInfo {
+    fun executeRtspHandshake(targetHost: String, port: Int = 7000): RtspSessionInfo = synchronized(ioLock) {
         val host = targetHost.trim()
         if (host.isEmpty()) {
             log(ProbeLevel.FAIL, "RTSP", "Target IP is empty")
-            return RtspSessionInfo(false, summary = "Empty target IP")
+            return@synchronized RtspSessionInfo(false, summary = "Empty target IP")
         }
 
-        disconnect() // Clean any previous session
-
+        disconnect()
+        ioInFlight.set(true)
         log(ProbeLevel.STEP, "RTSP", "Initiating AirPlay RTSP Handshake to $host:$port ...")
 
         var sock: Socket? = null
@@ -80,78 +62,96 @@ class AirPlayRtspClient(
             }
             val wire = RtspWire(sock)
 
-            cseq = 1
-            currentHost = host
-            lastWireError = null
-            handshakeAtMs = System.currentTimeMillis()
-            lastResponseAtMs = handshakeAtMs
+            synchronized(stateLock) {
+                cseq = 1
+                currentHost = host
+                currentSessionId = ""
+                lastWireError = null
+                handshakeAtMs = System.currentTimeMillis()
+                lastResponseAtMs = handshakeAtMs
+            }
 
             // --- STAGE 1: OPTIONS ---
             wire.send("OPTIONS * RTSP/1.0\r\n" +
-                    "CSeq: ${cseq++}\r\n" +
-                    "User-Agent: AirPlay/220.68\r\n\r\n")
-            val respOptions = readResponse(wire, "OPTIONS") ?: return failSession(sock, "OPTIONS: no response")
+                "CSeq: ${nextCseq()}\r\n" +
+                "User-Agent: AirPlay/220.68\r\n\r\n")
+            val respOptions = readResponse(wire, "OPTIONS") ?: return@synchronized failSession(sock, "OPTIONS: no response")
+            if (!respOptions.isOk) return@synchronized failSession(sock, "OPTIONS rejected: ${respOptions.statusLine}")
             log(ProbeLevel.OK, "RTSP_OPT", "OPTIONS -> ${respOptions.statusLine}")
 
-            // --- STAGE 2: GET /stream.xml ---
+            // --- STAGE 2: GET /stream.xml (tolerates non-2xx quirk on some dongles, logs warning) ---
             wire.send("GET /stream.xml RTSP/1.0\r\n" +
-                    "CSeq: ${cseq++}\r\n" +
-                    "User-Agent: AirPlay/220.68\r\n\r\n")
-            val respXml = readResponse(wire, "GET /stream.xml") ?: return failSession(sock, "GET /stream.xml: no response")
+                "CSeq: ${nextCseq()}\r\n" +
+                "User-Agent: AirPlay/220.68\r\n\r\n")
+            val respXml = readResponse(wire, "GET /stream.xml") ?: return@synchronized failSession(sock, "GET /stream.xml: no response")
             log(if (respXml.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_XML", "GET /stream.xml -> ${respXml.statusLine}")
 
             // --- STAGE 3: SETUP ---
             wire.send("SETUP rtsp://$host/stream/video RTSP/1.0\r\n" +
-                    "CSeq: ${cseq++}\r\n" +
-                    "Transport: RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=${AirPlayPorts.CONTROL};timing_port=${AirPlayPorts.TIMING}\r\n" +
-                    "User-Agent: AirPlay/220.68\r\n\r\n")
-            val respSetup = readResponse(wire, "SETUP") ?: return failSession(sock, "SETUP: no response")
+                "CSeq: ${nextCseq()}\r\n" +
+                "Transport: RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=${AirPlayPorts.CONTROL};timing_port=${AirPlayPorts.TIMING}\r\n" +
+                "User-Agent: AirPlay/220.68\r\n\r\n")
+            val respSetup = readResponse(wire, "SETUP") ?: return@synchronized failSession(sock, "SETUP: no response")
             log(if (respSetup.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_SET", "SETUP -> ${respSetup.statusLine}")
             log(ProbeLevel.INFO, "RTSP_SET", "Headers: ${respSetup.rawHeaders}")
+            if (!respSetup.isOk) return@synchronized failSession(sock, "SETUP rejected: ${respSetup.statusLine}")
 
-            val negotiatedPort = parseServerPort(respSetup.rawHeaders) ?: 42030
-            val sessionId = respSetup.headers["session"].orEmpty()
-            currentSessionId = sessionId
+            val negotiatedPort = parseServerPort(respSetup.rawHeaders) ?: AirPlayPorts.CONTROL
+            val sessionId = respSetup.headers["session"]?.substringBefore(';')?.trim().orEmpty()
+            synchronized(stateLock) { currentSessionId = sessionId }
 
             // --- STAGE 4: RECORD ---
             wire.send("RECORD rtsp://$host/stream RTSP/1.0\r\n" +
-                    "CSeq: ${cseq++}\r\n" +
-                    "Range: ntp=0.000000-\r\n" +
-                    (if (sessionId.isNotEmpty()) "Session: $sessionId\r\n" else "") +
-                    "User-Agent: AirPlay/220.68\r\n\r\n")
-            val respRecord = readResponse(wire, "RECORD") ?: return failSession(sock, "RECORD: no response")
+                "CSeq: ${nextCseq()}\r\n" +
+                "Range: ntp=0.000000-\r\n" +
+                (if (sessionId.isNotEmpty()) "Session: $sessionId\r\n" else "") +
+                "User-Agent: AirPlay/220.68\r\n\r\n")
+            val respRecord = readResponse(wire, "RECORD") ?: return@synchronized failSession(sock, "RECORD: no response")
             log(if (respRecord.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_REC", "RECORD -> ${respRecord.statusLine}")
-
-            activeSocket = sock
-            activeWire = wire
-            connected.set(true)
-
-            log(ProbeLevel.INFO, "RTSP_WIRE",
-                "SETUP advertises control_port=${AirPlayPorts.CONTROL} and timing_port=${AirPlayPorts.TIMING}. " +
-                "AirPlayTimingResponder (started before this handshake) binds both and answers the receiver's " +
-                "NTP-style polls; every inbound datagram is logged under AIRTIMING.")
+            if (!respRecord.isOk) return@synchronized failSession(sock, "RECORD rejected: ${respRecord.statusLine}")
 
             val summary = "AirPlay Mirroring Active on Port $port | Assigned UDP Port=$negotiatedPort | Session=${sessionId.ifBlank { "N/A" }}"
+            synchronized(stateLock) {
+                activeSocket = sock
+                activeWire = wire
+                connected.set(true)
+            }
+            log(ProbeLevel.INFO, "RTSP_WIRE",
+                "SETUP advertises control_port=${AirPlayPorts.CONTROL} and timing_port=${AirPlayPorts.TIMING}. " +
+                    "AirPlayTimingResponder (started before this handshake) answers NTP-style polls.")
             log(ProbeLevel.OK, "RTSP_DONE", summary)
-            return RtspSessionInfo(true, serverUdpPort = negotiatedPort, sessionId = sessionId, summary = summary)
+            RtspSessionInfo(true, serverUdpPort = negotiatedPort, sessionId = sessionId, summary = summary)
         } catch (t: Throwable) {
             val reason = classifyWireError(t)
-            log(ProbeLevel.FAIL, "RTSP", "RTSP Handshake error ($reason): ${t.message}")
+            synchronized(stateLock) {
+                if (activeSocket === sock) {
+                    connected.set(false)
+                    activeSocket = null
+                    activeWire = null
+                }
+            }
             runCatching { sock?.close() }
-            return RtspSessionInfo(false, summary = "Error ($reason): ${t.message}")
+            log(ProbeLevel.FAIL, "RTSP", "RTSP Handshake error ($reason): ${t.message}")
+            RtspSessionInfo(false, summary = "Error ($reason): ${t.message}")
+        } finally {
+            ioInFlight.set(false)
         }
     }
 
-    @Synchronized
-    fun sendKeepAlive(): Boolean {
-        if (!connected.get()) return false
-        val wire = activeWire ?: return false
-
-        return try {
+    fun sendKeepAlive(): Boolean = synchronized(ioLock) {
+        val wire: RtspWire
+        val sessionId: String
+        synchronized(stateLock) {
+            if (!connected.get()) return@synchronized false
+            wire = activeWire ?: return@synchronized false
+            sessionId = currentSessionId
+        }
+        ioInFlight.set(true)
+        try {
             wire.send("OPTIONS * RTSP/1.0\r\n" +
-                    "CSeq: ${cseq++}\r\n" +
-                    (if (currentSessionId.isNotEmpty()) "Session: $currentSessionId\r\n" else "") +
-                    "User-Agent: AirPlay/220.68\r\n\r\n")
+                "CSeq: ${nextCseq()}\r\n" +
+                (if (sessionId.isNotEmpty()) "Session: $sessionId\r\n" else "") +
+                "User-Agent: AirPlay/220.68\r\n\r\n")
             val resp = readResponse(wire, "KeepAlive OPTIONS")
             when {
                 resp == null -> { markDead("no response (reason classified in RTSP_CLOSE above)"); false }
@@ -161,28 +161,55 @@ class AirPlayRtspClient(
         } catch (t: Throwable) {
             markDead(classifyWireError(t))
             false
+        } finally {
+            ioInFlight.set(false)
         }
     }
 
-    @Synchronized
+    /**
+     * Non-blocking disconnect safe from any thread (including main thread).
+     * If I/O is idle, sends TEARDOWN on a short-lived daemon thread before closing;
+     * if I/O is blocked in read(), closes the socket immediately to unblock it.
+     */
     fun disconnect() {
-        if (connected.getAndSet(false)) {
-            val sock = activeSocket
-            val wire = activeWire
-            val host = currentHost
-            val session = currentSessionId
-            val wireErr = lastWireError
-            if (wire != null && sock != null && !sock.isClosed) {
-                runCatching {
-                    wire.send("TEARDOWN rtsp://$host/stream RTSP/1.0\r\n" +
-                            "CSeq: ${cseq++}\r\n" +
-                            (if (session.isNotEmpty()) "Session: $session\r\n" else "") +
-                            "User-Agent: AirPlay/220.68\r\n\r\n")
-                }
-            }
-            runCatching { activeSocket?.close() }
+        val sock: Socket?
+        val wire: RtspWire?
+        val host: String
+        val session: String
+        val wireErr: String?
+        val teardownCseq: Int
+        val wasConnected: Boolean
+        synchronized(stateLock) {
+            wasConnected = connected.getAndSet(false)
+            sock = activeSocket
+            wire = activeWire
+            host = currentHost
+            session = currentSessionId
+            wireErr = lastWireError
+            teardownCseq = cseq++
             activeSocket = null
             activeWire = null
+        }
+        if (!wasConnected && sock == null) return
+
+        if (wire != null && sock != null && !sock.isClosed && !ioInFlight.get()) {
+            Thread({
+                try {
+                    runCatching {
+                        sock.soTimeout = 400
+                        wire.send("TEARDOWN rtsp://$host/stream RTSP/1.0\r\n" +
+                            "CSeq: $teardownCseq\r\n" +
+                            (if (session.isNotEmpty()) "Session: $session\r\n" else "") +
+                            "User-Agent: AirPlay/220.68\r\n\r\n")
+                    }
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }, "rtsp-teardown").apply { isDaemon = true; start() }
+        } else {
+            runCatching { sock?.close() }
+        }
+        if (wasConnected) {
             log(
                 ProbeLevel.INFO, "RTSP",
                 if (wireErr != null) "RTSP Session disconnected (wire error already logged: $wireErr)"
@@ -201,10 +228,6 @@ class AirPlayRtspClient(
         val body: ByteArray? = null
     )
 
-    /**
-     * Reads one full RTSP response: status line, headers, then exactly
-     * Content-Length bytes of body. Never leaves body bytes in the stream.
-     */
     private fun readResponse(wire: RtspWire, phase: String): RtspResponse? {
         var statusLine = ""
         var blankGuard = 0
@@ -214,9 +237,11 @@ class AirPlayRtspClient(
             if (++blankGuard > 8) return closed(phase, "no status line after 8 blank lines")
         }
 
-        if (!statusLine.startsWith("RTSP/", ignoreCase = true)) {
+        val statusMatch = RTSP_STATUS_RX.find(statusLine)
+        if (statusMatch == null) {
             log(ProbeLevel.WARN, "RTSP_WIRE", "$phase: non-RTSP status line -> \"${statusLine.take(64)}\" (stream desync or receiver quirk)")
         }
+        val statusCode = statusMatch?.groupValues?.get(1)?.toIntOrNull()
 
         val headers = HashMap<String, String>()
         val sb = StringBuilder(statusLine)
@@ -227,7 +252,7 @@ class AirPlayRtspClient(
             sb.append('\n').append(line)
             val idx = line.indexOf(':')
             if (idx > 0) {
-                headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+                headers[line.substring(0, idx).trim().lowercase(Locale.ROOT)] = line.substring(idx + 1).trim()
             }
         }
 
@@ -243,16 +268,16 @@ class AirPlayRtspClient(
         }
 
         lastResponseAtMs = System.currentTimeMillis()
-        val isOk = statusLine.contains("200") || statusLine.contains("OK")
+        val isOk = statusCode != null && statusCode in 200..299
         return RtspResponse(statusLine, isOk, headers, sb.toString(), body)
     }
 
     /**
-     * Byte-exact RTSP wire. One unbuffered InputStream shared by line and body
-     * reads, so framing can never desync between char and byte views.
+     * Byte-exact RTSP wire backed by a single BufferedInputStream shared by line
+     * and body reads, so framing never desyncs and reads avoid 1-byte syscalls.
      */
     private class RtspWire(socket: Socket) {
-        private val input = socket.getInputStream()
+        private val input = BufferedInputStream(socket.getInputStream(), 4096)
         private val output = socket.getOutputStream()
 
         fun send(request: String) {
@@ -260,7 +285,6 @@ class AirPlayRtspClient(
             output.flush()
         }
 
-        /** Reads one CRLF/LF terminated line as raw bytes; null = EOF. */
         fun readLine(): ByteArray? {
             val buf = ByteArrayOutputStream(128)
             while (true) {
@@ -272,7 +296,6 @@ class AirPlayRtspClient(
             return buf.toByteArray()
         }
 
-        /** Reads exactly [count] bytes; null = EOF before the body completed. */
         fun readExact(count: Int): ByteArray? {
             if (count <= 0) return ByteArray(0)
             val body = ByteArray(count)
@@ -288,7 +311,8 @@ class AirPlayRtspClient(
 
     // -------------------------------------------------------------- helpers
 
-    /** Logs the close reason with timing context and returns null (no response). */
+    private fun nextCseq(): Int = synchronized(stateLock) { cseq++ }
+
     private fun closed(phase: String, why: String): RtspResponse? {
         val now = System.currentTimeMillis()
         log(ProbeLevel.WARN, "RTSP_CLOSE",
@@ -297,26 +321,33 @@ class AirPlayRtspClient(
     }
 
     private fun markDead(reason: String) {
-        if (connected.getAndSet(false)) {
-            lastWireError = reason
-            val now = System.currentTimeMillis()
-            log(ProbeLevel.WARN, "RTSP_CLOSE",
-                "Control link marked dead: $reason | ${now - handshakeAtMs}ms after handshake, ${now - lastResponseAtMs}ms after last response, CSeq=$cseq")
-            runCatching { activeSocket?.close() }
+        val sock: Socket?
+        val shouldLog: Boolean
+        synchronized(stateLock) {
+            shouldLog = connected.getAndSet(false)
+            if (shouldLog) lastWireError = reason
+            sock = activeSocket
             activeSocket = null
             activeWire = null
         }
+        if (shouldLog) {
+            val now = System.currentTimeMillis()
+            log(ProbeLevel.WARN, "RTSP_CLOSE",
+                "Control link marked dead: $reason | ${now - handshakeAtMs}ms after handshake, ${now - lastResponseAtMs}ms after last response, CSeq=$cseq")
+        }
+        runCatching { sock?.close() }
     }
 
     private fun failSession(sock: Socket?, why: String): RtspSessionInfo {
         runCatching { sock?.close() }
+        log(ProbeLevel.WARN, "RTSP", "Handshake failed: $why")
         return RtspSessionInfo(false, summary = why)
     }
 
     private fun classifyWireError(t: Throwable): String = when (t) {
         is SocketTimeoutException -> "receiver silent > ${SO_TIMEOUT_MS}ms (read timeout)"
         is SocketException -> {
-            val m = t.message.orEmpty().lowercase()
+            val m = t.message.orEmpty().lowercase(Locale.ROOT)
             when {
                 m.contains("reset") -> "receiver RST the link (connection reset)"
                 m.contains("broken pipe") -> "write failed - receiver already gone (broken pipe)"
@@ -327,7 +358,7 @@ class AirPlayRtspClient(
     }
 
     private fun parseServerPort(headers: String): Int? {
-        val match = Regex("server_port=(\\d+)", RegexOption.IGNORE_CASE).find(headers)
+        val match = SERVER_PORT_RX.find(headers)
         return match?.groupValues?.get(1)?.toIntOrNull()
     }
 
@@ -341,5 +372,7 @@ class AirPlayRtspClient(
     companion object {
         private const val SO_TIMEOUT_MS = 3000
         private const val MAX_SANE_BODY_BYTES = 1_000_000
+        private val RTSP_STATUS_RX = Regex("^RTSP/\\d+\\.\\d+\\s+(\\d{3})", RegexOption.IGNORE_CASE)
+        private val SERVER_PORT_RX = Regex("server_port=(\\d+)", RegexOption.IGNORE_CASE)
     }
 }

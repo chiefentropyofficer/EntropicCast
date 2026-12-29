@@ -4,7 +4,6 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
-import android.os.Build
 import android.os.Bundle
 import com.entropic.cast.model.EncoderCandidate
 
@@ -31,17 +30,8 @@ object CodecToolbox {
             val caps = runCatching { info.getCapabilitiesForType(matchedMime) }.getOrNull() ?: continue
             val vCaps = caps.videoCapabilities ?: continue
 
-            val nameLower = info.name.lowercase()
-            val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                info.isHardwareAccelerated
-            } else {
-                !nameLower.startsWith("omx.google.") && !nameLower.startsWith("c2.android.")
-            }
-            val isVendor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                info.isVendor
-            } else {
-                isHw
-            }
+            val isHw = info.isHardwareAccelerated
+            val isVendor = info.isVendor
             val isLowLat = runCatching {
                 caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
             }.getOrDefault(false)
@@ -84,9 +74,7 @@ object CodecToolbox {
         setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
         setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
-        }
+        setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
     }
 
     fun applyLiveBitrate(codec: MediaCodec, targetBitrateBps: Int, requestIdr: Boolean = false) {

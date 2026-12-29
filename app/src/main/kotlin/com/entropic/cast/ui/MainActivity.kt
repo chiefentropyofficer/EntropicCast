@@ -1,6 +1,7 @@
 package com.entropic.cast.ui
 
 import android.app.Activity
+import android.app.Dialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -49,6 +50,9 @@ import java.util.Locale
 class MainActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var destroyed = false
+    private var activeDialog: Dialog? = null
+    private var connectingWifi = false
 
     private lateinit var consoleLog: ConsoleLogController
     private lateinit var wifiManager: WifiTargetManager
@@ -59,6 +63,7 @@ class MainActivity : Activity() {
     private lateinit var rtspClient: AirPlayRtspClient
     private lateinit var airPlayStreamer: AirPlayUdpStreamer
     private lateinit var sinkServer: LoopbackSinkServer
+    private lateinit var audit: com.entropic.cast.diag.AuditRunner
 
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
@@ -89,20 +94,36 @@ class MainActivity : Activity() {
     private class CastButton(val view: TextView, val label: String, val accent: Int)
     private val castButtons = HashMap<CastStreamHandler.Mode, CastButton>()
 
+    private fun uiAlive(): Boolean = !destroyed && !isDestroyed && !isFinishing
+
+    private fun postUi(block: () -> Unit) {
+        mainHandler.post { if (uiAlive()) block() }
+    }
+
+    private fun showTrackedDialog(dialog: Dialog) {
+        activeDialog?.let { runCatching { if (it.isShowing) it.dismiss() } }
+        activeDialog = dialog
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        destroyed = false
         com.entropic.cast.log.SessionTimeline.init(this)
-        consoleLog = ConsoleLogController(this, mainHandler)
+        consoleLog = ConsoleLogController(this, mainHandler, isAlive = { uiAlive() })
         wifiManager = WifiTargetManager(this)
-        castHandler = CastStreamHandler { entry -> mainHandler.post { appendLog(entry) } }
-        testStreamServer = TestStreamServer(this) { entry -> mainHandler.post { appendLog(entry) } }
-        audit = com.entropic.cast.diag.AuditRunner(testStreamServer, { e -> mainHandler.post { appendLog(e) } }, { t ->
-            autoAppendToMasterLog("AUDIT", t)
-            castHandler.stopMode(CastStreamHandler.Mode.AUDIT, "audit finished")
-        })
-        rtspClient = AirPlayRtspClient { entry -> mainHandler.post { appendLog(entry) } }
+        castHandler = CastStreamHandler { entry -> postUi { appendLog(entry) } }
+        testStreamServer = TestStreamServer(this) { entry -> postUi { appendLog(entry) } }
+        audit = com.entropic.cast.diag.AuditRunner(
+            testStreamServer,
+            { e -> postUi { appendLog(e) } },
+            { t ->
+                autoAppendToMasterLog("AUDIT", t)
+                castHandler.stopMode(CastStreamHandler.Mode.AUDIT, "audit finished")
+            }
+        )
+        rtspClient = AirPlayRtspClient { entry -> postUi { appendLog(entry) } }
         airPlayStreamer = AirPlayUdpStreamer(this) { entry ->
-            mainHandler.post {
+            postUi {
                 appendLog(entry)
                 if (entry.tag == "AIRPLAY_UDP_STATS") autoAppendToMasterLog("AIRPLAY_UDP_STATS", entry.message)
             }
@@ -110,18 +131,18 @@ class MainActivity : Activity() {
         castLauncher = CastLauncher(
             castHandler, rtspClient, airPlayStreamer, testStreamServer, audit,
             onMasterLog = { tag, msg -> autoAppendToMasterLog(tag, msg) },
-            onProbeLog = { entry -> mainHandler.post { appendLog(entry) } }
+            onProbeLog = { entry -> postUi { appendLog(entry) } }
         )
         probeEngine = CastProbeEngine(
             wifiManager = wifiManager.wifiManager,
-            onLog = { entry -> mainHandler.post { appendLog(entry) } },
-            onVectorUpdate = { v -> mainHandler.post { updateVectorUi(v) } }
+            onLog = { entry -> postUi { appendLog(entry) } },
+            onVectorUpdate = { v -> postUi { updateVectorUi(v) } }
         )
-        sinkServer = LoopbackSinkServer(this) { entry -> mainHandler.post { appendLog(entry) } }
+        sinkServer = LoopbackSinkServer(this) { entry -> postUi { appendLog(entry) } }
 
         activeTab = if (intent?.action == ACTION_OPEN_PICKER) CastNavSlot.TARGETS else CastNavSlot.CAST
         setContentView(buildRootLayout())
-        castHandler.onActiveModeChanged = { mainHandler.post { refreshCastButtons() } }
+        castHandler.onActiveModeChanged = { postUi { refreshCastButtons() } }
         selectTab(activeTab)
         refreshCastButtons()
         refreshSinkButton()
@@ -131,8 +152,6 @@ class MainActivity : Activity() {
         if (!wifiManager.hasAllScanPermissions()) requestPermissions(wifiManager.requiredPermissions(), REQ_WIFI_PERM)
         else runWifiScan()
     }
-
-    private lateinit var audit: com.entropic.cast.diag.AuditRunner
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
@@ -148,12 +167,20 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        activeDialog?.let { runCatching { if (it.isShowing) it.dismiss() } }
+        activeDialog = null
+        castHandler.onActiveModeChanged = null
+        consoleLog.clear()
+        mainHandler.removeCallbacksAndMessages(null)
         castHandler.stopAll("app closing")
-        sinkServer.stopReceiver()
+        sinkServer.shutdown()
         wifiManager.unregisterScanReceiver()
-        probeEngine.stopAll()
+        probeEngine.shutdown()
+        airPlayStreamer.shutdown()
+        testStreamServer.shutdown()
         wifiManager.releaseBoundNetwork()
-        autoAppendToMasterLog("SESSION_END", "App closed cleanly.")
+        autoAppendToMasterLog("SESSION_END", "App closed cleanly.", badge = null)
         super.onDestroy()
     }
 
@@ -192,7 +219,8 @@ class MainActivity : Activity() {
         shell.addView(navBarHost)
         shell.setOnApplyWindowInsetsListener { v, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val ime = insets.getInsets(WindowInsets.Type.ime())
+            v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
             insets
         }
         return shell
@@ -304,24 +332,26 @@ class MainActivity : Activity() {
         col.addView(
             makeActionButton("Handshake", DatumTokens.PLATE, DatumTokens.INK) {
                 refreshActiveLink()
-                HandshakeConsoleDialog.show(this, hostInput.text.toString().trim())
+                showTrackedDialog(HandshakeConsoleDialog.show(this, hostInput.text.toString().trim()))
             },
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(14) }
         )
 
-        // Live Sink toggle (updates label & color immediately on tap)
+        // Live Sink toggle (updates label & color on actual socket bind/stop)
         col.addView(makeSectionLabel("Loopback receiver"))
         sinkToggleBtn = makeActionButton("Sink: off", DatumTokens.PLATE, DatumTokens.INK_SECONDARY) {
             if (sinkServer.isRunning()) {
                 sinkServer.stopReceiver()
                 appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "SINK", "Receiver mode disabled"))
+                refreshSinkButton()
             } else {
-                sinkServer.startReceiver(null, 5004)
-                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "SINK", "Receiver mode enabled on UDP 5004"))
+                sinkServer.startReceiver(null, 5004) {
+                    postUi { refreshSinkButton() }
+                }
+                refreshSinkButton()
             }
-            refreshSinkButton()
         }
         col.addView(sinkToggleBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -349,7 +379,11 @@ class MainActivity : Activity() {
                 markersContent.visibility = if (markersExpanded) View.VISIBLE else View.GONE
                 arrowTv.text = if (markersExpanded) "▾" else "▸"
                 background = if (markersExpanded) {
-                    DatumDrawables.selectionRow(this@MainActivity, DatumTokens.GROUND)
+                    DatumDrawables.selectionRow(
+                        context = this@MainActivity,
+                        bgColor = DatumTokens.GROUND,
+                        topRuleColor = DatumTokens.RULE
+                    )
                 } else {
                     DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.PLATE, top = true, bottom = true)
                 }
@@ -723,14 +757,20 @@ class MainActivity : Activity() {
 
     private fun onCastButtonClicked(mode: CastStreamHandler.Mode) {
         refreshActiveLink()
-        if (castHandler.isRunning(mode)) {
+        if (castHandler.isRunning(mode) || castHandler.pendingMode() == mode) {
             com.entropic.cast.log.SessionTimeline.setButton("${mode.label}:STOP")
             castHandler.stopMode(mode, "${mode.label} manual stop")
             Toast.makeText(this, "Stopping ${mode.label}...", Toast.LENGTH_SHORT).show()
             return
         }
+        val host = hostInput.text.toString().trim()
         com.entropic.cast.log.SessionTimeline.setButton(mode.label)
         if (mode == CastStreamHandler.Mode.AIRPLAY) {
+            if (host.isEmpty() || host == "0.0.0.0" || host == "255.255.255.255" || host.any { it.isWhitespace() }) {
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.FAIL, "AIRPLAY", "Invalid target IP '$host' — bind or enter the display IP first"))
+                Toast.makeText(this, "Enter or bind target IP first", Toast.LENGTH_SHORT).show()
+                return
+            }
             val mpMgr = getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
             if (mpMgr == null) {
                 Toast.makeText(this, "MediaProjection unavailable", Toast.LENGTH_SHORT).show()
@@ -741,29 +781,39 @@ class MainActivity : Activity() {
             startActivityForResult(mpMgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
             return
         }
-        val accepted = castLauncher.startCast(mode, hostInput.text.toString().trim(), linkInfoText.text.toString())
+        val accepted = castLauncher.startCast(mode, host, linkInfoText.text.toString())
         Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start already pending", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshCastButtons() {
-        val anyRunning = castHandler.isBusy()
+        val active = castHandler.activeMode()
+        val pending = castHandler.pendingMode()
+        val anyRunning = active != null || pending != null
         topStopAllBtn.visibility = if (anyRunning) View.VISIBLE else View.GONE
         for ((mode, cb) in castButtons) {
-            if (castHandler.isRunning(mode)) {
-                cb.view.text = "${cb.label}: stop"
-                cb.view.setTextColor(DatumTokens.INK)
-                cb.view.background = DatumDrawables.flatPlate(this, DatumTokens.STOP, DatumTokens.STOP, DatumTokens.RADIUS_WELL_DP)
-            } else {
-                cb.view.text = cb.label
-                cb.view.setTextColor(cb.accent)
-                cb.view.background = DatumDrawables.flatPlate(this, DatumTokens.PLATE, cb.accent, DatumTokens.RADIUS_WELL_DP)
+            when {
+                active == mode -> {
+                    cb.view.text = "${cb.label}: stop"
+                    cb.view.setTextColor(DatumTokens.INK)
+                    cb.view.background = DatumDrawables.flatPlate(this, DatumTokens.STOP, DatumTokens.STOP, DatumTokens.RADIUS_WELL_DP)
+                }
+                pending == mode -> {
+                    cb.view.text = "${cb.label}: cancel"
+                    cb.view.setTextColor(DatumTokens.CAUTION)
+                    cb.view.background = DatumDrawables.flatPlate(this, DatumTokens.WELL, DatumTokens.CAUTION, DatumTokens.RADIUS_WELL_DP)
+                }
+                else -> {
+                    cb.view.text = cb.label
+                    cb.view.setTextColor(cb.accent)
+                    cb.view.background = DatumDrawables.flatPlate(this, DatumTokens.PLATE, cb.accent, DatumTokens.RADIUS_WELL_DP)
+                }
             }
         }
     }
 
     private fun refreshSinkButton() {
         val on = sinkServer.isRunning()
-        sinkToggleBtn.text = if (on) "Sink: on (UDP 5004)" else "Sink: off"
+        sinkToggleBtn.text = if (on) "Sink: on (UDP 5004, monitor)" else "Sink: off"
         sinkToggleBtn.setTextColor(if (on) DatumTokens.PROVEN else DatumTokens.INK_SECONDARY)
         sinkToggleBtn.background = DatumDrawables.flatPlate(
             this,
@@ -793,7 +843,7 @@ class MainActivity : Activity() {
     private fun runWifiScan() {
         wifiStatusText.text = "Scanning..."
         wifiManager.startScan { found, note ->
-            mainHandler.post {
+            postUi {
                 targets = found
                 wifiStatusText.text = note
                 appendLog(ProbeLogEntry(System.currentTimeMillis(), if (note.startsWith("BLOCKED")) ProbeLevel.FAIL else ProbeLevel.INFO, "WIFI", note))
@@ -810,11 +860,11 @@ class MainActivity : Activity() {
 
     private fun renderWifiTargets() {
         wifiListContainer.removeAllViews()
-        val q = wifiQuery.trim().lowercase(Locale.getDefault())
+        val q = wifiQuery.trim().lowercase(Locale.ROOT)
         val shown = if (q.isEmpty()) targets else targets.filter {
-            it.ssid.lowercase(Locale.getDefault()).contains(q) ||
-                it.securityLabel.lowercase(Locale.getDefault()).contains(q) ||
-                it.bandLabel.lowercase(Locale.getDefault()).contains(q)
+            it.ssid.lowercase(Locale.ROOT).contains(q) ||
+                it.securityLabel.lowercase(Locale.ROOT).contains(q) ||
+                it.bandLabel.lowercase(Locale.ROOT).contains(q)
         }
         if (shown.isEmpty()) {
             wifiListContainer.addView(TextView(this).apply {
@@ -829,14 +879,16 @@ class MainActivity : Activity() {
         for (t in shown) {
             wifiListContainer.addView(WifiTargetRowView.build(this, t) {
                 if (t.requiresPassword) {
-                    WifiTargetRowView.showPasswordDialog(
-                        this, t, wifiManager.savedPasswordFor(t.ssid),
-                        onConnect = { pw -> connectToTarget(t, pw) },
-                        onForget = {
-                            wifiManager.forgetPasswordFor(t.ssid)
-                            targets = wifiManager.readCachedTargets()
-                            renderWifiTargets()
-                        }
+                    showTrackedDialog(
+                        WifiTargetRowView.showPasswordDialog(
+                            this, t, wifiManager.savedPasswordFor(t.ssid),
+                            onConnect = { pw -> connectToTarget(t, pw) },
+                            onForget = {
+                                wifiManager.forgetPasswordFor(t.ssid)
+                                targets = wifiManager.readCachedTargets()
+                                renderWifiTargets()
+                            }
+                        )
                     )
                 } else connectToTarget(t, null)
             })
@@ -844,9 +896,15 @@ class MainActivity : Activity() {
     }
 
     private fun connectToTarget(t: WifiTarget, pw: String?) {
+        if (connectingWifi) {
+            Toast.makeText(this, "Wi-Fi binding already in progress", Toast.LENGTH_SHORT).show()
+            return
+        }
+        connectingWifi = true
         appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "LINK", "Binding without internet to ${t.ssid}..."))
         wifiManager.connectAndBindWithoutInternet(t.ssid, pw) { ok, msg, gw ->
-            mainHandler.post {
+            postUi {
+                connectingWifi = false
                 appendLog(ProbeLogEntry(System.currentTimeMillis(), if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "LINK", msg))
                 if (ok && !gw.isNullOrBlank()) hostInput.setText(gw)
                 refreshActiveLink()
@@ -862,8 +920,8 @@ class MainActivity : Activity() {
         statusLabel.text = v.lastReason
     }
 
-    private fun autoAppendToMasterLog(tag: String, content: String) {
-        consoleLog.appendToMasterLog(tag, content, masterLogBadge)
+    private fun autoAppendToMasterLog(tag: String, content: String, badge: TextView? = masterLogBadge) {
+        consoleLog.appendToMasterLog(tag, content, badge)
     }
 
     private fun getFullLogText(): String =

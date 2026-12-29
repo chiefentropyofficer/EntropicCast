@@ -9,6 +9,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.Window
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -117,7 +118,7 @@ object WifiTargetRowView {
         savedPassword: String?,
         onConnect: (password: String) -> Unit,
         onForget: () -> Unit
-    ) {
+    ): Dialog {
         val dialog = Dialog(context)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
 
@@ -257,13 +258,15 @@ object WifiTargetRowView {
         dialog.setContentView(sheet)
         DatumAnchors.anchorDialogBelowSpine(dialog, context, wrapHeight = true, bottomAnchored = true)
         dialog.window?.apply {
-            @Suppress("DEPRECATION")
-            setSoftInputMode(
-                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
-                    WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
-            )
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
+            decorView.setOnApplyWindowInsetsListener { v, insets ->
+                val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+                v.setPadding(0, 0, 0, imeBottom)
+                insets
+            }
         }
         dialog.show()
         pwInput.requestFocus()
+        return dialog
     }
 }
