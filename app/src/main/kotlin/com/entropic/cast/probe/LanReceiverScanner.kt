@@ -216,6 +216,8 @@ class LanReceiverScanner(
             val started = runCatching {
                 nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)
                 true
+            }.onFailure { err ->
+                log(ProbeLevel.WARN, "LAN_SCAN", "NSD discoverServices($type) threw: ${err.message}")
             }.getOrDefault(false)
             if (started) listeners += listener
         }

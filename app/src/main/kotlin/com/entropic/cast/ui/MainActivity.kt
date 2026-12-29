@@ -98,10 +98,12 @@ class MainActivity : Activity() {
     private var activeTab: CastNavSlot = CastNavSlot.CAST
     private var markersExpanded: Boolean = false
     private var phaseAExpanded: Boolean = false
-    private var conduitExpanded: Boolean = false
+    private var conduitExpanded: Boolean = true
     private var wifiQuery: String = ""
     private var targets: List<WifiTarget> = emptyList()
     private var lanReceivers: List<LanReceiver> = emptyList()
+    private var lastLanHost: String = ""
+    private var lastLanPorts: Set<Int> = emptySet()
     private var pendingConduitCast: Boolean = false
 
     private class CastButton(val view: TextView, val label: String, val accent: Int)
@@ -354,7 +356,7 @@ class MainActivity : Activity() {
         }
         col.addView(hostInput)
 
-        col.addView(makeSectionLabel("Protocols"))
+        col.addView(makeSectionLabel("Manual lanes (uses probed URL)"))
         col.addView(makeActionRow(
             buildCastButton(CastStreamHandler.Mode.AIRPLAY, "AirPlay", DatumTokens.SIGNAL),
             buildCastButton(CastStreamHandler.Mode.HLS, "HLS cast", DatumTokens.CAUTION)
@@ -889,9 +891,14 @@ class MainActivity : Activity() {
             },
             makeActionButton("Probe", DatumTokens.PLATE, DatumTokens.INK) {
                 refreshActiveLink()
+                wifiManager.bindToActiveWifiForLan()
+                if (wifiManager.isVpnActive()) {
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "LINK", "VPN active — exclude EntropicCast from VPN apps (DNS/firewall bypass alone still tunnels LAN/multicast)"))
+                }
                 val h = hostInput.text.toString().trim()
+                val extra = if (h.isNotBlank() && h == lastLanHost) lastLanPorts else emptySet()
                 updateConduitUi(conduit.clearCurrentTarget(h))
-                probeEngine.runFullProbe(h, forceRestart = true)
+                probeEngine.runFullProbe(h, extraPorts = extra, forceRestart = true)
             }
         ))
 
@@ -970,6 +977,7 @@ class MainActivity : Activity() {
 
     private fun onCastButtonClicked(mode: CastStreamHandler.Mode) {
         refreshActiveLink()
+        wifiManager.bindToActiveWifiForLan()
         if (castHandler.isRunning(mode) || castHandler.pendingMode() == mode) {
             com.entropic.cast.log.SessionTimeline.setButton("${mode.label}:STOP")
             castHandler.stopMode(mode, "${mode.label} manual stop")
@@ -978,10 +986,17 @@ class MainActivity : Activity() {
         }
         val host = hostInput.text.toString().trim()
         com.entropic.cast.log.SessionTimeline.setButton(mode.label)
+        val probedVec = conduit.currentVector()?.takeIf { it.targetHost == host }
         if (mode == CastStreamHandler.Mode.AIRPLAY) {
             if (host.isEmpty() || host == "0.0.0.0" || host == "255.255.255.255" || host.any { it.isWhitespace() }) {
                 appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.FAIL, "AIRPLAY", "Invalid target IP '$host' — bind or enter the display IP first"))
                 Toast.makeText(this, "Enter or bind target IP first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (probedVec != null && 7000 !in probedVec.openPorts) {
+                val hint = if (probedVec.avTransportControlUrl.isNotBlank()) "use Conduit Auto-cast or MPEG-TS (DLNA)" else "classic AirPlay 7000 not open on $host"
+                appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "AIRPLAY", "Skipped AirPlay on $host — $hint"))
+                Toast.makeText(this, "No AirPlay 7000 on $host — $hint", Toast.LENGTH_LONG).show()
                 return
             }
             val mpMgr = getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
@@ -996,7 +1011,12 @@ class MainActivity : Activity() {
         }
         activeConduitFp = null
         activeConduitKey = null
-        val accepted = castLauncher.startCast(mode, host, linkInfoText.text.toString())
+        val dlnaUrl = if (mode == CastStreamHandler.Mode.HLS || mode == CastStreamHandler.Mode.MPEGTS) {
+            probedVec?.avTransportControlUrl?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        val accepted = castLauncher.startCast(mode, host, linkInfoText.text.toString(), dlnaControlUrl = dlnaUrl)
         Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start refused or already pending", Toast.LENGTH_SHORT).show()
     }
 
@@ -1060,7 +1080,19 @@ class MainActivity : Activity() {
     }
 
     private fun runWifiScan() {
-        wifiStatusText.text = "Scanning Wi-Fi + LAN receivers..."
+        val lanBound = wifiManager.bindToActiveWifiForLan()
+        val link = wifiManager.inspectActiveWifiLink()
+        val vpn = wifiManager.isVpnActive()
+        val vpnNote = if (vpn) " [VPN ACTIVE — exclude EntropicCast from VPN apps if LAN is blocked]" else ""
+        appendLog(
+            ProbeLogEntry(
+                System.currentTimeMillis(),
+                if (vpn) ProbeLevel.WARN else ProbeLevel.INFO,
+                "LINK",
+                "Scan link: ssid=${link.ssid.ifBlank { "?" }} ip=${link.phoneIp.ifBlank { "?" }} gw=${link.gatewayIp.ifBlank { "?" }} lanBind=$lanBound$vpnNote"
+            )
+        )
+        wifiStatusText.text = if (vpn) "Scanning (VPN active — LAN may be blocked)..." else "Scanning Wi-Fi + LAN receivers..."
         lanScanner.scan { foundLan, lanNote ->
             postUi {
                 if (lanNote != "LAN scan already running") {
@@ -1111,6 +1143,9 @@ class MainActivity : Activity() {
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.PLATE, bottom = true)
                 setOnClickListener {
+                    wifiManager.bindToActiveWifiForLan()
+                    lastLanHost = rx.hostIp
+                    lastLanPorts = rx.ports
                     hostInput.setText(rx.hostIp)
                     updateConduitUi(conduit.clearCurrentTarget("${rx.name} (${rx.hostIp})"))
                     selectTab(CastNavSlot.CAST)
@@ -1220,6 +1255,7 @@ class MainActivity : Activity() {
     }
 
     private fun launchConduitCandidate() {
+        wifiManager.bindToActiveWifiForLan()
         val (cand, box) = conduit.currentCandidate() ?: run {
             Toast.makeText(this, "Probe a target first to solve adapters", Toast.LENGTH_SHORT).show()
             return

@@ -68,11 +68,12 @@ class CastLauncher(
         mode: CastStreamHandler.Mode,
         host: String,
         linkInfo: String = "",
-        capture: ScreenCapturePermission? = null
+        capture: ScreenCapturePermission? = null,
+        dlnaControlUrl: String? = null
     ): Boolean = when (mode) {
         CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host, capture)
-        CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS)
-        CastStreamHandler.Mode.MPEGTS -> startDlna(host, MuxProfile.MPEG_TS.modeKey, CastStreamHandler.Mode.MPEGTS)
+        CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS, dlnaControlUrl)
+        CastStreamHandler.Mode.MPEGTS -> startDlna(host, MuxProfile.MPEG_TS.modeKey, CastStreamHandler.Mode.MPEGTS, dlnaControlUrl)
         CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo)
     }
 

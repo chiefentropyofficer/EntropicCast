@@ -125,15 +125,55 @@ class WifiTargetManager(private val context: Context) {
         boundNetwork?.let { return it }
         connectivityManager.activeNetwork?.let { active ->
             val caps = connectivityManager.getNetworkCapabilities(active)
-            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return active
+            if (caps != null &&
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            ) {
+                return active
+            }
         }
         @Suppress("DEPRECATION")
         val all = runCatching { connectivityManager.allNetworks }.getOrDefault(emptyArray())
         for (net in all) {
             val caps = connectivityManager.getNetworkCapabilities(net) ?: continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return net
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            ) {
+                return net
+            }
         }
         return null
+    }
+
+    fun isVpnActive(): Boolean {
+        connectivityManager.activeNetwork?.let { active ->
+            val caps = connectivityManager.getNetworkCapabilities(active)
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true
+        }
+        @Suppress("DEPRECATION")
+        val all = runCatching { connectivityManager.allNetworks }.getOrDefault(emptyArray())
+        return all.any { net ->
+            connectivityManager.getNetworkCapabilities(net)
+                ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    }
+
+    /**
+     * Binds process sockets to the active non-VPN Wi-Fi network so LAN probes/casts
+     * stay on wlan0 instead of leaking onto cellular/CGNAT (100.64.0.0/10) or a
+     * non-lockdown VPN tunnel. Does not interfere with SoftAP specifier binds.
+     */
+    fun bindToActiveWifiForLan(): Boolean {
+        if (boundNetwork != null) return true
+        val wifi = findActiveWifiNetwork()
+        if (wifi == null) {
+            runCatching { connectivityManager.bindProcessToNetwork(null) }
+            return false
+        }
+        return runCatching {
+            connectivityManager.bindProcessToNetwork(wifi)
+            true
+        }.getOrDefault(false)
     }
 
     @SuppressLint("MissingPermission")

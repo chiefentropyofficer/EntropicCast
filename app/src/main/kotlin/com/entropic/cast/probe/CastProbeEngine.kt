@@ -113,6 +113,7 @@ class CastProbeEngine(
                     val portResults = LinkedHashMap<Int, PortProbeResult>()
                     var airPlayFacts = AirPlayProbeFacts()
                     var port7100DirectXmlOk = false
+                    var proxyIntercepted = false
                     if (host.isNotBlank()) {
                         log(ProbeLevel.STEP, "SCAN", "Sweeping ${sweepList.size} casting/control ports on $host ...")
                         val futures: List<Pair<Int, Future<Boolean>>> = sweepList.map { p ->
@@ -149,21 +150,27 @@ class CastProbeEngine(
                                 if (probeGen.get() != myGen) return@submit
                             }
                             val probedHttp = portResults.values.filter { it.label == "HTTP" }
-                            if (probedHttp.size >= 15 && probedHttp.all { it.verdict == PortVerdict.CLOSED_OR_REFUSED }) {
+                            val resetCount = probedHttp.count { it.verdict == PortVerdict.CLOSED_OR_REFUSED }
+                            val deadCount = probedHttp.count {
+                                it.verdict == PortVerdict.CLOSED_OR_REFUSED || it.verdict == PortVerdict.TIMEOUT
+                            }
+                            proxyIntercepted = probedHttp.size >= 15 && deadCount == probedHttp.size && resetCount > 0
+                            if (proxyIntercepted) {
                                 log(
                                     ProbeLevel.WARN,
                                     "SCAN",
-                                    "All ${probedHttp.size} HTTP-probed open ports reset on GET — local VPN/firewall proxy may be intercepting probes"
+                                    "All ${probedHttp.size} HTTP-probed open ports failed on GET (reset=$resetCount, timeout=${deadCount - resetCount}) — local VPN/firewall proxy is likely intercepting LAN probes"
                                 )
-                            }
-                            if (7000 in openPorts && portResults[7000]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
-                                airPlayFacts = probeAirPlayReadOnly(host)
-                                if (probeGen.get() != myGen) return@submit
-                            }
-                            if (7100 in openPorts && portResults[7100]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
-                                val xml7100 = probeHttpRaw(host, 7100, "/stream.xml")
-                                if (probeGen.get() != myGen) return@submit
-                                port7100DirectXmlOk = xml7100.summary.contains("200 OK", ignoreCase = true)
+                            } else {
+                                if (7000 in openPorts && portResults[7000]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
+                                    airPlayFacts = probeAirPlayReadOnly(host)
+                                    if (probeGen.get() != myGen) return@submit
+                                }
+                                if (7100 in openPorts && portResults[7100]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
+                                    val xml7100 = probeHttpRaw(host, 7100, "/stream.xml")
+                                    if (probeGen.get() != myGen) return@submit
+                                    port7100DirectXmlOk = xml7100.summary.contains("200 OK", ignoreCase = true)
+                                }
                             }
                         }
                     } else {
@@ -171,7 +178,11 @@ class CastProbeEngine(
                     }
 
                     if (probeGen.get() != myGen) return@submit
-                    val verifiedOpenPorts = openPorts.filter { portResults[it]?.verdict != PortVerdict.CLOSED_OR_REFUSED }
+                    val verifiedOpenPorts = if (proxyIntercepted) {
+                        emptyList()
+                    } else {
+                        openPorts.filter { portResults[it]?.verdict != PortVerdict.CLOSED_OR_REFUSED }
+                    }
                     val summary = "Open=${verifiedOpenPorts.size} ports | SSDP=${targetLocs.size}/${allLocs.size} loc(s) | mDNS=${targetMdns.size}/${mdns.size}"
                     val updated = vectorRef.updateAndGet {
                         it.copy(
