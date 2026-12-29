@@ -1,6 +1,7 @@
 package com.entropic.cast.conduit
 
 import com.entropic.cast.conduit.packs.AirPlayClassicPack
+import com.entropic.cast.conduit.packs.BrowserMsePack
 import com.entropic.cast.conduit.packs.DlnaFloorPack
 import com.entropic.cast.conduit.packs.UniversalLinkPack
 import com.entropic.cast.stream.AirPlayVideoProfile
@@ -41,6 +42,7 @@ object CastRecipeRegistry {
     private val packs: List<ReceiverPack> = listOf(
         UniversalLinkPack,
         AirPlayClassicPack,
+        BrowserMsePack,
         DlnaFloorPack
     )
 
@@ -155,6 +157,7 @@ data class CompiledCastAdapter(
         val talkId = recipes[CastSlot.TALK]?.id.orEmpty()
         return when {
             laneKey() == "airplay" -> "airplay_classic"
+            laneKey() == "tizen_mse" -> "tizen_browser_mse"
             packId == "PACK_MPEGTS_LIVE_ENDLESS" -> "dlna_ts_live"
             packId == "PACK_MPEGTS_SIZED_1H" -> "dlna_ts_sized"
             packId == "PACK_HLS_FAST_1S" -> "dlna_hls_fast"
@@ -171,6 +174,7 @@ data class CompiledCastAdapter(
                 val ts = compiledParams["tsMode"]?.takeIf { it != "bootUs" }?.let { " ($it)" }.orEmpty()
                 "AirPlay Mirror · $vid$ts"
             }
+            "tizen_browser_mse" -> "Tizen Browser Mirror (Low-Lat MSE)"
             "dlna_ts_live" -> "DLNA Live MPEG-TS (Endless)"
             "dlna_ts_sized" -> "DLNA Sized MPEG-TS (Legacy 1h)"
             "dlna_hls_fast" -> "DLNA Live HLS (Fast 1s)"

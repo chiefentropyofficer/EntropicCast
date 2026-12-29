@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Surface
@@ -32,7 +33,8 @@ import java.util.concurrent.atomic.AtomicLong
  * Parameterized Live HLS segment producer supporting BOTH:
  *  - Real live screen capture via [ScreenCaptureHub] (VirtualDisplay -> GPU pacer -> MediaCodec Surface),
  *  - Test-pattern canvas mode (when CaptureSource.TEST_PATTERN or no live capture hub).
- * Honors PackPlan segment duration (1s fast vs 2s cushioned) and start cushion (2 vs 4-6 segments).
+ * Honors PackPlan segment duration (1s fast vs 2s cushioned), start cushion (2 vs 4 segments),
+ * and playlist window size (3 segs for modern TVs, 6 segs = 12s for legacy 5s-polling Android 4.x).
  */
 class HlsStreamProducer(
     private val executor: ExecutorService,
@@ -46,6 +48,7 @@ class HlsStreamProducer(
     @Volatile private var hlsSeq = 0
     @Volatile private var activeSegmentSec = 2
     @Volatile private var activeStartSegments = 2
+    @Volatile private var activeWindowSize = 3
     private val hlsSegments = ConcurrentHashMap<Int, ByteArray>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
@@ -68,12 +71,14 @@ class HlsStreamProducer(
         videoPlan: VideoPlan? = null,
         segmentDurationSec: Int = 2,
         startSegments: Int = 2,
+        windowSize: Int = 3,
         captureHub: ScreenCaptureHub? = null
     ) {
         synchronized(startLock) {
             if (!hlsActive.get()) {
                 activeSegmentSec = segmentDurationSec.coerceIn(1, 4)
                 activeStartSegments = startSegments.coerceIn(1, 6)
+                activeWindowSize = windowSize.coerceIn(3, 8)
                 hlsSeq = 0
                 hlsSegments.clear()
                 val myGen = sessionGen.incrementAndGet()
@@ -110,7 +115,7 @@ class HlsStreamProducer(
             log(ProbeLevel.INFO, "HLS", "Live-start: $cur/$minStart segment(s) ready - playlist withheld, receiver retries")
             return
         }
-        val windowSize = 3
+        val windowSize = activeWindowSize.coerceIn(3, 8)
         val startSeq = (cur - windowSize + 1).coerceAtLeast(1)
         val segSec = activeSegmentSec.coerceIn(1, 4)
         val targetDur = segSec + 1
@@ -132,11 +137,11 @@ class HlsStreamProducer(
             "Pragma: no-cache\r\n" +
             "Expires: 0\r\n" +
             "Connection: close\r\n\r\n"
-        SessionTimeline.tx("HTTP_RESP", "playlist startSeq=$startSeq cur=$cur segSec=$segSec headers=[$header]", connId)
+        SessionTimeline.tx("HTTP_RESP", "playlist startSeq=$startSeq cur=$cur win=$windowSize segSec=$segSec headers=[$header]", connId)
         out.write(header.toByteArray(Charsets.US_ASCII))
         if (!isHeadOnly) out.write(bytes)
         out.flush()
-        log(ProbeLevel.OK, "HLS", "Served live.m3u8 (startSeq=$startSeq, cur=$cur, ${segSec}s segs)")
+        log(ProbeLevel.OK, "HLS", "Served live.m3u8 (startSeq=$startSeq, cur=$cur, win=$windowSize, ${segSec}s segs)")
     }
 
     fun serveSegment(path: String, out: OutputStream, isHeadOnly: Boolean, connId: Int = 0) {
@@ -233,6 +238,11 @@ class HlsStreamProducer(
                     val wantScreen = (videoPlan == null || videoPlan.captureSource == CaptureSource.LIVE_SCREEN) &&
                         captureHub?.isActive() == true
                     val framesPerSegment = fps * segmentDurationSec
+                    val defaultLevel = if (width > 1280 || height > 720) {
+                        MediaCodecInfo.CodecProfileLevel.AVCLevel41
+                    } else {
+                        MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                    }
 
                     fun buildFormat(lowLatencyExtras: Boolean): MediaFormat =
                         MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -248,12 +258,16 @@ class HlsStreamProducer(
                                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                                 setInteger(
                                     MediaFormat.KEY_PROFILE,
-                                    videoPlan?.avcProfile ?: MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+                                    videoPlan?.avcProfile ?: MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
                                 )
                                 setInteger(
                                     MediaFormat.KEY_LEVEL,
-                                    videoPlan?.avcLevel ?: MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                                    videoPlan?.avcLevel ?: defaultLevel
                                 )
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, 26)
+                                    setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, 28)
+                                }
                             } else {
                                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                                 videoPlan?.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }

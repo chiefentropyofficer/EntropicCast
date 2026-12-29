@@ -174,16 +174,12 @@ class ScreenCaptureHub(private val context: Context) {
         val h = height.coerceAtLeast(240)
         val vd: VirtualDisplay
         val pacer: EglSurfacePacer?
+        val dpi: Int
         synchronized(lock) {
             vd = virtualDisplay ?: return false
             if (projection == null) return false
             pacer = eglPacer
-            val dpi = activeDpi.coerceAtLeast(160)
-            if (w != activeWidth || h != activeHeight) {
-                runCatching { vd.resize(w, h, dpi) }
-                activeWidth = w
-                activeHeight = h
-            }
+            dpi = activeDpi.coerceAtLeast(160)
             // Ensure VirtualDisplay feeds the pacer's OES surface if we previously fell back to direct
             if (pacer != null && currentUsedDirectFallback) {
                 pacer.inputSurface?.takeIf { it.isValid }?.let { runCatching { vd.surface = it } }
@@ -192,6 +188,7 @@ class ScreenCaptureHub(private val context: Context) {
         }
 
         if (pacer != null) {
+            // Attach to pacer FIRST so SurfaceTexture.setDefaultBufferSize(w, h) takes effect before vd.resize()
             val attached = pacer.attachOutput(
                 surface = targetSurface,
                 width = w,
@@ -205,6 +202,11 @@ class ScreenCaptureHub(private val context: Context) {
                     if (projection == null || virtualDisplay == null) {
                         // Projection was revoked concurrently while attaching
                         return false
+                    }
+                    if (w != activeWidth || h != activeHeight) {
+                        runCatching { vd.resize(w, h, dpi) }
+                        activeWidth = w
+                        activeHeight = h
                     }
                     currentSurface = targetSurface
                     currentUsedDirectFallback = false
@@ -225,6 +227,11 @@ class ScreenCaptureHub(private val context: Context) {
             val liveVd = virtualDisplay ?: return@synchronized false
             if (projection == null) return@synchronized false
             runCatching {
+                if (w != activeWidth || h != activeHeight) {
+                    runCatching { liveVd.resize(w, h, dpi) }
+                    activeWidth = w
+                    activeHeight = h
+                }
                 liveVd.surface = targetSurface
                 currentSurface = targetSurface
                 currentUsedDirectFallback = true

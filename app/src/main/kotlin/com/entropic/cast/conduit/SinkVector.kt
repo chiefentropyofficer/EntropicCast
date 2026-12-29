@@ -34,11 +34,13 @@ enum class CastCapToken {
     TRUST_OPEN,
     TRUST_AIRPLAY_CLEAR,
     TRUST_DLNA_OPEN,
+    TRUST_TIZEN_REMOTE,
     TRUST_CAST_OPEN,
     TRUST_BLOCKED_DRM,
     RTSP_7000_READY,
     CLASSIC_7100_OPEN,
     UPNP_AVTRANSPORT_READY,
+    TIZEN_BROWSER_READY,
     ENC_VBR_READY,
     ENC_CBR_READY,
     ENC_HLS_CBR_READY,
@@ -47,10 +49,12 @@ enum class CastCapToken {
     ENC_540P,
     ENC_BASELINE,
     PACK_AVCC_READY,
+    PACK_FMP4_MSE_READY,
     PACK_TS_SIZED_READY,
     PACK_TS_LIVE_READY,
     PACK_HLS_READY,
     SEND_LIVE_MIRROR,
+    SEND_WS_LOW_LAT,
     SEND_HTTP_PULL,
     SEND_HTTP_LIVE,
     SUSTAIN_ACTIVE
@@ -222,10 +226,16 @@ data class SinkVector(
     val prefersEndlessLiveTs: Boolean
         get() = hasDlnaPort && !hasLegacyMicroStack
 
+    /** Samsung Tizen TVs exposing remote control REST (:8001) + WSS (:8002) can launch org.tizen.browser for low-latency MSE mirroring. */
+    val hasTizenRemote: Boolean
+        get() = tizenOs.contains("Tizen", ignoreCase = true) ||
+            (8001 in openPorts && 8002 in openPorts)
+
     val drmWallDetected: Boolean
         get() = !proxyIntercepted &&
             (!hasAirPlayPorts || airPlayRequiresFairPlay) &&
             !hasDlnaPort &&
+            !hasTizenRemote &&
             airPlayRequiresFairPlay
 
     fun compactSummary(): String = buildString {
@@ -239,6 +249,7 @@ data class SinkVector(
         if (castTls8009Open) append(" cast8009=true")
         if (msMice7250Open) append(" mice7250=true")
         if (tizenOs.isNotBlank()) append(" tizen=$tizenOs")
+        if (hasTizenRemote) append(" tizenRemote=true")
         if (airPlayRequiresFairPlay) append(" fairplay=true")
         if (proxyIntercepted) append(" vpnIntercept=true")
         append(" enc=${encoderName.ifBlank { "none" }}")

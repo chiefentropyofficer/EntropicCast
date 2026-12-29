@@ -5,6 +5,7 @@ import android.graphics.Paint
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.os.SystemClock
 import android.view.Surface
 import com.entropic.cast.capture.ScreenCaptureHub
@@ -27,7 +28,7 @@ import java.util.concurrent.atomic.AtomicReference
  *  - Real live screen capture via [ScreenCaptureHub] (VirtualDisplay -> MediaCodec Surface -> 90 kHz PTS),
  *  - Test-pattern canvas mode (when CaptureSource.TEST_PATTERN or no live capture hub).
  * Preserves MuxProfile.MPEG_TS (1,799,999,984 B Andowl Q-713 baseline) verbatim while
- * supporting MuxProfile.MPEG_TS_LIVE (endless strict-TV live TS).
+ * supporting MuxProfile.MPEG_TS_LIVE (endless strict-TV live TS at up to 1080p High + QP cap).
  */
 object TsStreamRunner {
 
@@ -94,13 +95,15 @@ object TsStreamRunner {
 
         val bufferedOut = BufferedOutputStream(out, 16 * 1024)
         val countingOut = InstrumentedOutputStream(bufferedOut, capture)
-        val width = videoPlan?.width ?: 1280
-        val height = videoPlan?.height ?: 720
+        val rawWidth = videoPlan?.width ?: 1280
+        val rawHeight = videoPlan?.height ?: 720
+        // Keep legacy declared-length 4 Mbps CBR TS strictly at <=720p & 3 Mbps so Android 4.1 decoders never choke
+        val width = if (profile.declareLength) minOf(rawWidth, 1280) else rawWidth
+        val height = if (profile.declareLength) minOf(rawHeight, 720) else rawHeight
         val fps = videoPlan?.fps ?: 30
         val rawBitrate = videoPlan?.bitrateBps ?: 5_000_000
-        // Keep legacy declared-length 4 Mbps CBR TS inside its 4 Mbps mux budget; allow full VBR on endless live TS
         val bitrate = if (profile.declareLength) minOf(rawBitrate, 3_000_000) else rawBitrate
-        val iFrameSec = videoPlan?.iFrameIntervalSec ?: 1
+        val iFrameSec = videoPlan?.iFrameIntervalSec ?: if (profile.declareLength) 1 else 2
         val bitrateMode = if (profile.declareLength) {
             MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
         } else {
@@ -108,6 +111,17 @@ object TsStreamRunner {
         }
         val wantScreen = (videoPlan == null || videoPlan.captureSource == CaptureSource.LIVE_SCREEN) &&
             captureHub?.isActive() == true
+        val defaultProfile = if (profile.declareLength) {
+            MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+        } else {
+            videoPlan?.avcProfile ?: MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+        }
+        val defaultLevel = when {
+            profile.declareLength -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
+            videoPlan?.avcLevel != null -> videoPlan.avcLevel
+            width > 1280 || height > 720 -> MediaCodecInfo.CodecProfileLevel.AVCLevel41
+            else -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
+        }
 
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
@@ -128,18 +142,21 @@ object TsStreamRunner {
                         setInteger(MediaFormat.KEY_LATENCY, 1)
                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                         setInteger(MediaFormat.KEY_PRIORITY, 0)
-                        setInteger(
-                            MediaFormat.KEY_PROFILE,
-                            videoPlan?.avcProfile ?: MediaCodecInfo.CodecProfileLevel.AVCProfileMain
-                        )
-                        setInteger(
-                            MediaFormat.KEY_LEVEL,
-                            videoPlan?.avcLevel ?: MediaCodecInfo.CodecProfileLevel.AVCLevel31
-                        )
+                        setInteger(MediaFormat.KEY_PROFILE, defaultProfile)
+                        setInteger(MediaFormat.KEY_LEVEL, defaultLevel)
+                        if (!profile.declareLength && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, 26)
+                            setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, 28)
+                        }
                     } else {
                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                        videoPlan?.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
-                        videoPlan?.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
+                        if (profile.declareLength) {
+                            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileMain)
+                            setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31)
+                        } else {
+                            videoPlan?.avcProfile?.let { setInteger(MediaFormat.KEY_PROFILE, it) }
+                            videoPlan?.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
+                        }
                     }
                     if (wantScreen) {
                         setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, videoPlan?.repeatPreviousFrameAfterUs ?: 33_333L)

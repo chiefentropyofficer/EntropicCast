@@ -28,6 +28,7 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
     /** Every cast mode governed by the handler; all cast buttons route through it. */
     enum class Mode(val label: String) {
         AIRPLAY("AirPlay RTSP+TCP"),
+        BROWSER_MSE("Browser MSE mirror"),
         HLS("HLS cast"),
         MPEGTS("MPEG-TS"),
         AUDIT("Audit run")

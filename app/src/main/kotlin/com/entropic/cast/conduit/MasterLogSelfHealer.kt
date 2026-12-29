@@ -202,9 +202,14 @@ object LogCausalAnalyzer {
                         sawRtspRefused = true
                     }
                 }
-                "HLS", "MPEG_TS", "CAPTURE" -> {
+                "HLS", "MPEG_TS", "CAPTURE", "WS_MSE" -> {
                     if (e.dir == SessionTimeline.Dir.ERR) {
                         sawEncoderErr = true
+                    }
+                }
+                "TIZEN_WS" -> {
+                    if (e.dir == SessionTimeline.Dir.ERR || "unauthorized" in dl || "fail:" in dl) {
+                        soap404OrRefused = true
                     }
                 }
                 "DLNA" -> {
@@ -217,7 +222,7 @@ object LogCausalAnalyzer {
         }
 
         if (sawVpnIntercept) symptoms += WireSymptom.VPN_INTERCEPT
-        if (sawFairPlay && !vec.hasDlnaPort) symptoms += WireSymptom.CLOSED_DRM_WALL
+        if (sawFairPlay && !vec.hasDlnaPort && !vec.hasTizenRemote) symptoms += WireSymptom.CLOSED_DRM_WALL
         if (nonZeroRangeCount > 0) symptoms += WireSymptom.TAIL_RANGE_SEEK_STORM
         if ("714" in soapErrors || "402" in soapErrors || "704" in soapErrors) {
             symptoms += WireSymptom.UPNP_714_OR_402

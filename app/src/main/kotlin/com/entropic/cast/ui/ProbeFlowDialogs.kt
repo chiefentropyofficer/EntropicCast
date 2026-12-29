@@ -486,8 +486,21 @@ object ProbeFlowDialogs {
             typeface = Typeface.MONOSPACE
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, 0, 0, context.dp(10))
+            setPadding(0, 0, 0, context.dp(6))
         })
+
+        if (launch.ir.talk.protocol == com.entropic.cast.conduit.TalkProtocol.TIZEN_BROWSER_MSE) {
+            card.addView(TextView(context).apply {
+                text = if (launch.ir.talk.tizenAuthToken.isBlank()) {
+                    "First time: press 'Allow' on your Samsung TV remote to open Browser Mirror."
+                } else {
+                    "Opening Samsung TV Browser for ~200 ms 1080p MSE mirroring..."
+                }
+                setTextColor(DatumTokens.CAUTION)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(0, 0, 0, context.dp(8))
+            })
+        }
 
         val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         btnRow.addView(

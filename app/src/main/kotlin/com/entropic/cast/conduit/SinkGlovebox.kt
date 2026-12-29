@@ -29,6 +29,7 @@ data class SinkGlovebox(
     val hlsStartSegmentsOverride: Int = 0,
     val videoForceBaseline: Boolean = false,
     val videoBitrateCapBps: Int = 0,
+    val tizenAuthToken: String = "",
     val healPassCount: Int = 0,
     val lastHealSummary: String = "",
     val lastCooldownAtMs: Long = 0L,
@@ -47,10 +48,12 @@ data class SinkGlovebox(
         if (hlsStartSegmentsOverride > 0) append(" hlsStart=$hlsStartSegmentsOverride")
         if (videoForceBaseline) append(" forceBaseline")
         if (videoBitrateCapBps > 0) append(" capBps=${videoBitrateCapBps / 1000}k")
+        if (tizenAuthToken.isNotBlank()) append(" tizenPaired")
         if (healPassCount > 0) append(" heals=$healPassCount")
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", CURRENT_SCHEMA_VERSION)
         put("fingerprint", fingerprint)
         put("rtsp_cooldown_ms", rtspCooldownMs)
         put("rtsp_max_attempts", rtspMaxAttempts)
@@ -71,6 +74,7 @@ data class SinkGlovebox(
         put("hls_start_segs_override", hlsStartSegmentsOverride)
         put("video_force_baseline", videoForceBaseline)
         put("video_bitrate_cap_bps", videoBitrateCapBps)
+        put("tizen_auth_token", tizenAuthToken)
         put("heal_pass_count", healPassCount)
         put("last_heal_summary", lastHealSummary)
         put("last_cooldown_at_ms", lastCooldownAtMs)
@@ -79,33 +83,50 @@ data class SinkGlovebox(
     }
 
     companion object {
-        fun fromJson(o: JSONObject, fallbackFp: String): SinkGlovebox = SinkGlovebox(
-            fingerprint = o.optString("fingerprint", fallbackFp).ifBlank { fallbackFp },
-            rtspCooldownMs = o.optLong("rtsp_cooldown_ms", 5_000L).coerceIn(1_000L, 60_000L),
-            rtspMaxAttempts = o.optInt("rtsp_max_attempts", 3).coerceIn(1, 5),
-            mirrorLatencyMs = o.optInt("mirror_latency_ms", 90).coerceIn(30, 500),
-            postStreamReplyExpected = o.optBoolean("post_stream_reply_expected", false),
-            pollsTimingPort7010 = o.optBoolean("polls_timing_7010", false),
-            avTransportControlUrl = o.optString("av_transport_control_url", ""),
-            connectionManagerControlUrl = o.optString("conn_mgr_control_url", ""),
-            avTransportEventSubUrl = o.optString("av_transport_event_url", ""),
-            dlnaStopBeforeSetUri = o.optBoolean("dlna_stop_before_set_uri", false),
-            dlnaOmitOrgPn = o.optBoolean("dlna_omit_org_pn", false),
-            dlnaEmptyDidl = o.optBoolean("dlna_empty_didl", false),
-            dlnaMimeOverride = o.optString("dlna_mime_override", ""),
-            dlnaRangePolicy = o.optString("dlna_range_policy", "416_NONZERO"),
-            dlnaUseGena = o.optBoolean("dlna_use_gena", false),
-            dlnaHttpPortOverride = o.optInt("dlna_http_port_override", 0),
-            hlsSegmentSecOverride = o.optInt("hls_seg_sec_override", 0),
-            hlsStartSegmentsOverride = o.optInt("hls_start_segs_override", 0),
-            videoForceBaseline = o.optBoolean("video_force_baseline", false),
-            videoBitrateCapBps = o.optInt("video_bitrate_cap_bps", 0),
-            healPassCount = o.optInt("heal_pass_count", 0),
-            lastHealSummary = o.optString("last_heal_summary", ""),
-            lastCooldownAtMs = o.optLong("last_cooldown_at_ms", 0L),
-            cooldownCount = o.optInt("cooldown_count", 0),
-            updatedAtMs = o.optLong("updated_at_ms", 0L)
-        )
+        const val CURRENT_SCHEMA_VERSION = 2
+
+        fun fromJson(o: JSONObject, fallbackFp: String): SinkGlovebox {
+            val fp = o.optString("fingerprint", fallbackFp).ifBlank { fallbackFp }
+            if (o.optInt("schema_version", 1) < CURRENT_SCHEMA_VERSION) {
+                // Reset stale pre-Batch-1.6 self-heal bitrate/baseline overrides while preserving discovered URLs & Tizen token
+                return SinkGlovebox(
+                    fingerprint = fp,
+                    avTransportControlUrl = o.optString("av_transport_control_url", ""),
+                    connectionManagerControlUrl = o.optString("conn_mgr_control_url", ""),
+                    avTransportEventSubUrl = o.optString("av_transport_event_url", ""),
+                    tizenAuthToken = o.optString("tizen_auth_token", ""),
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            }
+            return SinkGlovebox(
+                fingerprint = fp,
+                rtspCooldownMs = o.optLong("rtsp_cooldown_ms", 5_000L).coerceIn(1_000L, 60_000L),
+                rtspMaxAttempts = o.optInt("rtsp_max_attempts", 3).coerceIn(1, 5),
+                mirrorLatencyMs = o.optInt("mirror_latency_ms", 90).coerceIn(30, 500),
+                postStreamReplyExpected = o.optBoolean("post_stream_reply_expected", false),
+                pollsTimingPort7010 = o.optBoolean("polls_timing_7010", false),
+                avTransportControlUrl = o.optString("av_transport_control_url", ""),
+                connectionManagerControlUrl = o.optString("conn_mgr_control_url", ""),
+                avTransportEventSubUrl = o.optString("av_transport_event_url", ""),
+                dlnaStopBeforeSetUri = o.optBoolean("dlna_stop_before_set_uri", false),
+                dlnaOmitOrgPn = o.optBoolean("dlna_omit_org_pn", false),
+                dlnaEmptyDidl = o.optBoolean("dlna_empty_didl", false),
+                dlnaMimeOverride = o.optString("dlna_mime_override", ""),
+                dlnaRangePolicy = o.optString("dlna_range_policy", "416_NONZERO"),
+                dlnaUseGena = o.optBoolean("dlna_use_gena", false),
+                dlnaHttpPortOverride = o.optInt("dlna_http_port_override", 0),
+                hlsSegmentSecOverride = o.optInt("hls_seg_sec_override", 0),
+                hlsStartSegmentsOverride = o.optInt("hls_start_segs_override", 0),
+                videoForceBaseline = o.optBoolean("video_force_baseline", false),
+                videoBitrateCapBps = o.optInt("video_bitrate_cap_bps", 0),
+                tizenAuthToken = o.optString("tizen_auth_token", ""),
+                healPassCount = o.optInt("heal_pass_count", 0),
+                lastHealSummary = o.optString("last_heal_summary", ""),
+                lastCooldownAtMs = o.optLong("last_cooldown_at_ms", 0L),
+                cooldownCount = o.optInt("cooldown_count", 0),
+                updatedAtMs = o.optLong("updated_at_ms", 0L)
+            )
+        }
     }
 }
 

@@ -103,6 +103,7 @@ data class CastEliminationChamberState(
         failedAdapters.contains(adapterKey)
 
     fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", CURRENT_SCHEMA_VERSION)
         put("fingerprint", fingerprint)
         put("verified_recipes", JSONArray(verifiedRecipes.toList()))
         put("quarantined", JSONArray().apply { quarantined.values.forEach { put(it.toJson()) } })
@@ -112,10 +113,16 @@ data class CastEliminationChamberState(
     }
 
     companion object {
+        const val CURRENT_SCHEMA_VERSION = 2
+
         fun empty(fingerprint: String): CastEliminationChamberState =
             CastEliminationChamberState(fingerprint = fingerprint)
 
         fun fromJson(o: JSONObject, fallbackFp: String): CastEliminationChamberState {
+            // Auto-clear stale pre-Batch-1.6 quarantines recorded before GPU pacer / quality / Tizen fixes
+            if (o.optInt("schema_version", 1) < CURRENT_SCHEMA_VERSION) {
+                return empty(o.optString("fingerprint", fallbackFp).ifBlank { fallbackFp })
+            }
             fun strSet(key: String): Set<String> {
                 val arr = o.optJSONArray(key) ?: return emptySet()
                 val out = LinkedHashSet<String>()

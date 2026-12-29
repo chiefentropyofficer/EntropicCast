@@ -26,8 +26,8 @@ object DlnaFloorPack : ReceiverPack {
         val preferLiveTs = vec.prefersEndlessLiveTs
         val liveTsPrio = if (preferLiveTs) 82 else 62
         val sizedTsPrio = if (preferLiveTs) 60 else 80
-        val fastHlsPrio = if (preferLiveTs) 76 else 68
-        val cushionHlsPrio = 56
+        val fastHlsPrio = if (preferLiveTs) 76 else 50
+        val cushionHlsPrio = if (preferLiveTs) 56 else 72
 
         return when (slot) {
             CastSlot.TRUST -> listOf(
@@ -79,12 +79,68 @@ object DlnaFloorPack : ReceiverPack {
 
             CastSlot.VIDEO -> listOf(
                 CastRecipe(
+                    id = "VIDEO_DLNA_1080P30_8M_HIGH",
+                    slot = CastSlot.VIDEO,
+                    packId = packId,
+                    title = "1080p30 8M High (Crisp)",
+                    description = "Native 1920x1080@30, 8 Mbps High L4.1, 0 B-frames, QP-capped for sharp text.",
+                    priority = 88,
+                    requires = { v, caps ->
+                        CastCapToken.UPNP_AVTRANSPORT_READY in caps &&
+                            v.hasHwAvcEncoder &&
+                            !v.hasLegacyMicroStack &&
+                            v.encoderMaxWidth >= 1920 &&
+                            v.encoderMaxHeight >= 1080
+                    },
+                    provides = setOf(CastCapToken.ENC_CBR_READY, CastCapToken.ENC_1080P),
+                    params = mapOf(
+                        "lane" to "ts",
+                        "width" to "1920",
+                        "height" to "1080",
+                        "fps" to "30",
+                        "bitrateBps" to "8000000",
+                        "iFrameSec" to "2",
+                        "bitrateMode" to "vbr",
+                        "profile" to "high"
+                    ),
+                    weightPoints = 20,
+                    realizationRatio = 0.90
+                ),
+                CastRecipe(
+                    id = "VIDEO_DLNA_HLS_1080P30_8M_HIGH",
+                    slot = CastSlot.VIDEO,
+                    packId = packId,
+                    title = "1080p30 8M High HLS",
+                    description = "Native 1920x1080@30, 8 Mbps High L4.1, 0 B-frames, QP-capped segmented live HLS.",
+                    priority = 84,
+                    requires = { v, caps ->
+                        CastCapToken.UPNP_AVTRANSPORT_READY in caps &&
+                            v.hasHwAvcEncoder &&
+                            !v.hasLegacyMicroStack &&
+                            v.encoderMaxWidth >= 1920 &&
+                            v.encoderMaxHeight >= 1080
+                    },
+                    provides = setOf(CastCapToken.ENC_HLS_CBR_READY, CastCapToken.ENC_1080P),
+                    params = mapOf(
+                        "lane" to "hls",
+                        "width" to "1920",
+                        "height" to "1080",
+                        "fps" to "30",
+                        "bitrateBps" to "8000000",
+                        "iFrameSec" to "1",
+                        "bitrateMode" to "vbr",
+                        "profile" to "high"
+                    ),
+                    weightPoints = 20,
+                    realizationRatio = 0.86
+                ),
+                CastRecipe(
                     id = "VIDEO_DLNA_720P30_3M_CBR",
                     slot = CastSlot.VIDEO,
                     packId = packId,
-                    title = "720p30 5M VBR (Low-Lat)",
-                    description = "1280x720@30, 5 Mbps VBR (capped 3M on sized TS), 0 B-frames, 1s IDR.",
-                    priority = 80,
+                    title = "720p30 5M High (Compat)",
+                    description = "1280x720@30, 5 Mbps High (capped 3M CBR Main on sized TS), 0 B-frames.",
+                    priority = 76,
                     requires = { v, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && v.hasHwAvcEncoder },
                     provides = setOf(CastCapToken.ENC_CBR_READY, CastCapToken.ENC_720P),
                     params = mapOf(
@@ -94,7 +150,8 @@ object DlnaFloorPack : ReceiverPack {
                         "fps" to "30",
                         "bitrateBps" to "5000000",
                         "iFrameSec" to "1",
-                        "bitrateMode" to "vbr"
+                        "bitrateMode" to "vbr",
+                        "profile" to "high"
                     ),
                     weightPoints = 20,
                     realizationRatio = 0.80
@@ -103,9 +160,9 @@ object DlnaFloorPack : ReceiverPack {
                     id = "VIDEO_DLNA_HLS_720P30",
                     slot = CastSlot.VIDEO,
                     packId = packId,
-                    title = "720p30 5M HLS (Low-Lat)",
-                    description = "1280x720@30 5 Mbps VBR segmented H.264 stream (0 B-frames) for live HLS.",
-                    priority = 76,
+                    title = "720p30 5M HLS (Compat)",
+                    description = "1280x720@30 5 Mbps High segmented H.264 stream (0 B-frames) for live HLS.",
+                    priority = 72,
                     requires = { v, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && v.hasHwAvcEncoder },
                     provides = setOf(CastCapToken.ENC_HLS_CBR_READY, CastCapToken.ENC_720P),
                     params = mapOf(
@@ -115,7 +172,8 @@ object DlnaFloorPack : ReceiverPack {
                         "fps" to "30",
                         "bitrateBps" to "5000000",
                         "iFrameSec" to "1",
-                        "bitrateMode" to "vbr"
+                        "bitrateMode" to "vbr",
+                        "profile" to "high"
                     ),
                     weightPoints = 20,
                     realizationRatio = 0.76
@@ -126,7 +184,7 @@ object DlnaFloorPack : ReceiverPack {
                     packId = packId,
                     title = "720p30 Baseline 2M",
                     description = "Strict H.264 Baseline L3.1 at 2 Mbps for picky TV hardware decoders.",
-                    priority = 62,
+                    priority = 60,
                     requires = { v, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && v.hasHwAvcEncoder },
                     provides = setOf(CastCapToken.ENC_CBR_READY, CastCapToken.ENC_HLS_CBR_READY, CastCapToken.ENC_720P, CastCapToken.ENC_BASELINE),
                     params = mapOf(
@@ -174,7 +232,7 @@ object DlnaFloorPack : ReceiverPack {
                     title = "Endless Live MPEG-TS",
                     description = "No Content-Length, no DLNA.ORG_PN, OP=00 FLAGS=0170 for modern strict TVs.",
                     priority = liveTsPrio,
-                    requires = { _, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && CastCapToken.ENC_CBR_READY in caps },
+                    requires = { v, caps -> !v.hasLegacyMicroStack && CastCapToken.UPNP_AVTRANSPORT_READY in caps && CastCapToken.ENC_CBR_READY in caps },
                     provides = setOf(CastCapToken.PACK_TS_LIVE_READY),
                     params = mapOf("lane" to "ts_live", "path" to MuxProfile.MPEG_TS_LIVE.streamPath),
                     muxProfile = MuxProfile.MPEG_TS_LIVE,
@@ -187,11 +245,11 @@ object DlnaFloorPack : ReceiverPack {
                     slot = CastSlot.PACK,
                     packId = packId,
                     title = "Fast Live HLS (1s segs)",
-                    description = "1s MPEG-TS segments with 2-segment quick live start (~3-5s).",
+                    description = "1s MPEG-TS segments with 2-segment quick live start and 3-segment sliding window.",
                     priority = fastHlsPrio,
-                    requires = { _, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && CastCapToken.ENC_HLS_CBR_READY in caps },
+                    requires = { v, caps -> !v.hasLegacyMicroStack && CastCapToken.UPNP_AVTRANSPORT_READY in caps && CastCapToken.ENC_HLS_CBR_READY in caps },
                     provides = setOf(CastCapToken.PACK_HLS_READY),
-                    params = mapOf("lane" to "hls", "path" to "/live.m3u8", "hlsSegSec" to "1", "hlsStartSegs" to "2"),
+                    params = mapOf("lane" to "hls", "path" to "/live.m3u8", "hlsSegSec" to "1", "hlsStartSegs" to "2", "hlsWindowSize" to "3"),
                     latencyClass = LatencyClass.LOW_LATENCY,
                     weightPoints = 15,
                     realizationRatio = 0.78
@@ -216,11 +274,11 @@ object DlnaFloorPack : ReceiverPack {
                     slot = CastSlot.PACK,
                     packId = packId,
                     title = "Cushioned Live HLS (2s segs)",
-                    description = "Conservative 2s segments with 4-segment start cushion for strict HLS players.",
+                    description = "2s segments with 4-segment start cushion and 6-segment (12s) sliding window for older HLS players.",
                     priority = cushionHlsPrio,
                     requires = { _, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && CastCapToken.ENC_HLS_CBR_READY in caps },
                     provides = setOf(CastCapToken.PACK_HLS_READY),
-                    params = mapOf("lane" to "hls", "path" to "/live.m3u8", "hlsSegSec" to "2", "hlsStartSegs" to "4"),
+                    params = mapOf("lane" to "hls", "path" to "/live.m3u8", "hlsSegSec" to "2", "hlsStartSegs" to "4", "hlsWindowSize" to "6"),
                     latencyClass = LatencyClass.VIEWING_FLOOR,
                     weightPoints = 15,
                     realizationRatio = 0.60

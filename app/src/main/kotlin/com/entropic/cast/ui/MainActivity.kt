@@ -885,6 +885,9 @@ class MainActivity : Activity() {
             onTransientCooldown = { reason, detail ->
                 conduit.recordTransientCooldown(reason, detail, launchedFp)
             },
+            onTizenTokenReceived = { token ->
+                conduit.saveTizenAuthToken(launchedFp, token)
+            },
             onStartOutcome = { startedOk, detail ->
                 postUi {
                     if (!startedOk) {

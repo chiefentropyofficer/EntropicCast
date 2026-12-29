@@ -36,6 +36,7 @@ class CastLauncher(
         captureHub: ScreenCaptureHub? = null,
         captureFallback: ScreenCapturePermission? = null,
         onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null,
+        onTizenTokenReceived: ((token: String) -> Unit)? = null,
         onStartOutcome: ((ok: Boolean, detail: String) -> Unit)? = null
     ): Boolean {
         val host = ir.link.targetHost
@@ -55,6 +56,12 @@ class CastLauncher(
                 keepAliveMs = ir.sustain.rtspKeepAliveMs,
                 queueDepth = ir.send.queueDepth,
                 onTransientCooldown = onTransientCooldown,
+                onStartOutcome = onStartOutcome
+            )
+            TalkProtocol.TIZEN_BROWSER_MSE -> startBrowserMsePipeline(
+                ir = ir,
+                captureHub = captureHub,
+                onTizenTokenReceived = onTizenTokenReceived,
                 onStartOutcome = onStartOutcome
             )
             TalkProtocol.UPNP_AVTRANSPORT -> {
@@ -78,6 +85,7 @@ class CastLauncher(
         captureHub: ScreenCaptureHub? = null,
         captureSource: CaptureSource = CaptureSource.LIVE_SCREEN,
         onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null,
+        onTizenTokenReceived: ((token: String) -> Unit)? = null,
         onStartOutcome: ((ok: Boolean, detail: String) -> Unit)? = null
     ): Boolean {
         val effectiveVec = vec ?: SinkVector(
@@ -87,7 +95,14 @@ class CastLauncher(
             avTransportControlUrl = adapter.compiledParams["controlUrl"].orEmpty()
         )
         val ir = CastPipelineIrCompiler.compileIr(adapter, effectiveVec, glovebox, captureSource)
-        return startPipeline(ir, captureHub = captureHub, captureFallback = capture, onTransientCooldown = onTransientCooldown, onStartOutcome = onStartOutcome)
+        return startPipeline(
+            ir = ir,
+            captureHub = captureHub,
+            captureFallback = capture,
+            onTransientCooldown = onTransientCooldown,
+            onTizenTokenReceived = onTizenTokenReceived,
+            onStartOutcome = onStartOutcome
+        )
     }
 
     /** Legacy manual / debug launcher preserved intact. */
@@ -100,6 +115,10 @@ class CastLauncher(
         captureHub: ScreenCaptureHub? = null
     ): Boolean = when (mode) {
         CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host, capture, captureHub = captureHub)
+        CastStreamHandler.Mode.BROWSER_MSE -> {
+            handler.emit(ProbeLevel.INFO, "BROWSER_MSE", "Use ConduitCube on Probe home to launch Tizen Browser MSE")
+            false
+        }
         CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS, dlnaControlUrl)
         CastStreamHandler.Mode.MPEGTS -> startDlna(host, MuxProfile.MPEG_TS.modeKey, CastStreamHandler.Mode.MPEGTS, dlnaControlUrl)
         CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo)
@@ -257,6 +276,71 @@ class CastLauncher(
                 onStartOutcome?.invoke(false, "AirPlay start error: ${t.message}")
             }
         }, "airplay-launcher").apply { isDaemon = true; start() }
+        return true
+    }
+
+    private fun startBrowserMsePipeline(
+        ir: CastPipelineIR,
+        captureHub: ScreenCaptureHub?,
+        onTizenTokenReceived: ((token: String) -> Unit)?,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)?
+    ): Boolean {
+        val host = ir.link.targetHost
+        if (!validateTargetHost(host, "BROWSER_MSE")) return false
+        val ticket = handler.beginStart(CastStreamHandler.Mode.BROWSER_MSE, "Browser MSE mirror start") ?: return false
+        Thread({
+            try {
+                Thread.sleep(250)
+                if (!ticket.stillValid) return@Thread
+                val prepared = streamServer.prepareBrowserMseServer(ir, captureHub)
+                if (prepared == null) {
+                    val msg = "Could not start local HTTP/WS server for Browser MSE"
+                    handler.abandon(ticket, msg)
+                    onStartOutcome?.invoke(false, msg)
+                    return@Thread
+                }
+                val (castUrl, serverGen) = prepared
+                val session = BrowserMseSession(
+                    server = streamServer,
+                    targetHost = host,
+                    useTls8002 = ir.talk.tizenTokenAuth,
+                    initialToken = ir.talk.tizenAuthToken,
+                    serverGen = serverGen,
+                    onProbeLog = onProbeLog
+                )
+                if (!handler.activate(ticket, session)) {
+                    streamServer.stopServerIfGen(serverGen)
+                    return@Thread
+                }
+                handler.emit(ProbeLevel.INFO, "BROWSER_MSE", "Mirror page ready at $castUrl")
+                val res = SamsungTizenLauncher.launchBrowser(
+                    host = host,
+                    castUrl = castUrl,
+                    useTls8002 = ir.talk.tizenTokenAuth,
+                    savedToken = ir.talk.tizenAuthToken,
+                    isStillValid = { !session.wasKilled() },
+                    onTokenReceived = { tok ->
+                        session.updateToken(tok)
+                        onTizenTokenReceived?.invoke(tok)
+                    },
+                    onLog = onProbeLog
+                )
+                if (session.wasKilled()) return@Thread
+                if (res.ok) {
+                    session.markBrowserLaunched()
+                    handler.emit(ProbeLevel.OK, "BROWSER_MSE", res.detail)
+                    onMasterLog("BROWSER_MSE", res.detail)
+                    onStartOutcome?.invoke(true, res.detail)
+                } else {
+                    handler.emit(ProbeLevel.WARN, "BROWSER_MSE", "${res.detail} (server stays up at $castUrl)")
+                    onMasterLog("BROWSER_MSE", res.detail)
+                    onStartOutcome?.invoke(false, res.detail)
+                }
+            } catch (t: Throwable) {
+                handler.abandon(ticket, "Browser MSE start error: ${t.message}")
+                onStartOutcome?.invoke(false, "Browser MSE start error: ${t.message}")
+            }
+        }, "browser-mse-launcher").apply { isDaemon = true; start() }
         return true
     }
 
@@ -506,9 +590,19 @@ private class DlnaSession(
     }
 
     override fun stop() {
-        killed.set(true)
-        server.stopServer()
-        sendAbortToReceiver("stop")
+        if (!killed.compareAndSet(false, true)) return
+        val stopGen = server.currentServerGen()
+        server.stopDlnaMonitoringOnly()
+        val doStopSoap = abortSent.compareAndSet(false, true)
+        // Send UPnP AVTransport#Stop FIRST while the HTTP socket is still alive so TVs like Samsung Tizen
+        // exit cleanly to STOPPED instead of seeing a mid-stream TCP RST ("Check your Network Information").
+        Thread({
+            if (doStopSoap) {
+                runCatching { server.sendDlnaStopSync(targetHost, controlUrlOverride = controlUrlOverride) }
+                runCatching { Thread.sleep(120L) }
+            }
+            server.stopServerIfGen(stopGen)
+        }, "dlna-graceful-stop").apply { isDaemon = true; start() }
     }
 
     override fun sendAbortToReceiver(reason: String) {
@@ -523,6 +617,54 @@ private class DlnaSession(
     companion object {
         private const val START_GRACE_MS = 5000L
     }
+}
+
+private class BrowserMseSession(
+    private val server: TestStreamServer,
+    private val targetHost: String,
+    private val useTls8002: Boolean,
+    initialToken: String,
+    private val serverGen: Long,
+    private val onProbeLog: (ProbeLogEntry) -> Unit
+) : CastStreamHandler.ManagedStream {
+    override val mode = CastStreamHandler.Mode.BROWSER_MSE
+    private val killed = AtomicBoolean(false)
+    private val abortSent = AtomicBoolean(false)
+    private val browserLaunched = AtomicBoolean(false)
+    @Volatile private var activeToken: String = initialToken
+
+    fun wasKilled(): Boolean = killed.get()
+
+    fun updateToken(token: String) {
+        if (token.isNotBlank()) activeToken = token
+    }
+
+    fun markBrowserLaunched() {
+        browserLaunched.set(true)
+    }
+
+    override fun stop() {
+        if (!killed.compareAndSet(false, true)) return
+        val shouldExitBrowser = browserLaunched.get() && abortSent.compareAndSet(false, true)
+        val tok = activeToken
+        Thread({
+            if (shouldExitBrowser) {
+                runCatching { SamsungTizenLauncher.closeBrowser(targetHost, useTls8002, tok, onProbeLog) }
+            }
+            server.stopServerIfGen(serverGen)
+        }, "tizen-graceful-stop").apply { isDaemon = true; start() }
+    }
+
+    override fun sendAbortToReceiver(reason: String) {
+        if (browserLaunched.get() && abortSent.compareAndSet(false, true)) {
+            val tok = activeToken
+            Thread({
+                runCatching { SamsungTizenLauncher.closeBrowser(targetHost, useTls8002, tok, onProbeLog) }
+            }, "tizen-abort").apply { isDaemon = true; start() }
+        }
+    }
+
+    override fun isAlive(): Boolean = !killed.get() && server.isRunning()
 }
 
 private class AuditSession(private val audit: AuditRunner) : CastStreamHandler.ManagedStream {

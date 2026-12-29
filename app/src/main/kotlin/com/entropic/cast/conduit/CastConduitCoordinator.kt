@@ -705,6 +705,27 @@ class CastConduitCoordinator(
         return sealCandidate(myGen, vec, cand, chamber, glovebox, source = "manual")
     }
 
+    fun saveTizenAuthToken(fingerprint: String, token: String) {
+        val clean = token.trim()
+        if (fingerprint.isBlank() || clean.isBlank()) return
+        val existing = synchronized(lock) {
+            if (lastVector?.fingerprint == fingerprint) lastGlovebox else null
+        } ?: SinkGloveboxStore.load(context, fingerprint)
+        if (existing.tizenAuthToken == clean) return
+        val updated = existing.copy(
+            tizenAuthToken = clean,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        SinkGloveboxStore.save(context, updated)
+        synchronized(lock) {
+            if (lastVector?.fingerprint == fingerprint) {
+                lastGlovebox = updated
+            }
+        }
+        SessionTimeline.state("TIZEN_TOKEN", "Persisted Tizen remote token for fp=$fingerprint")
+        log(ProbeLevel.OK, "TIZEN_TOKEN", "Saved TV remote pairing token (future Browser Mirror launches silently)")
+    }
+
     private fun promoteSealed(
         vec: SinkVector,
         chamber: CastEliminationChamberState,
@@ -717,22 +738,25 @@ class CastConduitCoordinator(
             return compiledCandidates
         }
         val existingIdx = compiledCandidates.indexOfFirst { it.adapterKey == sealed.adapterKey }
-        if (existingIdx == 0) return compiledCandidates
-        if (existingIdx > 0) {
-            val promoted = compiledCandidates[existingIdx]
-            return listOf(promoted) + compiledCandidates.filterIndexed { idx, _ -> idx != existingIdx }
+        val target: CompiledCastAdapter = if (existingIdx >= 0) {
+            compiledCandidates[existingIdx]
+        } else {
+            CastCubeCompiler.compile(
+                CompileRequest(
+                    vector = vec,
+                    chamber = chamber,
+                    glovebox = glovebox,
+                    pinnedByUser = sealed.chosenRecipeIds,
+                    captureSource = capSrc,
+                    maxCandidates = 1
+                )
+            ).candidates.firstOrNull() ?: return compiledCandidates
         }
-        val pinned = CastCubeCompiler.compile(
-            CompileRequest(
-                vector = vec,
-                chamber = chamber,
-                glovebox = glovebox,
-                pinnedByUser = sealed.chosenRecipeIds,
-                captureSource = capSrc,
-                maxCandidates = 1
-            )
-        ).candidates.firstOrNull() ?: return compiledCandidates
-        return listOf(pinned) + compiledCandidates.filterNot { it.adapterKey == pinned.adapterKey }
+        // Never let a slower sealed fallback (e.g. DLNA) demote an unquarantined faster latency tier (e.g. AirPlay / Browser MSE)
+        val others = compiledCandidates.filterNot { it.adapterKey == target.adapterKey }
+        val fasterTier = others.filter { it.latencyClass.rank < target.latencyClass.rank }
+        val sameOrSlower = others.filter { it.latencyClass.rank >= target.latencyClass.rank }
+        return fasterTier + listOf(target) + sameOrSlower
     }
 
     private fun sealCandidate(

@@ -39,6 +39,21 @@ class DlnaControl(
         dlnaMonitor.shutdown()
     }
 
+    fun sendDlnaStopSync(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) {
+        dlnaGen.incrementAndGet()
+        dlnaMonitor.stopMonitoring()
+        val liveResolved = if (lastResolvedHost == targetHost) lastResolvedControlUrl else null
+        val ctrlUrl = liveResolved?.takeIf { it.isNotBlank() }
+            ?: controlUrlOverride?.takeIf { it.isNotBlank() }
+            ?: "http://$targetHost:$targetPort/AVTransport/control"
+        dlnaMonitor.postSoapLogged(
+            ctrlUrl,
+            "urn:schemas-upnp-org:service:AVTransport:1#Stop",
+            STOP_SOAP,
+            "Stop"
+        )
+    }
+
     fun sendDlnaStop(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) {
         dlnaGen.incrementAndGet()
         dlnaMonitor.stopMonitoring()
@@ -89,6 +104,7 @@ class DlnaControl(
                         videoPlan = ir.video,
                         segmentDurationSec = ir.pack.hlsSegmentSec,
                         startSegments = ir.pack.hlsStartSegments,
+                        windowSize = ir.pack.hlsWindowSize,
                         captureHub = captureHub
                     )
                     hls.waitForLiveStartWindow()
@@ -221,14 +237,60 @@ class DlnaControl(
                     return@execute
                 }
                 val playSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><Speed>1</Speed></u:Play></s:Body></s:Envelope>"""
-                val playReply = dlnaMonitor.postSoapLogged(
+                var playReply = dlnaMonitor.postSoapLogged(
                     ctrlUrl,
                     "urn:schemas-upnp-org:service:AVTransport:1#Play",
                     playSoap,
                     "Play",
                     connId
                 )
-                if (playReply.ok && isMine()) {
+
+                // Samsung Tizen (e.g. UA40N5300) often returns 500/701 ("Transition not available") while
+                // still probing the URL after SetAVTransportURI. Retry Play and check GetTransportInfo /
+                // live HTTP fetches instead of slamming the HTTP server shut mid-pull!
+                var playOk = playReply.ok
+                if (!playOk && isMine()) {
+                    val backoffs = longArrayOf(600L, 900L, 1200L, 1500L)
+                    for ((idx, waitMs) in backoffs.withIndex()) {
+                        if (!isMine()) break
+                        val infoReply = dlnaMonitor.postSoapLogged(
+                            ctrlUrl,
+                            "urn:schemas-upnp-org:service:AVTransport:1#GetTransportInfo",
+                            GET_TRANSPORT_INFO_SOAP,
+                            "GetTransportInfo",
+                            connId
+                        )
+                        val bodyUpper = infoReply.body.uppercase(java.util.Locale.ROOT)
+                        if (infoReply.ok && ("PLAYING" in bodyUpper || "TRANSITIONING" in bodyUpper)) {
+                            SessionTimeline.state("DLNA_PLAY_AUTO", "TV already PLAYING/TRANSITIONING after Play ${playReply.errorCode ?: playReply.status}", connId)
+                            log(ProbeLevel.OK, "SOAP", "TV is already transitioning/playing stream — keeping HTTP server active")
+                            playOk = true
+                            break
+                        }
+                        log(ProbeLevel.WARN, "SOAP", "Play returned ${playReply.errorCode ?: playReply.status} — retry ${idx + 1}/${backoffs.size} in ${waitMs}ms")
+                        runCatching { Thread.sleep(waitMs) }
+                        if (!isMine()) break
+                        playReply = dlnaMonitor.postSoapLogged(
+                            ctrlUrl,
+                            "urn:schemas-upnp-org:service:AVTransport:1#Play",
+                            playSoap,
+                            "Play",
+                            connId
+                        )
+                        if (playReply.ok) {
+                            playOk = true
+                            break
+                        }
+                    }
+                    // Final safety net: if the TV actively fetched the stream during SetAVTransportURI/retries, never kill the server!
+                    if (!playOk && isMine() && getClientFetchCount() > fetchesBefore) {
+                        SessionTimeline.state("DLNA_PLAY_FETCHING", "TV actively fetching stream despite Play ${playReply.errorCode ?: playReply.status}; keeping cast alive", connId)
+                        log(ProbeLevel.OK, "DLNA_CAST", "TV is pulling stream directly — keeping session active")
+                        playOk = true
+                    }
+                }
+
+                if (playOk && isMine()) {
                     dlnaMonitor.startMonitoring(
                         targetHost = targetHost,
                         targetPort = 60099,
@@ -243,8 +305,8 @@ class DlnaControl(
                     scheduleNoFetchWatchdog(myGen, fetchesBefore, streamUrl, ir.sustain.noFetchTimeoutMs, connId)
                 }
                 onDone(
-                    playReply.ok,
-                    if (playReply.ok) "DLNA Cast active (${ir.pack.container.name})" else "Play rejected (HTTP ${playReply.status}, err=${playReply.errorCode ?: "none"})"
+                    playOk,
+                    if (playOk) "DLNA Cast active (${ir.pack.container.name})" else "Play rejected (HTTP ${playReply.status}, err=${playReply.errorCode ?: "none"})"
                 )
             }
         }.onFailure { t ->
@@ -306,7 +368,7 @@ class DlnaControl(
                     return@execute
                 }
                 if (mode == "hls") {
-                    hls.ensureStarted(segmentDurationSec = 2, startSegments = 4)
+                    hls.ensureStarted(segmentDurationSec = 2, startSegments = 4, windowSize = 6)
                     hls.waitForLiveStartWindow()
                     if (!isMine()) {
                         onDone(false, "Cast stopped during HLS warm-up")
@@ -421,5 +483,6 @@ class DlnaControl(
 
     companion object {
         private const val STOP_SOAP = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:Stop></s:Body></s:Envelope>"""
+        private const val GET_TRANSPORT_INFO_SOAP = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:GetTransportInfo></s:Body></s:Envelope>"""
     }
 }
