@@ -20,28 +20,30 @@ class DlnaControl(
     private val onLog: (ProbeLogEntry) -> Unit
 ) {
     private val dlnaMonitor = DlnaMonitor(onLog)
+    private val dlnaGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     fun stopMonitoring() {
+        dlnaGen.incrementAndGet()
         dlnaMonitor.stopMonitoring()
     }
 
     fun shutdown() {
+        dlnaGen.incrementAndGet()
         dlnaMonitor.shutdown()
     }
 
     fun sendDlnaStop(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) {
+        dlnaGen.incrementAndGet()
         dlnaMonitor.stopMonitoring()
         val ctrlUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/control"
-        runCatching {
-            executor.execute {
-                dlnaMonitor.postSoapLogged(
-                    ctrlUrl,
-                    "urn:schemas-upnp-org:service:AVTransport:1#Stop",
-                    STOP_SOAP,
-                    "Stop"
-                )
-            }
-        }
+        Thread({
+            dlnaMonitor.postSoapLogged(
+                ctrlUrl,
+                "urn:schemas-upnp-org:service:AVTransport:1#Stop",
+                STOP_SOAP,
+                "Stop"
+            )
+        }, "dlna-stop-soap").apply { isDaemon = true; start() }
     }
 
     fun pushDlnaTestCast(
@@ -51,9 +53,15 @@ class DlnaControl(
         controlUrlOverride: String? = null,
         onDone: (Boolean, String) -> Unit
     ) {
+        val myGen = dlnaGen.incrementAndGet()
+        val isMine = { dlnaGen.get() == myGen && isServerRunning() }
         runCatching {
             executor.execute {
                 val connId = SessionTimeline.nextConnId()
+                if (dlnaGen.get() != myGen) {
+                    onDone(false, "Superseded by newer DLNA session")
+                    return@execute
+                }
                 val phoneIp = getLocalIpForTarget(targetHost)
                 if (phoneIp.isBlank()) {
                     log(ProbeLevel.FAIL, "DLNA_CAST", "Could not determine local phone IP on Wi-Fi link")
@@ -62,14 +70,14 @@ class DlnaControl(
                 }
                 log(ProbeLevel.INFO, "DLNA_CAST", "URL host $phoneIp picked for target subnet $targetHost")
                 ensureServerRunning()
-                if (!isServerRunning()) {
-                    onDone(false, "Stream server failed to start")
+                if (!isMine()) {
+                    onDone(false, "Stream server failed to start or superseded")
                     return@execute
                 }
                 if (mode == "hls") {
                     hls.ensureStarted()
                     hls.waitForLiveStartWindow()
-                    if (!isServerRunning()) {
+                    if (!isMine()) {
                         onDone(false, "Cast stopped during HLS warm-up")
                         return@execute
                     }
@@ -110,9 +118,13 @@ class DlnaControl(
                 ).ok
                 var uriAttempt = 1
                 while (!uriOk && uriAttempt < 3) {
+                    if (!isMine()) {
+                        onDone(false, "SetAVTransportURI aborted - superseded")
+                        return@execute
+                    }
                     log(ProbeLevel.WARN, "SOAP", "SetAVTransportURI attempt $uriAttempt failed - receiver busy? retry ${uriAttempt + 1}/3 in 5s")
                     runCatching { Thread.sleep(5000) }
-                    if (!isServerRunning()) {
+                    if (!isMine()) {
                         onDone(false, "SetAVTransportURI aborted - cast stopped while retrying")
                         return@execute
                     }
@@ -130,7 +142,7 @@ class DlnaControl(
                     return@execute
                 }
                 runCatching { Thread.sleep(300) }
-                if (!isServerRunning()) {
+                if (!isMine()) {
                     onDone(false, "Play aborted - cast stopped")
                     return@execute
                 }
@@ -142,7 +154,7 @@ class DlnaControl(
                     "Play",
                     connId
                 ).ok
-                if (okPlay && isServerRunning()) dlnaMonitor.startMonitoring(targetHost, targetPort, phoneIp, connId, ctrlUrl)
+                if (okPlay && isMine()) dlnaMonitor.startMonitoring(targetHost, targetPort, phoneIp, connId, ctrlUrl)
                 onDone(okPlay, if (okPlay) "DLNA Cast active ($mode)" else "Play command rejected")
             }
         }.onFailure { t ->

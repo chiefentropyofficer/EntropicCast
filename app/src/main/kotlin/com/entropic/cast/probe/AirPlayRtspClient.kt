@@ -141,10 +141,12 @@ class AirPlayRtspClient(
     fun sendKeepAlive(): Boolean = synchronized(ioLock) {
         val snapshot: Pair<RtspWire, String> = synchronized(stateLock) {
             if (!connected.get()) null
-            else activeWire?.let { it to currentSessionId }
+            else activeWire?.let {
+                ioInFlight.set(true)
+                it to currentSessionId
+            }
         } ?: return@synchronized false
         val (wire, sessionId) = snapshot
-        ioInFlight.set(true)
         try {
             wire.send("OPTIONS * RTSP/1.0\r\n" +
                 "CSeq: ${nextCseq()}\r\n" +

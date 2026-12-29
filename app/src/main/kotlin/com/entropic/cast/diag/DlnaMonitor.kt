@@ -88,7 +88,14 @@ class DlnaMonitor(
         }
 
         val avUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/control"
-        val ctrlPort = runCatching { URL(avUrl).port }.getOrNull()?.takeIf { it > 0 } ?: targetPort
+        val ctrlPort = runCatching {
+            val u = URL(avUrl)
+            when {
+                u.port > 0 -> u.port
+                u.protocol.equals("https", ignoreCase = true) -> 443
+                else -> 80
+            }
+        }.getOrDefault(targetPort)
 
         runCatching {
             executor.execute {
@@ -228,10 +235,12 @@ class DlnaMonitor(
                                 sid = line.substringAfter(':').trim()
                             }
                         }
-                        if (sid != null && sessionGen.get() == myGen) {
-                            subscriptionSid = sid
-                            subscriptionHost = targetHost
-                            subscriptionPort = targetPort
+                        synchronized(lifecycleLock) {
+                            if (sid != null && sessionGen.get() == myGen) {
+                                subscriptionSid = sid
+                                subscriptionHost = targetHost
+                                subscriptionPort = targetPort
+                            }
                         }
                         SessionTimeline.rx("UPNP_SUB", "resp=[$resp] sid=${sid ?: "none"}", connId)
                     }

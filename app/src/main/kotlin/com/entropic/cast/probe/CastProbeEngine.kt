@@ -101,6 +101,11 @@ class CastProbeEngine(
 
                     val mdns = NetworkDiscovery.discoverMdnsAirPlay(wifiManager, onLog = onLog)
                     if (probeGen.get() != myGen) return@submit
+                    val targetMdns = if (host.isNotBlank()) {
+                        mdns.filter { it.startsWith("$host ") || it.startsWith("$host(") }
+                    } else {
+                        mdns
+                    }
 
                     val sweepList = (SWEEP_PORTS + extraPorts.filter { it in 1..65535 }).distinct().sorted()
                     val openPorts = ArrayList<Int>()
@@ -118,6 +123,10 @@ class CastProbeEngine(
                                 return@submit
                             }
                             val open = runCatching { f.get() }.getOrDefault(false)
+                            if (probeGen.get() != myGen) {
+                                futures.forEach { it.second.cancel(true) }
+                                return@submit
+                            }
                             if (open) {
                                 openPorts += p
                                 log(ProbeLevel.OK, "$p", "TCP OPEN on $host:$p")
@@ -129,21 +138,30 @@ class CastProbeEngine(
                             log(ProbeLevel.INFO, "SCAN", "Open ports on $host: ${openPorts.joinToString(", ")}")
                             for (p in openPorts) {
                                 if (probeGen.get() != myGen) return@submit
+                                if (p == 8009 || p == 443) {
+                                    portResults[p] = PortProbeResult(p, "TLS", PortVerdict.OPEN_SERVICE, "TLS/binary port open", 0L)
+                                    log(ProbeLevel.OK, "$p", "TLS port OPEN on $host:$p (skipping plaintext GET)")
+                                    continue
+                                }
                                 val path = if (p == 7000 || p == 7100) "/info" else "/"
                                 portResults[p] = probeHttpRaw(host, p, path)
+                                if (probeGen.get() != myGen) return@submit
                             }
-                            if (openPorts.size >= 15 && portResults.values.all { it.verdict == PortVerdict.CLOSED_OR_REFUSED }) {
+                            val probedHttp = portResults.values.filter { it.protocol == "HTTP" }
+                            if (probedHttp.size >= 15 && probedHttp.all { it.verdict == PortVerdict.CLOSED_OR_REFUSED }) {
                                 log(
                                     ProbeLevel.WARN,
                                     "SCAN",
-                                    "All ${openPorts.size} open ports reset on GET — local VPN/firewall proxy may be intercepting probes"
+                                    "All ${probedHttp.size} HTTP-probed open ports reset on GET — local VPN/firewall proxy may be intercepting probes"
                                 )
                             }
                             if (7000 in openPorts && portResults[7000]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
                                 airPlayFacts = probeAirPlayReadOnly(host)
+                                if (probeGen.get() != myGen) return@submit
                             }
                             if (7100 in openPorts && portResults[7100]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
                                 val xml7100 = probeHttpRaw(host, 7100, "/stream.xml")
+                                if (probeGen.get() != myGen) return@submit
                                 port7100DirectXmlOk = xml7100.summary.contains("200 OK", ignoreCase = true)
                             }
                         }
@@ -151,17 +169,19 @@ class CastProbeEngine(
                         log(ProbeLevel.WARN, "SCAN", "Skipping TCP sweep — no target/gateway IP available")
                     }
 
+                    if (probeGen.get() != myGen) return@submit
                     val verifiedOpenPorts = openPorts.filter { portResults[it]?.verdict != PortVerdict.CLOSED_OR_REFUSED }
-                    val summary = "Open=${verifiedOpenPorts.size} ports | SSDP=${targetLocs.size}/${allLocs.size} loc(s) | mDNS=${mdns.size}"
+                    val summary = "Open=${verifiedOpenPorts.size} ports | SSDP=${targetLocs.size}/${allLocs.size} loc(s) | mDNS=${targetMdns.size}/${mdns.size}"
                     val updated = vectorRef.updateAndGet {
                         it.copy(
                             targetHost = host,
                             openPorts = verifiedOpenPorts,
                             ssdpLocations = targetLocs,
-                            mdnsReplies = mdns,
+                            mdnsReplies = targetMdns,
                             lastReason = summary
                         )
                     }
+                    if (probeGen.get() != myGen) return@submit
                     onVectorUpdate(updated)
                     onSinkSnapshot?.invoke(
                         SinkProbeSnapshot(
@@ -169,7 +189,7 @@ class CastProbeEngine(
                             openPorts = verifiedOpenPorts,
                             portResults = portResults,
                             ssdpLocations = targetLocs,
-                            mdnsReplies = mdns,
+                            mdnsReplies = targetMdns,
                             upnpUdn = upnpMeta.udn,
                             upnpFriendlyName = upnpMeta.friendlyName,
                             upnpModelName = upnpMeta.modelName,
@@ -350,7 +370,9 @@ class CastProbeEngine(
         if (serverInfo.isNotBlank()) {
             HEADER_SERVER_RX.find(serverInfo)?.groupValues?.get(1)?.trim()?.let { serverHeader = it }
             PLIST_FEATURES_RX.find(serverInfo)?.groupValues?.get(1)?.trim()?.let { featuresHex = it }
-            if (serverInfo.contains("403 Forbidden", true) || serverInfo.contains("fairplay", true)) {
+            if (serverInfo.contains("403 Forbidden", true) ||
+                Regex("<key>fairPlay</key>\\s*<true\\s*/>", RegexOption.IGNORE_CASE).containsMatchIn(serverInfo)
+            ) {
                 requiresFairPlay = true
             }
         }
@@ -363,7 +385,7 @@ class CastProbeEngine(
             if (serverHeader.isBlank()) {
                 HEADER_SERVER_RX.find(options)?.groupValues?.get(1)?.trim()?.let { serverHeader = it }
             }
-            if (options.contains("403 Forbidden", true) || options.contains("453 Not Enough", true)) {
+            if (options.contains("403 Forbidden", true)) {
                 requiresFairPlay = true
             }
         }

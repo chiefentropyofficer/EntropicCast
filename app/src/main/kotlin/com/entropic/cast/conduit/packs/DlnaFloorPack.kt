@@ -10,7 +10,7 @@ import com.entropic.cast.stream.MuxProfile
 
 /**
  * DLNA/UPnP AVTransport viewing-floor pack (~14-15s latency floor).
- * Preserves MuxProfile.MPEG_TS verbatim (1 h sized CBR stream, 1,799,999,928 B).
+ * Preserves MuxProfile.MPEG_TS verbatim (1 h sized CBR stream, 1,799,999,984 B).
  */
 object DlnaFloorPack : ReceiverPack {
     override val packId = "dlna_floor"
@@ -28,7 +28,7 @@ object DlnaFloorPack : ReceiverPack {
                 description = "Unauthenticated UPnP MediaRenderer endpoint.",
                 priority = 70,
                 requires = { v, caps -> CastCapToken.LINK_READY in caps && v.hasDlnaPort },
-                provides = setOf(CastCapToken.TRUST_OPEN),
+                provides = setOf(CastCapToken.TRUST_OPEN, CastCapToken.TRUST_DLNA_OPEN),
                 weightPoints = 10,
                 realizationRatio = 0.80
             )
@@ -42,7 +42,7 @@ object DlnaFloorPack : ReceiverPack {
                 title = "UPnP SetAVTransportURI + Play",
                 description = "Starts playback via AVTransport SOAP controlURL.",
                 priority = 60,
-                requires = { v, caps -> CastCapToken.TRUST_OPEN in caps && v.hasDlnaPort },
+                requires = { v, caps -> CastCapToken.TRUST_DLNA_OPEN in caps && v.hasDlnaPort },
                 provides = setOf(CastCapToken.UPNP_AVTRANSPORT_READY),
                 params = mapOf("controlUrl" to vec.avTransportControlUrl),
                 latencyClass = LatencyClass.VIEWING_FLOOR,
@@ -86,7 +86,7 @@ object DlnaFloorPack : ReceiverPack {
                 slot = CastSlot.PACK,
                 packId = packId,
                 title = "Sized MPEG-TS (1h CBR)",
-                description = "PID 0x1FFF null-padded 1,799,999,928 B MPEG-TS stream.",
+                description = "PID 0x1FFF null-padded 1,799,999,984 B MPEG-TS stream.",
                 priority = 70,
                 requires = { _, caps -> CastCapToken.UPNP_AVTRANSPORT_READY in caps && CastCapToken.ENC_CBR_READY in caps },
                 provides = setOf(CastCapToken.PACK_TS_SIZED_READY),

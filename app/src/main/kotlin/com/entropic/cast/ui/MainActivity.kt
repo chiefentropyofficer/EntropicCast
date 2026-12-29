@@ -70,6 +70,8 @@ class MainActivity : Activity() {
     private lateinit var audit: com.entropic.cast.diag.AuditRunner
     private lateinit var conduit: CastConduitCoordinator
     private lateinit var lanScanner: LanReceiverScanner
+    @Volatile private var activeConduitFp: String? = null
+    @Volatile private var activeConduitKey: String? = null
 
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
@@ -160,8 +162,16 @@ class MainActivity : Activity() {
 
         activeTab = if (intent?.action == ACTION_OPEN_PICKER) CastNavSlot.TARGETS else CastNavSlot.CAST
         setContentView(buildRootLayout())
-        castHandler.onActiveModeChanged = { postUi { refreshCastButtons() } }
+        castHandler.onActiveModeChanged = { mode ->
+            if (mode == null) {
+                activeConduitFp = null
+                activeConduitKey = null
+            }
+            postUi { refreshCastButtons() }
+        }
         castHandler.onCastStopped = { mode, reason ->
+            activeConduitFp = null
+            activeConduitKey = null
             autoAppendToMasterLog("ABORT", "mode=${mode.label} reason=$reason")
         }
         selectTab(activeTab)
@@ -355,7 +365,21 @@ class MainActivity : Activity() {
         col.addView(
             makeActionButton("Handshake", DatumTokens.PLATE, DatumTokens.INK) {
                 refreshActiveLink()
-                showTrackedDialog(HandshakeConsoleDialog.show(this, hostInput.text.toString().trim()))
+                val h = hostInput.text.toString().trim()
+                val vec = conduit.currentVector()
+                val discoveredPort = if (vec != null && vec.targetHost == h && vec.avTransportControlUrl.isNotBlank()) {
+                    runCatching {
+                        val u = java.net.URL(vec.avTransportControlUrl)
+                        when {
+                            u.port > 0 -> u.port
+                            u.protocol.equals("https", ignoreCase = true) -> 443
+                            else -> 80
+                        }
+                    }.getOrDefault(60099)
+                } else {
+                    60099
+                }
+                showTrackedDialog(HandshakeConsoleDialog.show(this, h, discoveredPort))
             },
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -386,8 +410,13 @@ class MainActivity : Activity() {
             context = this,
             onLog = { entry -> appendLog(entry) },
             onMarkerRecorded = { stateName, kb ->
-                val detail = if (kb.isNotBlank()) "kb=$kb" else stateName
-                conduit.onVisualFeedback(stateName, detail)?.let { updateConduitUi(it) }
+                val fp = activeConduitFp
+                val key = activeConduitKey
+                if (fp != null && key != null) {
+                    val detail = if (kb.isNotBlank()) "kb=$kb" else stateName
+                    conduit.onVisualFeedback(stateName, detail, expectedFingerprint = fp, expectedAdapterKey = key)
+                        ?.let { updateConduitUi(it) }
+                }
             }
         ).apply {
             visibility = if (markersExpanded) View.VISIBLE else View.GONE
@@ -596,12 +625,16 @@ class MainActivity : Activity() {
             launchConduitCandidate()
         }
         val sealBtn = makeActionButton("Seal current", DatumTokens.PLATE, DatumTokens.INK) {
+            if (conduit.currentVector() == null) {
+                Toast.makeText(this, "Probe a target first", Toast.LENGTH_SHORT).show()
+                return@makeActionButton
+            }
             val snap = conduit.sealCurrentManual()
             if (snap != null) {
                 updateConduitUi(snap)
                 Toast.makeText(this, "Sealed adapter for ${snap.label}", Toast.LENGTH_SHORT).show()
             } else {
-                Toast.makeText(this, "Probe a target first", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Failed saving sealed adapter", Toast.LENGTH_SHORT).show()
             }
         }
         conduitContent.addView(makeActionRow(autoCastBtn, sealBtn))
@@ -954,8 +987,10 @@ class MainActivity : Activity() {
             startActivityForResult(mpMgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
             return
         }
+        activeConduitFp = null
+        activeConduitKey = null
         val accepted = castLauncher.startCast(mode, host, linkInfoText.text.toString())
-        Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start already pending", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start refused or already pending", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshCastButtons() {
@@ -1169,13 +1204,18 @@ class MainActivity : Activity() {
     }
 
     private fun launchConduitCandidate() {
-        val (cand, _) = conduit.currentCandidate() ?: run {
+        val (cand, box) = conduit.currentCandidate() ?: run {
             Toast.makeText(this, "Probe a target first to solve adapters", Toast.LENGTH_SHORT).show()
             return
         }
         val host = hostInput.text.toString().trim()
         if (host.isEmpty() || host == "0.0.0.0" || host == "255.255.255.255" || host.any { it.isWhitespace() }) {
             Toast.makeText(this, "Enter or select a valid target IP first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val solvedHost = conduit.currentVector()?.targetHost.orEmpty()
+        if (solvedHost.isNotBlank() && solvedHost != host) {
+            Toast.makeText(this, "Target IP changed — probe $host first", Toast.LENGTH_SHORT).show()
             return
         }
         if (cand.laneKey() == "airplay") {
@@ -1185,16 +1225,25 @@ class MainActivity : Activity() {
                 return
             }
             pendingConduitCast = true
-            @Suppress("DEPRECATION")
-            startActivityForResult(mpMgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(mpMgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+            } catch (t: Throwable) {
+                pendingConduitCast = false
+                Toast.makeText(this, "Screen capture prompt failed: ${t.message}", Toast.LENGTH_SHORT).show()
+            }
             return
         }
-        val (_, box) = conduit.currentCandidate() ?: return
-        conduit.markLaunching(cand)
+        val launchedFp = cand.fingerprint
         val ok = castLauncher.startAdapter(
             cand, host, box, capture = null,
-            onTransientCooldown = { reason, detail -> conduit.recordTransientCooldown(reason, detail) }
+            onTransientCooldown = { reason, detail -> conduit.recordTransientCooldown(reason, detail, launchedFp) }
         )
+        if (ok) {
+            activeConduitFp = launchedFp
+            activeConduitKey = cand.adapterKey
+            conduit.markLaunching(cand)
+        }
         Toast.makeText(this, if (ok) "Launching ${cand.shortLabel()}" else "Start refused", Toast.LENGTH_SHORT).show()
     }
 
@@ -1226,21 +1275,32 @@ class MainActivity : Activity() {
             val host = hostInput.text.toString().trim()
             val accepted = if (useConduit) {
                 val pair = conduit.currentCandidate()
-                if (pair != null) {
-                    conduit.markLaunching(pair.first)
-                    castLauncher.startAdapter(
+                val solvedHost = conduit.currentVector()?.targetHost.orEmpty()
+                if (pair != null && pair.first.laneKey() == "airplay" && (solvedHost.isBlank() || solvedHost == host)) {
+                    val launchedFp = pair.first.fingerprint
+                    val ok = castLauncher.startAdapter(
                         pair.first, host, pair.second, perm,
-                        onTransientCooldown = { reason, detail -> conduit.recordTransientCooldown(reason, detail) }
+                        onTransientCooldown = { reason, detail -> conduit.recordTransientCooldown(reason, detail, launchedFp) }
                     )
+                    if (ok) {
+                        activeConduitFp = launchedFp
+                        activeConduitKey = pair.first.adapterKey
+                        conduit.markLaunching(pair.first)
+                    }
+                    ok
                 } else {
+                    activeConduitFp = null
+                    activeConduitKey = null
                     castLauncher.startCast(CastStreamHandler.Mode.AIRPLAY, host, linkInfoText.text.toString(), perm)
                 }
             } else {
+                activeConduitFp = null
+                activeConduitKey = null
                 castLauncher.startCast(CastStreamHandler.Mode.AIRPLAY, host, linkInfoText.text.toString(), perm)
             }
             Toast.makeText(
                 this,
-                if (accepted) "Starting AirPlay screen mirroring..." else "AirPlay start already pending",
+                if (accepted) "Starting AirPlay screen mirroring..." else "AirPlay start refused or already pending",
                 Toast.LENGTH_SHORT
             ).show()
         } else {

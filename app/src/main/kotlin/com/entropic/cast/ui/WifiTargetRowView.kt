@@ -245,11 +245,14 @@ object WifiTargetRowView {
             background = DatumDrawables.flatPlate(context, DatumTokens.SIGNAL, DatumTokens.SIGNAL, DatumTokens.RADIUS_WELL_DP)
             setOnClickListener {
                 val pw = pwInput.text.toString()
-                if (pw.length < 8) {
-                    pwInput.error = "WPA passphrase must be at least 8 characters"
-                } else {
-                    dialog.dismiss()
-                    onConnect(pw)
+                when {
+                    pw.length < 8 -> pwInput.error = "WPA passphrase must be at least 8 characters"
+                    pw.length > 63 -> pwInput.error = "WPA passphrase must be at most 63 characters"
+                    pw.any { it.code !in 32..126 } -> pwInput.error = "WPA passphrase must use printable ASCII characters"
+                    else -> {
+                        dialog.dismiss()
+                        onConnect(pw)
+                    }
                 }
             }
         })

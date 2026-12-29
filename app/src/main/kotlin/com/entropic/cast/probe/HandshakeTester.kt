@@ -34,6 +34,7 @@ object HandshakeTester {
     fun run(
         context: Context,
         targetHost: String,
+        dlnaPort: Int = 60099,
         onLine: (String) -> Unit,
         onComplete: (savedName: String, fullReport: String) -> Unit
     ) {
@@ -59,11 +60,12 @@ object HandshakeTester {
             return
         }
 
-        // --- 1. DLNA / UPnP (60099) ---
-        emit("--- [1] DLNA / UPnP (http://$host:60099/) ---")
-        val dlnaServices = probeDlnaAndSoap(host, 60099, ::emit)
+        // --- 1. DLNA / UPnP ---
+        val effDlnaPort = if (dlnaPort in 1..65535) dlnaPort else 60099
+        emit("--- [1] DLNA / UPnP (http://$host:$effDlnaPort/) ---")
+        val dlnaServices = probeDlnaAndSoap(host, effDlnaPort, ::emit)
         if (dlnaServices.isEmpty()) {
-            emit("[INFO] No UPnP services parsed from port 60099.")
+            emit("[INFO] No UPnP services parsed from port $effDlnaPort.")
         }
         emit("")
 

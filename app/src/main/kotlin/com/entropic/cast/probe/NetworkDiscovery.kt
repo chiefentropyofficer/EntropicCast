@@ -109,31 +109,46 @@ object NetworkDiscovery {
         val mdnsGroup = InetAddress.getByName("224.0.0.251")
         try {
             val queries = listOf(
-                buildDnsPtrQuery("_airplay._tcp.local"),
-                buildDnsPtrQuery("_raop._tcp.local"),
-                buildDnsPtrQuery("_googlecast._tcp.local"),
-                buildDnsPtrQuery("_entropicsink._tcp.local")
+                buildDnsPtrQuery("_airplay._tcp.local", unicastResponse = false),
+                buildDnsPtrQuery("_raop._tcp.local", unicastResponse = false),
+                buildDnsPtrQuery("_googlecast._tcp.local", unicastResponse = false),
+                buildDnsPtrQuery("_entropicsink._tcp.local", unicastResponse = false)
             )
 
-            val sock: DatagramSocket = runCatching {
-                MulticastSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(5353))
-                    joinGroup(mdnsGroup)
-                    mcastSock = this
+            var sock: DatagramSocket? = null
+            runCatching {
+                val ms = MulticastSocket(null)
+                try {
+                    ms.reuseAddress = true
+                    ms.bind(InetSocketAddress(5353))
+                    ms.joinGroup(mdnsGroup)
+                    mcastSock = ms
+                    sock = ms
                     joined = true
-                }
-            }.getOrElse {
-                DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(0))
+                } catch (t: Throwable) {
+                    runCatching { ms.close() }
+                    throw t
                 }
             }
+            val activeSock: DatagramSocket = sock ?: DatagramSocket(null).apply {
+                reuseAddress = true
+                bind(InetSocketAddress(0))
+            }
+            val activeQueries = if (joined) {
+                queries
+            } else {
+                listOf(
+                    buildDnsPtrQuery("_airplay._tcp.local", unicastResponse = true),
+                    buildDnsPtrQuery("_raop._tcp.local", unicastResponse = true),
+                    buildDnsPtrQuery("_googlecast._tcp.local", unicastResponse = true),
+                    buildDnsPtrQuery("_entropicsink._tcp.local", unicastResponse = true)
+                )
+            }
 
-            sock.use { s ->
+            activeSock.use { s ->
                 try {
                     s.soTimeout = 500
-                    for (q in queries) s.send(DatagramPacket(q, q.size, mdnsGroup, 5353))
+                    for (q in activeQueries) s.send(DatagramPacket(q, q.size, mdnsGroup, 5353))
                     onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "mDNS", "Queried _airplay, _raop, _googlecast, _entropicsink (${if (joined) "multicast:5353" else "unicast:ephemeral"})"))
 
                     val buf = ByteArray(2048)
@@ -147,7 +162,11 @@ object NetworkDiscovery {
                             if (!qr) continue
                             val src = pkt.address?.hostAddress.orEmpty()
                             val ascii = extractPrintableAscii(pkt.data, pkt.offset, pkt.length)
-                            val line = "$src (${pkt.length}B): ${ascii.take(140)}"
+                            val lower = ascii.lowercase(Locale.ROOT)
+                            val matchesCast = "_airplay" in lower || "_raop" in lower ||
+                                "_googlecast" in lower || "_entropicsink" in lower
+                            if (!matchesCast) continue
+                            val line = "$src (${pkt.length}B): ${ascii.take(360)}"
                             if (replies.add(line)) {
                                 onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "mDNS", line))
                             }
@@ -183,7 +202,7 @@ object NetworkDiscovery {
         return map
     }
 
-    private fun buildDnsPtrQuery(name: String): ByteArray {
+    private fun buildDnsPtrQuery(name: String, unicastResponse: Boolean): ByteArray {
         val out = ByteArrayOutputStream()
         // Header: ID=0, Flags=0, QDCOUNT=1, AN/NS/AR=0
         out.write(byteArrayOf(0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0))
@@ -194,7 +213,8 @@ object NetworkDiscovery {
         }
         out.write(0) // root terminator
         out.write(byteArrayOf(0, 12)) // QTYPE = PTR
-        out.write(byteArrayOf(0x80.toByte(), 1)) // QCLASS = IN + unicast-response bit (QU)
+        val qclassHigh = if (unicastResponse) 0x80.toByte() else 0x00.toByte()
+        out.write(byteArrayOf(qclassHigh, 1)) // QCLASS = IN (+ QU only on ephemeral socket)
         return out.toByteArray()
     }
 

@@ -19,7 +19,7 @@ fun main() {
     val len = profile.declaredContentLengthBytes ?: -1L
 
     assertCheck("MPEG-TS declares Content-Length", profile.declareLength && len > 0L, "len=$len")
-    assertCheck("MPEG-TS Content-Length is 1 hour @ 4 Mbps (1,799,999,928 B)", len == 1_799_999_928L, "len=$len")
+    assertCheck("MPEG-TS Content-Length is 1 hour @ 4 Mbps (1,799,999,984 B)", len == 1_799_999_984L, "len=$len")
     assertCheck("MPEG-TS Content-Length < 2^31", len < (1L shl 31), "len=$len")
     assertCheck("MPEG-TS Content-Length is multiple of 188", len % 188L == 0L, "rem=${len % 188L}")
     assertCheck("MPEG-TS serves at /stream.ts", profile.streamPath == "/stream.ts", profile.streamPath)

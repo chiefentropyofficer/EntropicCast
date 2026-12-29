@@ -48,9 +48,11 @@ class WifiTargetManager(private val context: Context) {
     private val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private val cbLock = Any()
+    private val keyLock = Any()
     private var scanReceiver: BroadcastReceiver? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var pendingLinkReport: Runnable? = null
+    @Volatile private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var pendingLinkReport: Runnable? = null
     @Volatile var boundNetwork: Network? = null
         private set
 
@@ -96,18 +98,20 @@ class WifiTargetManager(private val context: Context) {
         // One-time migration from legacy plaintext hashCode key.
         val legacyKey = legacyKeyForSsid(ssid)
         val legacyVal = prefs.getString(legacyKey, null)?.takeIf { it.isNotEmpty() } ?: return null
-        savePasswordFor(ssid, legacyVal)
-        prefs.edit().remove(legacyKey).apply()
+        if (savePasswordFor(ssid, legacyVal)) {
+            prefs.edit().remove(legacyKey).apply()
+        }
         return legacyVal
     }
 
-    fun savePasswordFor(ssid: String, password: String) {
-        if (ssid.isBlank() || password.isEmpty()) return
-        val encrypted = encryptSecret(password) ?: return
+    fun savePasswordFor(ssid: String, password: String): Boolean {
+        if (ssid.isBlank() || password.isEmpty()) return false
+        val encrypted = encryptSecret(password) ?: return false
         prefs.edit()
             .putString(encKeyForSsid(ssid), encrypted)
             .remove(legacyKeyForSsid(ssid))
             .apply()
+        return true
     }
 
     fun forgetPasswordFor(ssid: String) {
@@ -262,31 +266,39 @@ class WifiTargetManager(private val context: Context) {
         onStatus: (ok: Boolean, message: String, gatewayIp: String?) -> Unit
     ) {
         releaseBoundNetwork()
-        val specBuilder = WifiNetworkSpecifier.Builder().setSsid(ssid)
-        if (!password.isNullOrEmpty()) {
-            if (isWpa3Only(ssid)) {
-                specBuilder.setWpa3Passphrase(password)
-            } else {
-                specBuilder.setWpa2Passphrase(password)
+        val request = try {
+            val specBuilder = WifiNetworkSpecifier.Builder().setSsid(ssid)
+            if (!password.isNullOrEmpty()) {
+                if (isWpa3Only(ssid)) {
+                    specBuilder.setWpa3Passphrase(password)
+                } else {
+                    specBuilder.setWpa2Passphrase(password)
+                }
             }
+            NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(specBuilder.build())
+                .build()
+        } catch (err: IllegalArgumentException) {
+            onStatus(false, "Invalid Wi-Fi passphrase: ${err.message ?: "must be 8-63 ASCII characters"}", null)
+            return
         }
-
-        val request = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .setNetworkSpecifier(specBuilder.build())
-            .build()
 
         val reported = AtomicBoolean(false)
         lateinit var cb: ConnectivityManager.NetworkCallback
 
         fun emitConnectedIfReady(force: Boolean) {
-            if (networkCallback !== cb) return
+            val isActive = synchronized(cbLock) { networkCallback === cb }
+            if (!isActive) return
             val link = inspectActiveWifiLink()
             if (!force && link.phoneIp.isBlank() && link.gatewayIp.isBlank()) return
             if (!reported.compareAndSet(false, true)) return
-            pendingLinkReport?.let { mainHandler.removeCallbacks(it) }
-            pendingLinkReport = null
+            synchronized(cbLock) {
+                if (networkCallback !== cb) return
+                pendingLinkReport?.let { mainHandler.removeCallbacks(it) }
+                pendingLinkReport = null
+            }
             if (!password.isNullOrEmpty()) savePasswordFor(ssid, password)
             val gw = link.gatewayIp.takeIf { it.isNotBlank() }
             onStatus(true, "Bound to $ssid (phone=${link.phoneIp.ifBlank { "?" }}, gw=${gw ?: "unknown"})", gw)
@@ -294,53 +306,85 @@ class WifiTargetManager(private val context: Context) {
 
         cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (networkCallback !== this) return
-                boundNetwork = network
-                connectivityManager.bindProcessToNetwork(network)
+                synchronized(cbLock) {
+                    if (networkCallback !== this) return
+                    boundNetwork = network
+                    connectivityManager.bindProcessToNetwork(network)
+                }
                 emitConnectedIfReady(force = false)
                 if (!reported.get()) {
                     val fallback = Runnable { emitConnectedIfReady(force = true) }
-                    pendingLinkReport = fallback
-                    mainHandler.postDelayed(fallback, LINK_PROPS_GRACE_MS)
+                    val posted = synchronized(cbLock) {
+                        if (networkCallback !== this) false
+                        else {
+                            pendingLinkReport?.let { mainHandler.removeCallbacks(it) }
+                            pendingLinkReport = fallback
+                            true
+                        }
+                    }
+                    if (posted) mainHandler.postDelayed(fallback, LINK_PROPS_GRACE_MS)
                 }
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
-                if (networkCallback !== this || boundNetwork != network) return
+                val active = synchronized(cbLock) { networkCallback === this && boundNetwork == network }
+                if (!active) return
                 emitConnectedIfReady(force = false)
             }
 
             override fun onUnavailable() {
-                if (networkCallback !== this) return
+                val mine = synchronized(cbLock) {
+                    if (networkCallback !== this) false
+                    else {
+                        pendingLinkReport?.let { mainHandler.removeCallbacks(it) }
+                        pendingLinkReport = null
+                        networkCallback = null
+                        true
+                    }
+                }
+                if (!mine) return
                 onStatus(false, "Network unavailable, cancelled, or passkey rejected", null)
             }
 
             override fun onLost(network: Network) {
-                if (networkCallback !== this) return
-                pendingLinkReport?.let { mainHandler.removeCallbacks(it) }
-                pendingLinkReport = null
-                if (boundNetwork == network) {
-                    boundNetwork = null
-                    connectivityManager.bindProcessToNetwork(null)
+                val mine = synchronized(cbLock) {
+                    if (networkCallback !== this) false
+                    else {
+                        pendingLinkReport?.let { mainHandler.removeCallbacks(it) }
+                        pendingLinkReport = null
+                        networkCallback = null
+                        if (boundNetwork == network) {
+                            boundNetwork = null
+                            connectivityManager.bindProcessToNetwork(null)
+                        }
+                        true
+                    }
                 }
+                if (!mine) return
+                runCatching { connectivityManager.unregisterNetworkCallback(this) }
                 onStatus(false, "Receiver network link lost", null)
             }
         }
-        networkCallback = cb
+        synchronized(cbLock) { networkCallback = cb }
         runCatching {
             connectivityManager.requestNetwork(request, cb, CONNECT_TIMEOUT_MS)
         }.onFailure { err ->
-            if (networkCallback === cb) networkCallback = null
+            synchronized(cbLock) {
+                if (networkCallback === cb) networkCallback = null
+            }
             onStatus(false, "requestNetwork failed: ${err.message}", null)
         }
     }
 
     fun releaseBoundNetwork() {
-        pendingLinkReport?.let { mainHandler.removeCallbacks(it) }
-        pendingLinkReport = null
-        val cb = networkCallback
-        networkCallback = null
-        boundNetwork = null
+        val cb: ConnectivityManager.NetworkCallback?
+        synchronized(cbLock) {
+            pendingLinkReport?.let { mainHandler.removeCallbacks(it) }
+            pendingLinkReport = null
+            cb = networkCallback
+            networkCallback = null
+            boundNetwork = null
+        }
         if (cb != null) runCatching { connectivityManager.unregisterNetworkCallback(cb) }
         runCatching { connectivityManager.bindProcessToNetwork(null) }
     }
@@ -373,7 +417,7 @@ class WifiTargetManager(private val context: Context) {
         return "pw2_${digest.joinToString("") { "%02x".format(Locale.ROOT, it) }}"
     }
 
-    private fun getOrCreateKey(): SecretKey {
+    private fun getOrCreateKey(): SecretKey = synchronized(keyLock) {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing

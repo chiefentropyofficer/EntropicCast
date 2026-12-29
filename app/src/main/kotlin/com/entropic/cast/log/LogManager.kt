@@ -139,46 +139,80 @@ object LogManager {
         }
     }
 
+    private val cachedMediaStoreUris = java.util.concurrent.ConcurrentHashMap<String, Uri>()
+
     private fun appendViaMediaStore(context: Context, fileName: String, text: ByteArray): Boolean {
         val resolver = context.contentResolver
         val uri = MediaStore.Downloads.EXTERNAL_CONTENT_URI
         val downloadsRel = Environment.DIRECTORY_DOWNLOADS
         val downloadsRelSlash = "$downloadsRel/"
 
+        val cached = cachedMediaStoreUris[fileName]
+        if (cached != null) {
+            val ok = try {
+                resolver.openOutputStream(cached, "wa")?.use { out ->
+                    out.write(text)
+                    out.flush()
+                    true
+                } ?: false
+            } catch (t: Throwable) {
+                logSaveError(context, "MediaStore cached write failed ($fileName): ${t.message}")
+                false
+            }
+            if (ok) return true
+            cachedMediaStoreUris.remove(fileName)
+        }
+
         val projection = arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.RELATIVE_PATH)
         val selection = "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
         val selectionArgs = arrayOf(fileName, "$downloadsRel%")
 
         var existingUri: Uri? = null
-        resolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
-            val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
-            val relIdx = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
-            while (cursor.moveToNext()) {
-                val rel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty() else downloadsRelSlash
-                if (rel == downloadsRel || rel == downloadsRelSlash) {
-                    existingUri = ContentUris.withAppendedId(uri, cursor.getLong(idIdx))
-                    break
+        runCatching {
+            resolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                val relIdx = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
+                while (cursor.moveToNext()) {
+                    val rel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty() else downloadsRelSlash
+                    if (rel == downloadsRel || rel == downloadsRelSlash) {
+                        existingUri = ContentUris.withAppendedId(uri, cursor.getLong(idIdx))
+                        break
+                    }
                 }
             }
         }
 
+        var insertedNew = false
         val targetUri = existingUri ?: run {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 put(MediaStore.Downloads.MIME_TYPE, "text/plain")
                 put(MediaStore.Downloads.RELATIVE_PATH, downloadsRel)
             }
+            insertedNew = true
             resolver.insert(uri, values)
         } ?: return false
 
         // "wa" mode = write & append (documented ContentResolver mode).
-        return runCatching {
-            resolver.openOutputStream(targetUri, "wa")?.use { out ->
+        return try {
+            val ok = resolver.openOutputStream(targetUri, "wa")?.use { out ->
                 out.write(text)
                 out.flush()
                 true
             } ?: false
-        }.getOrDefault(false)
+            if (ok) {
+                cachedMediaStoreUris[fileName] = targetUri
+            } else if (insertedNew) {
+                runCatching { resolver.delete(targetUri, null, null) }
+            }
+            ok
+        } catch (t: Throwable) {
+            if (insertedNew) {
+                runCatching { resolver.delete(targetUri, null, null) }
+            }
+            logSaveError(context, "MediaStore write failed ($fileName): ${t.message}")
+            false
+        }
     }
 
     private fun appendViaMediaStore(context: Context, fileName: String, text: String): Boolean =
@@ -205,7 +239,8 @@ object LogManager {
     }
 
     private fun logSaveError(context: Context, errorDetails: String) {
-        val text = "[${dateFmt.format(Date())}] SAVE_ERROR: $errorDetails\n"
+        val stamp = synchronized(dateFmt) { dateFmt.format(Date()) }
+        val text = "[$stamp] SAVE_ERROR: $errorDetails\n"
         runCatching {
             val file = File(context.filesDir, SAVE_ERROR_FILENAME)
             FileOutputStream(file, true).use { out -> out.write(text.toByteArray(Charsets.UTF_8)) }

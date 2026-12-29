@@ -118,17 +118,34 @@ class AuditRunner(
     private fun dlna(host: String, mode: String) {
         server.stopServer(); sleepCheckingStop(1500)
         if (stopRequested) return
-        server.pushDlnaTestCast(host, mode = mode) { ok, msg -> log("DLNA", "ok=$ok $msg") }
-        sleepCheckingStop(if (mode == "hls") 9000 else 2000)
-        repeat(15) { i ->
-            if (stopRequested) { log("DLNA", "poll loop aborted - stop requested"); return }
-            val t = soap(host, "GetTransportInfo")
-            val p = soap(host, "GetPositionInfo")
-            log("DLNA", "t=$i state=${tag(t, "CurrentTransportState")} status=${tag(t, "CurrentTransportStatus")} " +
-                "pos=${tag(p, "RelTime")} dur=${tag(p, "TrackDuration")}")
-            sleepCheckingStop(1000)
+        val started = java.util.concurrent.CountDownLatch(1)
+        var okStart = false
+        try {
+            server.pushDlnaTestCast(host, mode = mode) { ok, msg ->
+                okStart = ok
+                log("DLNA", "ok=$ok $msg")
+                started.countDown()
+            }
+            val deadline = SystemClock.elapsedRealtime() + if (mode == "hls") 35_000L else 22_000L
+            while (!stopRequested && SystemClock.elapsedRealtime() < deadline) {
+                if (started.await(200, java.util.concurrent.TimeUnit.MILLISECONDS)) break
+            }
+            if (!okStart || stopRequested) {
+                if (stopRequested) log("DLNA", "aborted before playback start")
+                return
+            }
+            repeat(15) { i ->
+                if (stopRequested) { log("DLNA", "poll loop aborted - stop requested"); return }
+                val t = soap(host, "GetTransportInfo")
+                val p = soap(host, "GetPositionInfo")
+                log("DLNA", "t=$i state=${tag(t, "CurrentTransportState")} status=${tag(t, "CurrentTransportStatus")} " +
+                    "pos=${tag(p, "RelTime")} dur=${tag(p, "TrackDuration")}")
+                sleepCheckingStop(1000)
+            }
+        } finally {
+            soap(host, "Stop")
+            server.stopServer()
         }
-        soap(host, "Stop"); server.stopServer()
     }
 
     private fun tag(xml: String, name: String) =
@@ -291,6 +308,7 @@ class AuditRunner(
             var sent = 0; var bytes = 0L; var maxIdr = 0; var maxWrite = 0L
             var encSum = 0L; var encMax = 0L
             var nextBeat = SystemClock.elapsedRealtime() + 1000
+            var codecDataSent = false
             for (frame in 0 until 300) {
                 if (stopRequested) {
                     log("MIRROR", "video probe stopped early at frame $frame")
@@ -312,29 +330,46 @@ class AuditRunner(
                             if (cfg.isNotEmpty()) {
                                 out.write(AirPlayPacketFramer.buildPacket(cfg, AirPlayPacketFramer.PAYLOAD_TYPE_CODEC_DATA, start * 1000))
                                 out.flush()
+                                codecDataSent = true
                                 log("MIRROR", "codec data sent: ${cfg.joinToString("") { "%02x".format(Locale.ROOT, it) }}")
                             }
                         } else {
-                            log("MIRROR", "INFO_OUTPUT_FORMAT_CHANGED missing csd-0/csd-1", ProbeLevel.WARN)
+                            log("MIRROR", "INFO_OUTPUT_FORMAT_CHANGED missing csd-0/csd-1 (will try config/IDR fallback)", ProbeLevel.WARN)
                         }
                         continue
                     }
                     if (i < 0) break
-                    if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                    if (info.size > 0) {
                         val buf = codec.getOutputBuffer(i)
                         if (buf != null) {
                             buf.position(info.offset); buf.limit(info.offset + info.size)
                             val rawAu = ByteArray(info.size).also { buf.get(it) }
-                            val nal = AirPlayPacketFramer.lengthPrefixNals(AirPlayPacketFramer.splitAnnexBNals(rawAu))
-                            if (nal.isNotEmpty()) {
-                                val enc = SystemClock.elapsedRealtime() * 1000 - info.presentationTimeUs
-                                encSum += enc; encMax = maxOf(encMax, enc)
-                                if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0) maxIdr = maxOf(maxIdr, nal.size)
-                                val t0 = SystemClock.elapsedRealtime()
-                                out.write(AirPlayPacketFramer.buildPacket(nal, AirPlayPacketFramer.PAYLOAD_TYPE_VIDEO, t0 * 1000))
-                                out.flush()
-                                maxWrite = maxOf(maxWrite, SystemClock.elapsedRealtime() - t0)
-                                sent++; bytes += nal.size
+                            val nals = AirPlayPacketFramer.splitAnnexBNals(rawAu)
+                            if (!codecDataSent) {
+                                val sps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
+                                val pps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }
+                                if (sps != null && pps != null) {
+                                    val cfg = AirPlayPacketFramer.buildAvcC(sps, pps)
+                                    if (cfg.isNotEmpty()) {
+                                        out.write(AirPlayPacketFramer.buildPacket(cfg, AirPlayPacketFramer.PAYLOAD_TYPE_CODEC_DATA, start * 1000))
+                                        out.flush()
+                                        codecDataSent = true
+                                        log("MIRROR", "codec data sent (fallback): ${cfg.joinToString("") { "%02x".format(Locale.ROOT, it) }}")
+                                    }
+                                }
+                            }
+                            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                                val nal = AirPlayPacketFramer.lengthPrefixNals(nals)
+                                if (nal.isNotEmpty()) {
+                                    val enc = SystemClock.elapsedRealtime() * 1000 - info.presentationTimeUs
+                                    encSum += enc; encMax = maxOf(encMax, enc)
+                                    if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0) maxIdr = maxOf(maxIdr, nal.size)
+                                    val t0 = SystemClock.elapsedRealtime()
+                                    out.write(AirPlayPacketFramer.buildPacket(nal, AirPlayPacketFramer.PAYLOAD_TYPE_VIDEO, t0 * 1000))
+                                    out.flush()
+                                    maxWrite = maxOf(maxWrite, SystemClock.elapsedRealtime() - t0)
+                                    sent++; bytes += nal.size
+                                }
                             }
                         }
                     }

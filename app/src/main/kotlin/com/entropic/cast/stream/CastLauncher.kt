@@ -141,7 +141,11 @@ class CastLauncher(
                             "RTSP handshake attempt $rtspAttempt refused - retry ${rtspAttempt + 1}/3 in 5s"
                         }
                     )
-                    Thread.sleep(5000)
+                    var slept = 0L
+                    while (slept < 5000L && ticket.stillValid) {
+                        Thread.sleep(100L)
+                        slept += 100L
+                    }
                     if (!ticket.stillValid) { r.stop(); mn.stop(); return@Thread }
                     res = rtspClient.executeRtspHandshake(host, 7000)
                     rtspAttempt++
@@ -164,7 +168,7 @@ class CastLauncher(
                     return@Thread
                 }
                 if (!ticket.stillValid) {
-                    r.stop(); mn.stop(); rtspClient.disconnect()
+                    r.stop(); mn.stop()
                     return@Thread
                 }
                 val sessionRef = arrayOfNulls<AirPlaySession>(1)
@@ -172,7 +176,8 @@ class CastLauncher(
                     sessionRef[0]?.onTransportLost(reason)
                 }
                 if (link == null) {
-                    r.stop(); mn.stop(); rtspClient.disconnect()
+                    r.stop(); mn.stop()
+                    if (ticket.stillValid) rtspClient.disconnect()
                     handler.abandon(ticket, "classic mirroring link (7100) failed")
                     return@Thread
                 }
@@ -180,7 +185,8 @@ class CastLauncher(
                 val session = AirPlaySession(handler, rtspClient, udpStreamer, r, mn, mirrorClient, link, useQ3232, videoProfile)
                 sessionRef[0] = session
                 if (!handler.activate(ticket, session)) {
-                    mirrorClient.stop(link); r.stop(); mn.stop(); rtspClient.disconnect()
+                    mirrorClient.stop(link); r.stop(); mn.stop()
+                    if (ticket.stillValid) rtspClient.disconnect()
                     return@Thread
                 }
                 session.start(host, capture)
@@ -188,7 +194,7 @@ class CastLauncher(
                 mirrorClient.stop(mirror)
                 responder?.stop()
                 mirrorNtp?.stop()
-                rtspClient.disconnect()
+                if (ticket.stillValid) rtspClient.disconnect()
                 handler.abandon(ticket, "AirPlay start error: ${t.message}")
             }
         }, "airplay-launcher").apply { isDaemon = true; start() }

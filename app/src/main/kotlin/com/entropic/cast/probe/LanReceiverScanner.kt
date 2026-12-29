@@ -122,36 +122,79 @@ class LanReceiverScanner(
             "_entropicsink._tcp." to "EntropicSink"
         )
         val listeners = ArrayList<NsdManager.DiscoveryListener>()
+        val resolveQueue = ArrayDeque<Pair<NsdServiceInfo, String>>()
+        val resolveLock = Any()
+        var resolveInFlight = false
+
+        fun pumpResolveQueue() {
+            val next: Pair<NsdServiceInfo, String> = synchronized(resolveLock) {
+                if (resolveInFlight || scanGen.get() != myGen || resolveQueue.isEmpty()) return
+                resolveInFlight = true
+                resolveQueue.removeFirst()
+            }
+            val (serviceInfo, label) = next
+            val started = runCatching {
+                @Suppress("DEPRECATION")
+                nsd.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(info: NsdServiceInfo?, errorCode: Int) {
+                        log(ProbeLevel.WARN, "LAN_SCAN", "NSD resolve failed for ${info?.serviceName ?: "?"} (err=$errorCode)")
+                        synchronized(resolveLock) { resolveInFlight = false }
+                        pumpResolveQueue()
+                    }
+
+                    override fun onServiceResolved(info: NsdServiceInfo?) {
+                        try {
+                            if (info != null && scanGen.get() == myGen) {
+                                @Suppress("DEPRECATION")
+                                val ip = info.host?.hostAddress?.trim().orEmpty()
+                                val ipv4 = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                    info.hostAddresses.firstOrNull { it is java.net.Inet4Address }?.hostAddress?.trim()
+                                        ?: info.hostAddresses.firstOrNull()?.hostAddress?.trim()
+                                        ?: ip
+                                } else {
+                                    ip
+                                }
+                                if (ipv4.isNotEmpty()) {
+                                    val entry = found.getOrPut(ipv4) { MutableReceiver(ipv4) }
+                                    entry.services += label
+                                    if (info.port > 0) entry.ports += info.port
+                                    val svcName = info.serviceName.orEmpty().trim()
+                                    if (svcName.isNotBlank() && (entry.name.isBlank() || label == "Cast" || label == "EntropicSink")) {
+                                        entry.name = svcName
+                                    }
+                                    if (entry.detail.isBlank()) entry.detail = "${info.serviceType} :${info.port}"
+                                    log(ProbeLevel.OK, "LAN_SCAN", "$label: ${entry.name.ifBlank { ipv4 }} ($ipv4:${info.port})")
+                                }
+                            }
+                        } finally {
+                            synchronized(resolveLock) { resolveInFlight = false }
+                            pumpResolveQueue()
+                        }
+                    }
+                })
+                true
+            }.getOrDefault(false)
+            if (!started) {
+                synchronized(resolveLock) { resolveInFlight = false }
+                pumpResolveQueue()
+            }
+        }
+
         for ((type, label) in serviceTypes) {
             val listener = object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(serviceType: String?) {}
-                override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+                override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
+                    log(ProbeLevel.WARN, "LAN_SCAN", "NSD discovery failed for $serviceType (err=$errorCode)")
+                }
                 override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
                 override fun onDiscoveryStopped(serviceType: String?) {}
                 override fun onServiceLost(serviceInfo: NsdServiceInfo?) {}
                 override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
                     if (serviceInfo == null || scanGen.get() != myGen) return
-                    runCatching {
-                        @Suppress("DEPRECATION")
-                        nsd.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                            override fun onResolveFailed(info: NsdServiceInfo?, errorCode: Int) {}
-                            override fun onServiceResolved(info: NsdServiceInfo?) {
-                                if (info == null || scanGen.get() != myGen) return
-                                @Suppress("DEPRECATION")
-                                val ip = info.host?.hostAddress?.trim().orEmpty()
-                                if (ip.isEmpty()) return
-                                val entry = found.getOrPut(ip) { MutableReceiver(ip) }
-                                entry.services += label
-                                if (info.port > 0) entry.ports += info.port
-                                val svcName = info.serviceName.orEmpty().trim()
-                                if (svcName.isNotBlank() && (entry.name.isBlank() || label == "Cast" || label == "EntropicSink")) {
-                                    entry.name = svcName
-                                }
-                                if (entry.detail.isBlank()) entry.detail = "${info.serviceType} :${info.port}"
-                                log(ProbeLevel.OK, "LAN_SCAN", "$label: ${entry.name.ifBlank { ip }} ($ip:${info.port})")
-                            }
-                        })
+                    synchronized(resolveLock) {
+                        resolveQueue.addLast(serviceInfo to label)
                     }
+                    pumpResolveQueue()
                 }
             }
             val started = runCatching {

@@ -12,7 +12,7 @@ import java.util.Locale
  * - With declared length and PID 0x1FFF null-packet CBR padding at 4 Mbps,
  *   the receiver probed the tail, reported duration, and rendered smoothly
  *   until EOF.
- * - Default duration is set to 1 hour (1,799,999,928 B @ 4 Mbps, exact
+ * - Default duration is set to 1 hour (1,799,999,984 B @ 4 Mbps, exact
  *   multiple of 188 B, safely below 2^31 B) so playback no longer stops at 60 s.
  */
 data class MuxProfile(
@@ -79,7 +79,7 @@ data class MuxProfile(
     companion object {
         const val TS_PACKET_SIZE = 188L
         const val PID_NULL = 0x1FFF
-        const val DEFAULT_DURATION_SEC = 3600 // 1 hour (1,799,999,928 B @ 4 Mbps < 2^31 B)
+        const val DEFAULT_DURATION_SEC = 3600 // 1 hour (1,799,999,984 B @ 4 Mbps < 2^31 B)
 
         /** Finalized sized MPEG-TS profile served at /stream.ts. */
         val MPEG_TS = MuxProfile(

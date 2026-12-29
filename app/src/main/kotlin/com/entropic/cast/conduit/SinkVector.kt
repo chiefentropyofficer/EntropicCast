@@ -33,6 +33,7 @@ enum class CastCapToken {
     LINK_MANUAL,
     TRUST_OPEN,
     TRUST_AIRPLAY_CLEAR,
+    TRUST_DLNA_OPEN,
     TRUST_BLOCKED_DRM,
     RTSP_7000_READY,
     CLASSIC_7100_OPEN,
@@ -93,11 +94,7 @@ object SinkFingerprint {
         val keyMaterial = when {
             udn.isNotEmpty() -> "udn:$udn"
             mdnsDeviceId.isNotEmpty() -> "mdns:$mdnsDeviceId"
-            else -> {
-                val ports = snap.openPorts.sorted().joinToString(",")
-                val banners = snap.airPlayServerHeader.trim().lowercase(Locale.ROOT)
-                "host:${snap.targetHost.trim()}|ports:$ports|srv:$banners"
-            }
+            else -> "host:${snap.targetHost.trim().lowercase(Locale.ROOT)}"
         }
         return "sink_${sha256Hex(keyMaterial).take(16)}"
     }

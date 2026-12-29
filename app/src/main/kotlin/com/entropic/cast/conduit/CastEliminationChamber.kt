@@ -204,8 +204,8 @@ object CastEliminationChamber {
 
     /**
      * Narrowest-slot attribution: picks the first slot in [feedback.attributionSlots]
-     * whose recipe has an untried unquarantined alternative in [vec].
-     * Never quarantines a recipe that has no fallback unless all candidate slots are exhausted.
+     * whose recipe has a valid, unquarantined, conflict-free alternative in [vec].
+     * Never quarantines a recipe that has no viable fallback.
      */
     fun recordFailure(
         state: CastEliminationChamberState,
@@ -214,13 +214,28 @@ object CastEliminationChamber {
         feedback: VisualFeedback,
         detail: String
     ): Pair<CastEliminationChamberState, QuarantineEntry?> {
-        val nextFailed = state.failedAdapters + adapter.adapterKey
         var chosenEntry: QuarantineEntry? = null
         val order = feedback.attributionSlots
         for (slot in order) {
-            val curId = adapter.chosenRecipeIds[slot] ?: continue
+            val curRecipe = adapter.recipes[slot] ?: continue
+            val curId = curRecipe.id
+            val priorSlots = CastSlot.ordered.filter { it.index < slot.index }
+            val activeCaps = LinkedHashSet<CastCapToken>()
+            val priorRecipes = ArrayList<CastRecipe>()
+            for (ps in priorSlots) {
+                adapter.recipes[ps]?.let { pr ->
+                    priorRecipes += pr
+                    activeCaps += pr.provides
+                }
+            }
             val alts = CastRecipeRegistry.candidatesForSlot(slot, vec)
-                .filter { it.id != curId && !state.isQuarantined(slot, it.id) }
+                .filter { it.id != curId && it.id != "TRUST_REFUSE_DRM_WALL" }
+                .filter { !state.isQuarantined(slot, it.id) }
+                .filter { it.packId == curRecipe.packId || slot == CastSlot.LINK }
+                .filter { it.requires(vec, activeCaps) }
+                .filter { cand ->
+                    priorRecipes.all { prev -> cand.id !in prev.conflictsWith && prev.id !in cand.conflictsWith }
+                }
             if (alts.isNotEmpty()) {
                 chosenEntry = QuarantineEntry(
                     slot = slot,
@@ -231,6 +246,11 @@ object CastEliminationChamber {
                 )
                 break
             }
+        }
+        val nextFailed = if (chosenEntry != null) {
+            state.failedAdapters + adapter.adapterKey
+        } else {
+            state.failedAdapters
         }
         val nextQ = if (chosenEntry != null) {
             state.quarantined + ("${chosenEntry.slot.name}:${chosenEntry.recipeId}" to chosenEntry)

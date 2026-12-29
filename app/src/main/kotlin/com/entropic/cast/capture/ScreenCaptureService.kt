@@ -40,13 +40,14 @@ class ScreenCaptureService : Service() {
             synchronized(stateLock) {
                 if (gen >= readyGen) readyGen = gen
                 if (gen >= minRequiredGen) isForeground = true
+                activeGen = gen
                 releaseWaitersLocked(readyGen)
             }
         } catch (t: Throwable) {
             SessionTimeline.err("CAPTURE_SVC", "startForeground failed", t)
             synchronized(stateLock) {
-                isForeground = false
-                releaseWaitersLocked(Long.MAX_VALUE)
+                if (gen >= minRequiredGen) isForeground = false
+                releaseWaitersLocked(gen)
             }
             stopSelf()
         }
@@ -55,8 +56,13 @@ class ScreenCaptureService : Service() {
 
     override fun onDestroy() {
         synchronized(stateLock) {
-            isForeground = false
-            releaseWaitersLocked(Long.MAX_VALUE)
+            if (activeGen < minRequiredGen) {
+                // Stopping an older session's FGS; do not wake waiters for a newer generation.
+                releaseWaitersLocked(activeGen)
+            } else {
+                isForeground = false
+                releaseWaitersLocked(activeGen)
+            }
         }
         SessionTimeline.state("CAPTURE_SVC", "Foreground service destroyed")
         super.onDestroy()
@@ -93,6 +99,7 @@ class ScreenCaptureService : Service() {
         private val stateLock = Any()
         private var isForeground: Boolean = false
         private var nextGen: Long = 0L
+        private var activeGen: Long = 0L
         private var readyGen: Long = 0L
         private var minRequiredGen: Long = 0L
         private val waiters = ArrayList<Pair<Long, CountDownLatch>>()
@@ -136,9 +143,30 @@ class ScreenCaptureService : Service() {
             } catch (_: InterruptedException) {
                 false
             }
-            synchronized(stateLock) {
+            val ok = synchronized(stateLock) {
                 waiters.removeAll { it.second === latch }
-                return signaled && isForeground && readyGen >= myGen
+                signaled && isForeground && readyGen >= myGen
+            }
+            if (!ok) {
+                stopIfCurrent(context, myGen)
+            }
+            return ok
+        }
+
+        private fun stopIfCurrent(context: Context, gen: Long) {
+            val shouldStop = synchronized(stateLock) {
+                if (nextGen == gen) {
+                    isForeground = false
+                    minRequiredGen = nextGen + 1
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldStop) {
+                runCatching {
+                    context.stopService(Intent(context, ScreenCaptureService::class.java))
+                }
             }
         }
 

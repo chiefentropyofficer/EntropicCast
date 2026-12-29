@@ -98,11 +98,11 @@ object TsStreamRunner {
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                 setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
             }
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            }
-            inputSurface = codec.createInputSurface()
-            codec.start()
+            val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec = enc
+            enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            inputSurface = enc.createInputSurface()
+            enc.start()
 
             runCatching {
                 SessionTimeline.state("ENC_FMT", "profile=${profile.id} input=${codec.inputFormat} output=${codec.outputFormat}", connId)

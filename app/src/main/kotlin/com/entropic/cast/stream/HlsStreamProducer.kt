@@ -166,7 +166,7 @@ class HlsStreamProducer(
         paint.color = Color.parseColor("#ECEAE4"); paint.textSize = 46f
         canvas.drawText("ENTROPIC-CAST LIVE HLS", 70f, 240f, paint)
         paint.color = Color.parseColor("#E05A2B"); paint.textSize = 34f
-        val timeStr = timeFmt.format(Date())
+        val timeStr = synchronized(timeFmt) { timeFmt.format(Date()) }
         canvas.drawText("FRAME #$seq | CLOCK: $timeStr", 70f, 320f, paint)
         paint.color = Color.parseColor("#7DA678"); paint.textSize = 28f
         canvas.drawText("1280x720 @ 30 FPS | 2.0s Segments | Monotonic PTS", 70f, 400f, paint)
@@ -201,11 +201,11 @@ class HlsStreamProducer(
                         setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                         setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
                     }
-                    codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                        configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    }
-                    inputSurface = codec.createInputSurface()
-                    codec.start()
+                    val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    codec = enc
+                    enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    inputSurface = enc.createInputSurface()
+                    enc.start()
 
                     val bufferInfo = MediaCodec.BufferInfo()
                     var localSeq = 0L

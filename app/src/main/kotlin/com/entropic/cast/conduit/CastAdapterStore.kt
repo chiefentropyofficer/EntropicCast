@@ -29,7 +29,9 @@ object CastAdapterStore {
     private fun indexFile(context: Context): File =
         File(rootDir(context), INDEX_FILE)
 
-    fun loadPrimary(context: Context, fingerprint: String): ResolvedCastAdapter? {
+    private val storeLock = Any()
+
+    fun loadPrimary(context: Context, fingerprint: String): ResolvedCastAdapter? = synchronized(storeLock) {
         val f = primaryFile(context, fingerprint)
         if (!f.isFile || f.length() < 16L) return null
         val loaded = runCatching {
@@ -39,7 +41,7 @@ object CastAdapterStore {
         return loaded
     }
 
-    fun hasPrevious(context: Context, fingerprint: String): Boolean {
+    fun hasPrevious(context: Context, fingerprint: String): Boolean = synchronized(storeLock) {
         val f = previousFile(context, fingerprint)
         return f.isFile && f.length() >= 16L
     }
@@ -50,48 +52,67 @@ object CastAdapterStore {
     }
 
     /** Atomically rotates any existing Primary -> .prev and writes the new Primary. */
-    fun saveAsPrimary(context: Context, adapter: ResolvedCastAdapter): Pair<Boolean, Boolean> {
+    fun saveAsPrimary(context: Context, adapter: ResolvedCastAdapter): Pair<Boolean, Boolean> = synchronized(storeLock) {
         val primary = primaryFile(context, adapter.fingerprint)
         val prev = previousFile(context, adapter.fingerprint)
         var rotated = false
         val ok = runCatching {
             primary.parentFile?.mkdirs()
             if (primary.isFile && primary.length() >= 16L) {
-                primary.copyTo(prev, overwrite = true)
-                rotated = true
+                val prevText = primary.readText(Charsets.UTF_8)
+                if (atomicWriteText(prev, prevText)) {
+                    rotated = true
+                }
             }
             atomicWriteText(primary, adapter.toJson().toString(2))
         }.getOrDefault(false)
         if (ok) {
-            updateIndex(context, adapter)
+            updateIndexLocked(context, adapter)
         }
         return ok to rotated
     }
 
-    fun rollbackToPrevious(context: Context, fingerprint: String): ResolvedCastAdapter? {
+    fun rollbackToPrevious(context: Context, fingerprint: String): ResolvedCastAdapter? = synchronized(storeLock) {
         val primary = primaryFile(context, fingerprint)
         val prev = previousFile(context, fingerprint)
         if (!prev.isFile || prev.length() < 16L) return null
         val restored = runCatching {
             ResolvedCastAdapter.fromJson(JSONObject(prev.readText(Charsets.UTF_8)))
         }.getOrNull() ?: return null
-        val ok = atomicWriteText(primary, restored.copy(source = "rollback").toJson().toString(2))
-        return if (ok) restored.copy(source = "rollback") else null
+        if (restored.schemaVersion < ResolvedCastAdapter.CURRENT_SCHEMA_VERSION) return null
+        if (restored.fingerprint != fingerprint || !restored.scorecard.sightGatePassed) return null
+        val updated = restored.copy(source = "rollback")
+        val ok = atomicWriteText(primary, updated.toJson().toString(2))
+        if (ok) {
+            updateIndexLocked(context, updated)
+            updated
+        } else {
+            null
+        }
     }
 
-    fun atomicWriteText(dst: File, content: String): Boolean = runCatching {
-        dst.parentFile?.mkdirs()
-        val tmp = File(dst.parentFile, "${dst.name}.tmp")
-        tmp.writeText(content, Charsets.UTF_8)
-        if (tmp.renameTo(dst)) true
-        else {
-            tmp.copyTo(dst, overwrite = true)
-            tmp.delete()
-            true
+    fun atomicWriteText(dst: File, content: String): Boolean = synchronized(storeLock) {
+        var tmp: File? = null
+        try {
+            val dir = dst.parentFile ?: return false
+            dir.mkdirs()
+            tmp = File.createTempFile("${dst.name}.", ".tmp", dir)
+            tmp.writeText(content, Charsets.UTF_8)
+            if (tmp.renameTo(dst)) {
+                tmp = null
+                true
+            } else {
+                tmp.copyTo(dst, overwrite = true)
+                true
+            }
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { tmp?.delete() }
         }
-    }.getOrDefault(false)
+    }
 
-    private fun updateIndex(context: Context, adapter: ResolvedCastAdapter) {
+    private fun updateIndexLocked(context: Context, adapter: ResolvedCastAdapter) {
         val f = indexFile(context)
         val root = runCatching {
             if (f.isFile) JSONObject(f.readText(Charsets.UTF_8)) else JSONObject()

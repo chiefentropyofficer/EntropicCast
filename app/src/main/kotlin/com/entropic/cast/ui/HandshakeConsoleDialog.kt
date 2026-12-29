@@ -24,7 +24,7 @@ import com.entropic.cast.ui.datum.DatumTokens
  */
 object HandshakeConsoleDialog {
 
-    fun show(context: Context, targetHost: String): Dialog {
+    fun show(context: Context, targetHost: String, dlnaPort: Int = 60099): Dialog {
         val mainHandler = Handler(Looper.getMainLooper())
         val dialog = Dialog(context)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -135,6 +135,7 @@ object HandshakeConsoleDialog {
             HandshakeTester.run(
                 context = appCtx,
                 targetHost = targetHost,
+                dlnaPort = dlnaPort,
                 onLine = { line ->
                     mainHandler.post {
                         if (dismissed || !dialog.isShowing) return@post

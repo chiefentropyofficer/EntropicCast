@@ -51,16 +51,13 @@ class ScreenCaptureEngine(private val context: Context) {
             return false
         }
         synchronized(lock) {
-            if (stopped) {
-                ScreenCaptureService.stop(context)
-                return false
-            }
+            if (stopped) return false
         }
 
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (mgr == null) {
             SessionTimeline.err("CAPTURE", "MediaProjectionManager unavailable", connId = connId)
-            ScreenCaptureService.stop(context)
+            stop(connId)
             return false
         }
 
@@ -68,7 +65,7 @@ class ScreenCaptureEngine(private val context: Context) {
             val mp = mgr.getMediaProjection(permission.resultCode, permission.data)
             if (mp == null) {
                 SessionTimeline.err("CAPTURE", "getMediaProjection() returned null", connId = connId)
-                ScreenCaptureService.stop(context)
+                stop(connId)
                 return false
             }
             val cb = object : MediaProjection.Callback() {
@@ -89,7 +86,6 @@ class ScreenCaptureEngine(private val context: Context) {
             synchronized(lock) {
                 if (stopped) {
                     runCatching { mp.stop() }
-                    ScreenCaptureService.stop(context)
                     return false
                 }
                 projection = mp
@@ -124,7 +120,6 @@ class ScreenCaptureEngine(private val context: Context) {
                 runCatching { vd.release() }
                 runCatching { mp.unregisterCallback(cb) }
                 runCatching { mp.stop() }
-                ScreenCaptureService.stop(context)
                 return false
             }
             SessionTimeline.state(
