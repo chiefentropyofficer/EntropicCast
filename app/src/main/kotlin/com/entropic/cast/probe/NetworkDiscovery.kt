@@ -142,6 +142,9 @@ object NetworkDiscovery {
                         val pkt = DatagramPacket(buf, buf.size)
                         try {
                             s.receive(pkt)
+                            if (pkt.length < 12) continue
+                            val qr = (pkt.data[pkt.offset + 2].toInt() and 0x80) != 0
+                            if (!qr) continue
                             val src = pkt.address?.hostAddress.orEmpty()
                             val ascii = extractPrintableAscii(pkt.data, pkt.offset, pkt.length)
                             val line = "$src (${pkt.length}B): ${ascii.take(140)}"

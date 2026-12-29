@@ -1066,9 +1066,11 @@ class MainActivity : Activity() {
                 background = DatumDrawables.hairlineBorder(this@MainActivity, DatumTokens.PLATE, bottom = true)
                 setOnClickListener {
                     hostInput.setText(rx.hostIp)
+                    updateConduitUi(conduit.clearCurrentTarget("${rx.name} (${rx.hostIp})"))
                     selectTab(CastNavSlot.CAST)
-                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "LAN_SCAN", "Selected ${rx.name} (${rx.hostIp}) [${rx.services.joinToString(",")}] — probing..."))
-                    probeEngine.runFullProbe(rx.hostIp)
+                    val portSuffix = if (rx.ports.isNotEmpty()) " ports=${rx.ports.sorted().joinToString(",")}" else ""
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "LAN_SCAN", "Selected ${rx.name} (${rx.hostIp})$portSuffix [${rx.services.joinToString(",")}] — probing..."))
+                    probeEngine.runFullProbe(rx.hostIp, extraPorts = rx.ports, forceRestart = true)
                 }
             }
             val textCol = LinearLayout(this).apply {

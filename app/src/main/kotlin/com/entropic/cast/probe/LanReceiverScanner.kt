@@ -22,7 +22,8 @@ data class LanReceiver(
     val name: String,
     val services: Set<String>,
     val ssdpLocation: String = "",
-    val detail: String = ""
+    val detail: String = "",
+    val ports: Set<Int> = emptySet()
 )
 
 /**
@@ -58,10 +59,13 @@ class LanReceiverScanner(
                         val ip = dev.sourceIp.trim()
                         if (ip.isEmpty()) continue
                         val entry = found.getOrPut(ip) { MutableReceiver(ip) }
-                        if (dev.location.startsWith("http") && entry.ssdpLocation.isEmpty()) {
-                            entry.ssdpLocation = dev.location
-                            val friendly = fetchFriendlyName(dev.location)
-                            if (friendly.isNotBlank() && entry.name.isBlank()) entry.name = friendly
+                        if (dev.location.startsWith("http")) {
+                            runCatching { URL(dev.location).port }.getOrNull()?.takeIf { it > 0 }?.let { entry.ports += it }
+                            if (entry.ssdpLocation.isEmpty()) {
+                                entry.ssdpLocation = dev.location
+                                val friendly = fetchFriendlyName(dev.location)
+                                if (friendly.isNotBlank() && entry.name.isBlank()) entry.name = friendly
+                            }
                         }
                         when {
                             dev.st.contains("AVTransport", true) || dev.st.contains("MediaRenderer", true) ->
@@ -138,6 +142,7 @@ class LanReceiverScanner(
                                 if (ip.isEmpty()) return
                                 val entry = found.getOrPut(ip) { MutableReceiver(ip) }
                                 entry.services += label
+                                if (info.port > 0) entry.ports += info.port
                                 val svcName = info.serviceName.orEmpty().trim()
                                 if (svcName.isNotBlank() && (entry.name.isBlank() || label == "Cast" || label == "EntropicSink")) {
                                     entry.name = svcName
@@ -202,14 +207,16 @@ class LanReceiverScanner(
         @Volatile var name: String = "",
         val services: MutableSet<String> = ConcurrentHashMap.newKeySet(),
         @Volatile var ssdpLocation: String = "",
-        @Volatile var detail: String = ""
+        @Volatile var detail: String = "",
+        val ports: MutableSet<Int> = ConcurrentHashMap.newKeySet()
     ) {
         fun toImmutable() = LanReceiver(
             hostIp = hostIp,
             name = name.ifBlank { hostIp },
             services = services.toSortedSet(),
             ssdpLocation = ssdpLocation,
-            detail = detail
+            detail = detail,
+            ports = ports.toSortedSet()
         )
     }
 

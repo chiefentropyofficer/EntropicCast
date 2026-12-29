@@ -49,13 +49,17 @@ class CastProbeEngine(
 
     fun isProbing(): Boolean = probing.get()
 
-    fun runFullProbe(targetHost: String) {
+    fun runFullProbe(targetHost: String, extraPorts: Set<Int> = emptySet(), forceRestart: Boolean = false) {
         val host = targetHost.trim()
-        if (probing.getAndSet(true)) {
+        if (probing.getAndSet(true) && !forceRestart) {
             log(ProbeLevel.WARN, "PROBE", "Probe already running.")
             return
         }
         val myGen = probeGen.incrementAndGet()
+        if (forceRestart) {
+            probeFuture?.cancel(true)
+            probeFuture = null
+        }
         val fut = runCatching {
             executor.submit {
                 try {
@@ -64,17 +68,33 @@ class CastProbeEngine(
                     if (probeGen.get() != myGen) return@submit
 
                     val ssdp = NetworkDiscovery.discoverSsdp(wifiManager, onLog = onLog)
-                    val locs = ssdp.map { it.location }.filter { it.startsWith("http") }.distinct()
+                    val targetSsdp = if (host.isNotBlank()) {
+                        ssdp.filter { dev ->
+                            dev.sourceIp.equals(host, ignoreCase = true) ||
+                                runCatching { URL(dev.location).host }.getOrNull().equals(host, ignoreCase = true)
+                        }
+                    } else {
+                        ssdp
+                    }
+                    val allLocs = ssdp.map { it.location }.filter { it.startsWith("http") }.distinct()
+                    val targetLocs = targetSsdp.map { it.location }.filter { it.startsWith("http") }.distinct()
+                    if (host.isNotBlank() && allLocs.size != targetLocs.size) {
+                        log(ProbeLevel.INFO, "SSDP", "Filtered SSDP locations to target $host: ${targetLocs.size}/${allLocs.size}")
+                    }
                     var upnpMeta = UpnpMeta()
-                    for (loc in locs) {
+                    val mergedServices = LinkedHashSet<String>()
+                    for (loc in targetLocs) {
                         if (probeGen.get() != myGen) return@submit
                         val m = fetchXmlSummary(loc)
-                        if (upnpMeta.udn.isBlank() && m.udn.isNotBlank()) upnpMeta = m
-                        else if (upnpMeta.avTransportControlUrl.isBlank() && m.avTransportControlUrl.isNotBlank()) {
-                            upnpMeta = upnpMeta.copy(
-                                avTransportControlUrl = m.avTransportControlUrl,
-                                services = (upnpMeta.services + m.services).distinct()
-                            )
+                        mergedServices.addAll(m.services)
+                        val mHasAvt = m.avTransportControlUrl.isNotBlank()
+                        val curHasAvt = upnpMeta.avTransportControlUrl.isNotBlank()
+                        if (mHasAvt && !curHasAvt) {
+                            upnpMeta = m.copy(services = mergedServices.toList())
+                        } else if (!curHasAvt && upnpMeta.udn.isBlank() && m.udn.isNotBlank()) {
+                            upnpMeta = m.copy(services = mergedServices.toList())
+                        } else if (mergedServices.size > upnpMeta.services.size) {
+                            upnpMeta = upnpMeta.copy(services = mergedServices.toList())
                         }
                     }
                     if (probeGen.get() != myGen) return@submit
@@ -82,13 +102,14 @@ class CastProbeEngine(
                     val mdns = NetworkDiscovery.discoverMdnsAirPlay(wifiManager, onLog = onLog)
                     if (probeGen.get() != myGen) return@submit
 
+                    val sweepList = (SWEEP_PORTS + extraPorts.filter { it in 1..65535 }).distinct().sorted()
                     val openPorts = ArrayList<Int>()
                     val portResults = LinkedHashMap<Int, PortProbeResult>()
                     var airPlayFacts = AirPlayProbeFacts()
                     var port7100DirectXmlOk = false
                     if (host.isNotBlank()) {
-                        log(ProbeLevel.STEP, "SCAN", "Sweeping ${SWEEP_PORTS.size} casting/control ports on $host ...")
-                        val futures: List<Pair<Int, Future<Boolean>>> = SWEEP_PORTS.map { p ->
+                        log(ProbeLevel.STEP, "SCAN", "Sweeping ${sweepList.size} casting/control ports on $host ...")
+                        val futures: List<Pair<Int, Future<Boolean>>> = sweepList.map { p ->
                             p to executor.submit<Boolean> { isTcpOpen(host, p, SWEEP_TIMEOUT_MS) }
                         }
                         for ((p, f) in futures) {
@@ -111,10 +132,17 @@ class CastProbeEngine(
                                 val path = if (p == 7000 || p == 7100) "/info" else "/"
                                 portResults[p] = probeHttpRaw(host, p, path)
                             }
-                            if (7000 in openPorts && probeGen.get() == myGen) {
+                            if (openPorts.size >= 15 && portResults.values.all { it.verdict == PortVerdict.CLOSED_OR_REFUSED }) {
+                                log(
+                                    ProbeLevel.WARN,
+                                    "SCAN",
+                                    "All ${openPorts.size} open ports reset on GET — local VPN/firewall proxy may be intercepting probes"
+                                )
+                            }
+                            if (7000 in openPorts && portResults[7000]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
                                 airPlayFacts = probeAirPlayReadOnly(host)
                             }
-                            if (7100 in openPorts && probeGen.get() == myGen) {
+                            if (7100 in openPorts && portResults[7100]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
                                 val xml7100 = probeHttpRaw(host, 7100, "/stream.xml")
                                 port7100DirectXmlOk = xml7100.summary.contains("200 OK", ignoreCase = true)
                             }
@@ -123,12 +151,13 @@ class CastProbeEngine(
                         log(ProbeLevel.WARN, "SCAN", "Skipping TCP sweep — no target/gateway IP available")
                     }
 
-                    val summary = "Open=${openPorts.size} ports | SSDP=${locs.size} loc(s) | mDNS=${mdns.size}"
+                    val verifiedOpenPorts = openPorts.filter { portResults[it]?.verdict != PortVerdict.CLOSED_OR_REFUSED }
+                    val summary = "Open=${verifiedOpenPorts.size} ports | SSDP=${targetLocs.size}/${allLocs.size} loc(s) | mDNS=${mdns.size}"
                     val updated = vectorRef.updateAndGet {
                         it.copy(
                             targetHost = host,
-                            openPorts = openPorts,
-                            ssdpLocations = locs,
+                            openPorts = verifiedOpenPorts,
+                            ssdpLocations = targetLocs,
                             mdnsReplies = mdns,
                             lastReason = summary
                         )
@@ -137,9 +166,9 @@ class CastProbeEngine(
                     onSinkSnapshot?.invoke(
                         SinkProbeSnapshot(
                             targetHost = host,
-                            openPorts = openPorts,
+                            openPorts = verifiedOpenPorts,
                             portResults = portResults,
-                            ssdpLocations = locs,
+                            ssdpLocations = targetLocs,
                             mdnsReplies = mdns,
                             upnpUdn = upnpMeta.udn,
                             upnpFriendlyName = upnpMeta.friendlyName,
@@ -153,7 +182,7 @@ class CastProbeEngine(
                             airPlayFeaturesHex = airPlayFacts.featuresHex,
                             airPlayRequiresFairPlay = airPlayFacts.requiresFairPlay,
                             port7100DirectXmlOk = port7100DirectXmlOk,
-                            castTls8009Open = 8009 in openPorts
+                            castTls8009Open = 8009 in verifiedOpenPorts
                         )
                     )
                     log(ProbeLevel.OK, "DONE", "=== PROBE COMPLETE: $summary ===")

@@ -86,6 +86,22 @@ class CastConduitCoordinator(
         return resolveInternal(vec, chamber, glovebox, sealed)
     }
 
+    fun clearCurrentTarget(label: String = ""): ConduitUiSnapshot {
+        synchronized(lock) {
+            lastVector = null
+            lastCandidates = emptyList()
+            selectedIndex = 0
+            lastChamber = null
+            lastGlovebox = null
+            lastSealed = null
+            lastBlockedByDrm = false
+        }
+        return ConduitUiSnapshot(
+            label = label,
+            activeSummary = if (label.isNotBlank()) "Probing $label..." else "Not probed yet"
+        )
+    }
+
     fun resolveForCurrent(): ConduitUiSnapshot {
         val vec: SinkVector
         val chamber: CastEliminationChamberState

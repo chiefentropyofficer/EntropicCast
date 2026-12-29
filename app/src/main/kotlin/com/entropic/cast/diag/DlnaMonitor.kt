@@ -73,7 +73,13 @@ class DlnaMonitor(
         }
     }
 
-    fun startMonitoring(targetHost: String, targetPort: Int, localIp: String, connId: Int) {
+    fun startMonitoring(
+        targetHost: String,
+        targetPort: Int,
+        localIp: String,
+        connId: Int,
+        controlUrlOverride: String? = null
+    ) {
         stopMonitoring()
         val myGen: Long
         synchronized(lifecycleLock) {
@@ -81,13 +87,16 @@ class DlnaMonitor(
             monitoring.set(true)
         }
 
+        val avUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/control"
+        val ctrlPort = runCatching { URL(avUrl).port }.getOrNull()?.takeIf { it > 0 } ?: targetPort
+
         runCatching {
             executor.execute {
-                val targetKey = "$targetHost:$targetPort"
+                val targetKey = "$targetHost:$ctrlPort"
                 if (queriedHost != targetKey) {
                     queriedHost = targetKey
                     postSoapLogged(
-                        "http://$targetHost:$targetPort/ConnectionManager/control",
+                        "http://$targetHost:$ctrlPort/ConnectionManager/control",
                         "urn:schemas-upnp-org:service:ConnectionManager:1#GetProtocolInfo",
                         soapEnvelope("urn:schemas-upnp-org:service:ConnectionManager:1", "GetProtocolInfo", ""),
                         "GetProtocolInfo",
@@ -95,9 +104,8 @@ class DlnaMonitor(
                     )
                 }
                 if (sessionGen.get() != myGen || !monitoring.get()) return@execute
-                startEventSubscription(targetHost, targetPort, localIp, connId, myGen)
+                startEventSubscription(targetHost, ctrlPort, localIp, connId, myGen)
 
-                val avUrl = "http://$targetHost:$targetPort/AVTransport/control"
                 val avNs = "urn:schemas-upnp-org:service:AVTransport:1"
                 val lastReplies = HashMap<String, String>()
                 val actions = listOf("GetTransportInfo", "GetPositionInfo", "GetMediaInfo")

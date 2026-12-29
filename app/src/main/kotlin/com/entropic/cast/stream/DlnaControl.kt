@@ -142,7 +142,7 @@ class DlnaControl(
                     "Play",
                     connId
                 ).ok
-                if (okPlay && isServerRunning()) dlnaMonitor.startMonitoring(targetHost, targetPort, phoneIp, connId)
+                if (okPlay && isServerRunning()) dlnaMonitor.startMonitoring(targetHost, targetPort, phoneIp, connId, ctrlUrl)
                 onDone(okPlay, if (okPlay) "DLNA Cast active ($mode)" else "Play command rejected")
             }
         }.onFailure { t ->
