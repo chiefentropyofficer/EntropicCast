@@ -148,7 +148,7 @@ class CastProbeEngine(
                                 portResults[p] = probeHttpRaw(host, p, path)
                                 if (probeGen.get() != myGen) return@submit
                             }
-                            val probedHttp = portResults.values.filter { it.protocol == "HTTP" }
+                            val probedHttp = portResults.values.filter { it.label == "HTTP" }
                             if (probedHttp.size >= 15 && probedHttp.all { it.verdict == PortVerdict.CLOSED_OR_REFUSED }) {
                                 log(
                                     ProbeLevel.WARN,
