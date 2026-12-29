@@ -24,12 +24,65 @@ internal object AirPlayPacketFramer {
     /** Builds one 128-byte-header AirPlay mirroring packet. */
     fun buildPacket(payload: ByteArray, type: Int, tsUs: Long): ByteArray {
         val pkt = ByteArray(HEADER_SIZE + payload.size)
-        writeLeInt(pkt, 0, payload.size)   // bytes 0-3: payload size
-        writeLeShort(pkt, 4, type)          // bytes 4-5: payload type
-        writeLeShort(pkt, 6, if (type == PAYLOAD_TYPE_HEARTBEAT) 0x1e else 6) // bytes 6-7: option
-        for (i in 0 until 8) pkt[8 + i] = ((tsUs shr (8 * i)) and 0xFF).toByte() // bytes 8-15: 64-bit LE timestamp
+        writeHeader(pkt, payload.size, type, tsUs)
         if (payload.isNotEmpty()) System.arraycopy(payload, 0, pkt, HEADER_SIZE, payload.size)
         return pkt
+    }
+
+    /** Writes the 128-byte AirPlay mirroring header into [dst] starting at index 0. */
+    fun writeHeader(dst: ByteArray, payloadLen: Int, type: Int, tsUs: Long) {
+        writeLeInt(dst, 0, payloadLen)                                        // bytes 0-3: payload size
+        writeLeShort(dst, 4, type)                                            // bytes 4-5: payload type
+        writeLeShort(dst, 6, if (type == PAYLOAD_TYPE_HEARTBEAT) 0x1e else 6) // bytes 6-7: option
+        for (i in 0 until 8) dst[8 + i] = ((tsUs shr (8 * i)) and 0xFF).toByte() // bytes 8-15: 64-bit LE timestamp
+        for (i in 16 until HEADER_SIZE) dst[i] = 0
+    }
+
+    /** Upper bound on packet bytes (128B header + AVCC length-prefixed payload) for an Annex-B buffer. */
+    fun maxAvccPacketBytes(annexBLen: Int): Int =
+        HEADER_SIZE + annexBLen + (annexBLen / 3) + 16
+
+    /**
+     * Converts Annex-B bytes in `src[0 until srcLen]` directly into AVCC 4-byte
+     * length-prefixed NALs at `dst[dstOffset..]`, with zero heap allocations.
+     * Returns payload bytes written, or `-1` if [dst] is too small.
+     */
+    fun writeLengthPrefixedAnnexB(src: ByteArray, srcLen: Int, dst: ByteArray, dstOffset: Int): Int {
+        var i = 0
+        var start = -1
+        var outPos = dstOffset
+        while (i < srcLen - 3) {
+            val b0 = src[i]
+            val b1 = src[i + 1]
+            val b2 = src[i + 2]
+            val is4 = b0 == 0.toByte() && b1 == 0.toByte() && b2 == 0.toByte() && src[i + 3] == 1.toByte()
+            val is3 = b0 == 0.toByte() && b1 == 0.toByte() && b2 == 1.toByte()
+            if (is4 || is3) {
+                if (start != -1) {
+                    val nalLen = i - start
+                    if (nalLen > 0) {
+                        if (outPos + 4 + nalLen > dst.size) return -1
+                        writeBeInt(dst, outPos, nalLen)
+                        System.arraycopy(src, start, dst, outPos + 4, nalLen)
+                        outPos += 4 + nalLen
+                    }
+                }
+                start = if (is4) i + 4 else i + 3
+                i = start
+            } else {
+                i++
+            }
+        }
+        if (start != -1 && start < srcLen) {
+            val nalLen = srcLen - start
+            if (nalLen > 0) {
+                if (outPos + 4 + nalLen > dst.size) return -1
+                writeBeInt(dst, outPos, nalLen)
+                System.arraycopy(src, start, dst, outPos + 4, nalLen)
+                outPos += 4 + nalLen
+            }
+        }
+        return outPos - dstOffset
     }
 
     /** Converts microseconds since boot into NTP 32.32 fixed-point format for D1 isolated testing. */
@@ -38,6 +91,13 @@ internal object AirPlayPacketFramer {
         val remUs = bootUs % 1_000_000L
         val frac = (remUs shl 32) / 1_000_000L
         return (sec shl 32) or (frac and 0xFFFFFFFFL)
+    }
+
+    private fun writeBeInt(b: ByteArray, off: Int, v: Int) {
+        b[off] = ((v shr 24) and 0xFF).toByte()
+        b[off + 1] = ((v shr 16) and 0xFF).toByte()
+        b[off + 2] = ((v shr 8) and 0xFF).toByte()
+        b[off + 3] = (v and 0xFF).toByte()
     }
 
     private fun writeLeInt(b: ByteArray, off: Int, v: Int) {

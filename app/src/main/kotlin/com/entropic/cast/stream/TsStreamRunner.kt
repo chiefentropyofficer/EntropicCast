@@ -190,8 +190,14 @@ object TsStreamRunner {
                                         }
                                         countingOut.flush()
                                     }.onFailure { t ->
-                                        firstCloser.compareAndSet("unknown", "sender_write_error")
-                                        SessionTimeline.err("TCP_TX", "Write failed for ${profile.id}", t, connId)
+                                        val prior = firstCloser.get()
+                                        val expected = prior == "receiver_FIN" || prior == "receiver_RST" || !isServerRunning()
+                                        firstCloser.compareAndSet("unknown", if (!isServerRunning()) "sender_stop" else "sender_write_error")
+                                        if (expected) {
+                                            SessionTimeline.state("TCP_TX", "Write stopped after $prior for ${profile.id}: ${t.javaClass.simpleName}: ${t.message}", connId)
+                                        } else {
+                                            SessionTimeline.err("TCP_TX", "Write failed for ${profile.id}", t, connId)
+                                        }
                                         streaming = false
                                         drained = true
                                     }

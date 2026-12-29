@@ -297,6 +297,9 @@ class DlnaMonitor(
             val stream = if (code in 200..299) c.inputStream else c.errorStream
             val body = stream?.let { readLimitedUtf8(it, MAX_SOAP_BODY_CHARS) }.orEmpty()
             SoapReply(code in 200..299, code, body, extractTag(body, "errorCode"), extractTag(body, "errorDescription"))
+        } catch (t: java.net.SocketTimeoutException) {
+            SessionTimeline.state("DLNA_POLL", "label=$label timeout (${t.message})", connId)
+            SoapReply(false, -1, "", null, t.message)
         } catch (t: Throwable) {
             SessionTimeline.err("DLNA_POLL", "label=$label", t, connId)
             SoapReply(false, -1, "", null, t.message)

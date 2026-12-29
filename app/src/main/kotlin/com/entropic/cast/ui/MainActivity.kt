@@ -421,7 +421,7 @@ class MainActivity : Activity() {
         markersWrapper.addView(markersContent)
         col.addView(markersWrapper)
 
-        // Collapsible Phase A single-variable test toggles (one build for A0/A1/A2)
+        // Collapsible AirPlay stream config (D4 locked, D1 timestamp & D8 video profile selectable)
         val phaseAWrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val phaseAContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -436,44 +436,53 @@ class MainActivity : Activity() {
             fontFeatureSettings = "tnum"
             setPadding(dp(2), 0, 0, dp(8))
         }
+        val d4LockedRow = TextView(this).apply {
+            text = "D4 handshake: 7000+7100 (locked — 7100 requires 7000)"
+            setTextColor(DatumTokens.INK_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = DatumDrawables.flatPlate(this@MainActivity, DatumTokens.WELL, DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP)
+        }
         lateinit var d1Btn: TextView
-        lateinit var d4Btn: TextView
+        lateinit var d8Btn: TextView
         fun refreshPhaseA() {
             val q32 = airPlayStreamer.useQ3232Timestamps
-            val skip7000 = castLauncher.skipRtsp7000
-            val runTag = when {
-                !q32 && !skip7000 -> "A0 baseline (bootUs + 7000+7100)"
-                q32 && !skip7000 -> "A1 D1 isolated (q3232 + 7000+7100)"
-                !q32 && skip7000 -> "A2 D4 isolated (bootUs + 7100 only)"
-                else -> "Combined q3232 + 7100 only (not isolated)"
-            }
-            phaseASummary.text = "Next AirPlay run: $runTag"
-            d1Btn.text = if (q32) "D1 timestamp: q3232" else "D1 timestamp: bootUs"
+            val profile = airPlayStreamer.videoProfile
+            val tsLabel = if (q32) "q3232" else "bootUs"
+            phaseASummary.text = "Next AirPlay run: $tsLabel + 7000+7100 · ${profile.label}"
+            d1Btn.text = "D1 timestamp: $tsLabel"
             d1Btn.setTextColor(if (q32) DatumTokens.CAUTION else DatumTokens.INK)
             d1Btn.background = DatumDrawables.flatPlate(
                 this, if (q32) DatumTokens.WELL else DatumTokens.PLATE,
                 if (q32) DatumTokens.CAUTION else DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP
             )
-            d4Btn.text = if (skip7000) "D4 handshake: 7100 only" else "D4 handshake: 7000+7100"
-            d4Btn.setTextColor(if (skip7000) DatumTokens.CAUTION else DatumTokens.INK)
-            d4Btn.background = DatumDrawables.flatPlate(
-                this, if (skip7000) DatumTokens.WELL else DatumTokens.PLATE,
-                if (skip7000) DatumTokens.CAUTION else DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP
+            val isDefaultProfile = profile.id == com.entropic.cast.stream.AirPlayVideoProfile.DEFAULT_720P.id
+            d8Btn.text = "D8 video: ${profile.label}"
+            d8Btn.setTextColor(if (isDefaultProfile) DatumTokens.INK else DatumTokens.CAUTION)
+            d8Btn.background = DatumDrawables.flatPlate(
+                this, if (isDefaultProfile) DatumTokens.PLATE else DatumTokens.WELL,
+                if (isDefaultProfile) DatumTokens.RULE else DatumTokens.CAUTION, DatumTokens.RADIUS_WELL_DP
             )
         }
         d1Btn = makeActionButton("D1 timestamp: bootUs", DatumTokens.PLATE, DatumTokens.INK) {
             airPlayStreamer.useQ3232Timestamps = !airPlayStreamer.useQ3232Timestamps
             refreshPhaseA()
         }
-        d4Btn = makeActionButton("D4 handshake: 7000+7100", DatumTokens.PLATE, DatumTokens.INK) {
-            castLauncher.skipRtsp7000 = !castLauncher.skipRtsp7000
+        d8Btn = makeActionButton("D8 video: 720p30 Default (4M VBR)", DatumTokens.PLATE, DatumTokens.INK) {
+            val presets = com.entropic.cast.stream.AirPlayVideoProfile.PRESETS
+            val idx = presets.indexOfFirst { it.id == airPlayStreamer.videoProfile.id }.coerceAtLeast(0)
+            airPlayStreamer.videoProfile = presets[(idx + 1) % presets.size]
             refreshPhaseA()
         }
         phaseAContent.addView(phaseASummary)
         phaseAContent.addView(d1Btn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
-        phaseAContent.addView(d4Btn, LinearLayout.LayoutParams(
+        phaseAContent.addView(d8Btn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+        phaseAContent.addView(d4LockedRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
         refreshPhaseA()
@@ -516,13 +525,13 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         phaseAText.addView(TextView(this).apply {
-            text = "Phase A tests"
+            text = "AirPlay stream config"
             setTextColor(DatumTokens.INK)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = EntropicCastTheme.FONT_MEDIUM
         })
         phaseAText.addView(TextView(this).apply {
-            text = "Toggle D1 timestamp & D4 handshake (one build)"
+            text = "D1 timestamp, D8 video profile, D4 locked (7000+7100)"
             setTextColor(DatumTokens.INK_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         })

@@ -48,7 +48,7 @@ class ClassicMirrorClient(
                     "GET /stream.xml on $host:$port -> ${xmlReply.statusLine} (body=${xmlReply.bodyBytesConsumed}B)"
                 )
             } else {
-                log(ProbeLevel.OK, "AIRMIRROR", "GET /stream.xml on $host:$port -> no reply (tolerated)")
+                log(ProbeLevel.WARN, "AIRMIRROR", "GET /stream.xml on $host:$port -> no reply (7100 handler may be inactive — RTSP 7000 required)")
             }
 
             val body = buildStreamPlist(deviceIdLong(), newSessionId(), LATENCY_MS)

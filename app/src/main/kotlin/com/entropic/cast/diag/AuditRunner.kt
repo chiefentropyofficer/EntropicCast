@@ -12,6 +12,7 @@ import android.os.SystemClock
 import android.view.Surface
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
+import com.entropic.cast.probe.AirPlayRtspClient
 import com.entropic.cast.stream.AirPlayPacketFramer
 import com.entropic.cast.stream.AirPlayPorts
 import com.entropic.cast.stream.AirPlayTimingResponder
@@ -173,17 +174,33 @@ class AuditRunner(
         }
 
     private fun mirror(host: String) {
+        val bootClock = { SystemClock.elapsedRealtimeNanos() }
+        val rtspResponder = AirPlayTimingResponder(
+            clock = bootClock,
+            onLog = { e -> log(e.tag, e.message, e.level) }
+        )
         val responder = AirPlayTimingResponder(
             timingPort = AirPlayPorts.MIRROR_TIMING,
             controlPort = null,
-            clock = { SystemClock.elapsedRealtimeNanos() },
+            clock = bootClock,
             onLog = { e -> log(e.tag, e.message, e.level) }
         )
+        val rtsp = AirPlayRtspClient { e -> log(e.tag, e.message, e.level) }
         val mirrorHelper = ClassicMirrorClient { e -> log(e.tag, e.message, e.level) }
         var reader: Thread? = null
         try {
+            if (!rtspResponder.start()) {
+                log("MIRROR", "RTSP timing/control responder (42031/42030) did not start", ProbeLevel.WARN)
+            }
             if (!responder.start()) {
-                log("MIRROR", "timing responder did not start - classic NTP polls will go unanswered", ProbeLevel.WARN)
+                log("MIRROR", "timing responder (7010) did not start - classic NTP polls will go unanswered", ProbeLevel.WARN)
+            }
+            val rtspRes = rtsp.executeRtspHandshake(host, 7000)
+            log("MIRROR", "RTSP 7000 handshake: ok=${rtspRes.success} udpPort=${rtspRes.serverUdpPort} ${rtspRes.summary}",
+                if (rtspRes.success) ProbeLevel.OK else ProbeLevel.FAIL)
+            if (!rtspRes.success || stopRequested) {
+                if (stopRequested) log("MIRROR", "aborted after RTSP 7000 - stop requested")
+                return
             }
             Socket().use { s ->
                 s.connect(InetSocketAddress(host, ClassicMirrorClient.MIRROR_PORT), 2500)
@@ -227,8 +244,10 @@ class AuditRunner(
                 sendVideo(out)
             }
         } finally {
-            responder.stop()
             reader?.join(1500)
+            rtsp.disconnect()
+            responder.stop()
+            rtspResponder.stop()
         }
     }
 
