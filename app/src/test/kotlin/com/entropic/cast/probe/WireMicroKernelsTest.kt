@@ -115,6 +115,31 @@ fun main() {
     )
     assertWmk("Early mDNS AirPlay+DLNA/Tizen gets CAUTION '⚠ AirPlay encrypted'", earlySamsungWithFairPlay.severity == WarningSeverity.CAUTION && earlySamsungWithFairPlay.badge == "⚠ AirPlay encrypted", "$earlySamsungWithFairPlay")
 
+    // 6. VIDAA plain-TCP fallback after TLS reset vs explicit mTLS cert alert vs unreachable (Defect #4)
+    assertWmk(
+        "Plain TCP reset / peer close is NOT classified as explicit mTLS cert alert",
+        !WireMicroKernels.isExplicitMtlsCertAlert("Connection reset") &&
+            !WireMicroKernels.isExplicitMtlsCertAlert("Connection closed by peer") &&
+            !WireMicroKernels.isExplicitMtlsCertAlert("EOF")
+    )
+    assertWmk(
+        "TLS certificate_required / bad_certificate IS classified as explicit mTLS cert alert",
+        WireMicroKernels.isExplicitMtlsCertAlert("javax.net.ssl.SSLHandshakeException: tlsv1 alert certificate_required") &&
+            WireMicroKernels.isExplicitMtlsCertAlert("bad_certificate")
+    )
+    assertWmk(
+        "Pre-2022 VIDAA: TLS reset followed by plain-TCP OPEN_PLAIN resolves to OPEN_PLAIN",
+        WireMicroKernels.resolveVidaaFallbackState(sawTlsError = true, sawExplicitMtlsAlert = false, plainTcpState = VidaaMqttState.OPEN_PLAIN) == VidaaMqttState.OPEN_PLAIN
+    )
+    assertWmk(
+        "VIDAA U4+: TLS error followed by plain-TCP UNREACHABLE resolves to MTLS_CERT_REQUIRED",
+        WireMicroKernels.resolveVidaaFallbackState(sawTlsError = true, sawExplicitMtlsAlert = false, plainTcpState = VidaaMqttState.UNREACHABLE) == VidaaMqttState.MTLS_CERT_REQUIRED
+    )
+    assertWmk(
+        "Closed port 36669 (no TLS handshake reached + plain UNREACHABLE) resolves to UNREACHABLE",
+        WireMicroKernels.resolveVidaaFallbackState(sawTlsError = false, sawExplicitMtlsAlert = false, plainTcpState = VidaaMqttState.UNREACHABLE) == VidaaMqttState.UNREACHABLE
+    )
+
     println(if (wmkFailures == 0) "WIRE_MICRO_KERNELS G0: ALL PASS" else "WIRE_MICRO_KERNELS G0: $wmkFailures FAILURE(S)")
     if (wmkFailures > 0) kotlin.system.exitProcess(1)
 }

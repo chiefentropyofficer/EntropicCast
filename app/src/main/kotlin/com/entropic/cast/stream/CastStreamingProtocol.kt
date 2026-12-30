@@ -53,6 +53,12 @@ object CastStreamingCrypto {
         for (b in bytes) sb.append("%02x".format(Locale.US, b.toInt() and 0xFF))
         return sb.toString()
     }
+
+    fun toUpperHex(bytes: ByteArray): String {
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) sb.append("%02X".format(Locale.US, b.toInt() and 0xFF))
+        return sb.toString()
+    }
 }
 
 data class ParsedCastRtpPacket(
@@ -240,6 +246,7 @@ data class CastRtcpFeedback(
     val hasCastFeedback: Boolean = false,
     val hasReceiverReport: Boolean = false,
     val requestPli: Boolean = false,
+    val mediaSsrc: Int = 0,
     val ackFrameIdLow8: Int = -1,
     val targetDelayMs: Int = 0,
     val nacks: List<CastNackTuple> = emptyList()
@@ -278,6 +285,7 @@ object CastRtcpCodec {
         var hasCast = false
         var hasRr = false
         var pli = false
+        var mediaSsrc = 0
         var ackFrame = -1
         var targetDelay = 0
         val nacks = ArrayList<CastNackTuple>()
@@ -293,7 +301,10 @@ object CastRtcpCodec {
 
             when (pt) {
                 201 -> hasRr = true
-                206 -> { // PSFB (Payload-Specific Feedback)
+                206 -> { // PSFB (Payload-Specific Feedback): bytes 4..7 = sender/rx SSRC, 8..11 = media source SSRC
+                    if (pktBytes >= 12) {
+                        mediaSsrc = readBe32(data, pos + 8)
+                    }
                     if (fmt == 1) {
                         pli = true
                     } else if (fmt == 15 && pktBytes >= 20) {
@@ -328,6 +339,7 @@ object CastRtcpCodec {
             hasCastFeedback = hasCast,
             hasReceiverReport = hasRr,
             requestPli = pli,
+            mediaSsrc = mediaSsrc,
             ackFrameIdLow8 = ackFrame,
             targetDelayMs = targetDelay,
             nacks = nacks
@@ -378,6 +390,12 @@ object CastRtcpCodec {
         putBe32(out, 8, senderSsrc)
         return out
     }
+
+    private fun readBe32(src: ByteArray, off: Int): Int =
+        ((src[off].toInt() and 0xFF) shl 24) or
+            ((src[off + 1].toInt() and 0xFF) shl 16) or
+            ((src[off + 2].toInt() and 0xFF) shl 8) or
+            (src[off + 3].toInt() and 0xFF)
 
     private fun putBe32(dst: ByteArray, off: Int, v: Int) {
         dst[off] = ((v ushr 24) and 0xFF).toByte()
@@ -457,6 +475,9 @@ object CastStreamingSignaling {
         }
         val sendIndexes = SEND_INDEXES_RX.find(json)?.groupValues?.getOrNull(1)
             ?.split(',')?.mapNotNull { it.trim().toIntOrNull() }.orEmpty()
+        if (sendIndexes.isEmpty()) {
+            return CastStreamingAnswer(ok = false, errorDetail = "Cast ANSWER accepted 0 streams (sendIndexes=[])")
+        }
         val ssrcs = SSRCS_RX.find(json)?.groupValues?.getOrNull(1)
             ?.split(',')?.mapNotNull { it.trim().toIntOrNull() }.orEmpty()
         return CastStreamingAnswer(

@@ -378,8 +378,14 @@ class CastLauncher(
                     ir = ir,
                     captureHub = captureHub,
                     drawPattern = { c, w, h, seq, p -> streamServer.drawTestPattern(c, w, h, seq, p) },
-                    isStillValid = { !session.wasKilled() }
+                    isStillValid = { !session.wasKilled() },
+                    onEnded = { reason ->
+                        if (!session.wasKilled()) {
+                            handler.stopMode(CastStreamHandler.Mode.GOOGLE_CAST, reason)
+                        }
+                    }
                 )
+                session.markStartFinished()
                 if (session.wasKilled()) {
                     engine.stop()
                     return@Thread
@@ -657,7 +663,13 @@ class CastLauncher(
                 session.startPipeline(ir, captureHub) { ok, msg ->
                     if (session.wasKilled()) return@startPipeline
                     handler.emit(if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg)
-                    onMasterLog(if (mode == CastStreamHandler.Mode.HLS) "DLNA_HLS" else "DLNA_MPEGTS", msg)
+                    val logTag = when (ir.pack.container) {
+                        PackContainer.HLS_LIVE -> "DLNA_HLS"
+                        PackContainer.RTSP_RTP_H264 -> "DLNA_RTSP"
+                        PackContainer.FMP4_HTTP_LIVE -> "DLNA_FMP4"
+                        else -> "DLNA_MPEGTS"
+                    }
+                    onMasterLog(logTag, msg)
                     onStartOutcome?.invoke(ok, msg)
                     if (!ok) handler.stopMode(mode, "cast start failed: $msg")
                 }

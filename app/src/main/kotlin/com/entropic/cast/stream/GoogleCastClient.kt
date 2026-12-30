@@ -62,7 +62,7 @@ class GoogleCastClient(
     private val writeLock = Any()
     private val reqSeq = AtomicInteger(1)
     private val alive = AtomicBoolean(false)
-    private val senderId = "sender-entropic-${(System.currentTimeMillis() and 0xFFFF).toString(16)}"
+    private val senderId = CastV2Protocol.PLATFORM_SENDER_ID
 
     @Volatile private var sslSocket: SSLSocket? = null
     @Volatile private var outStream: BufferedOutputStream? = null
@@ -71,6 +71,9 @@ class GoogleCastClient(
     @Volatile private var activeSessionId: String = ""
     @Volatile private var activeTransportId: String = ""
     @Volatile private var activeConnId: Int = 0
+
+    private val authLatch = AtomicReference<CountDownLatch?>(null)
+    private val authReplyRef = AtomicReference<CastV2Protocol.DeviceAuthReply?>(null)
 
     private val pendingLaunchAppId = AtomicReference<String?>(null)
     private val launchLatch = AtomicReference<CountDownLatch?>(null)
@@ -180,9 +183,9 @@ class GoogleCastClient(
     }
 
     /**
-     * Opens TLS `:8009`, performs Cast DeviceAuth challenge, launches stock Chrome Mirroring
-     * (`0F5096E8`), sends OpenScreen `OFFER` on `urn:x-cast:com.google.cast.webrtc`, and waits
-     * for `ANSWER` containing the receiver's `udpPort` for encrypted H.264 Cast RTP streaming.
+     * Opens TLS `:8009`, performs synchronous Cast DeviceAuth challenge, launches stock Chrome Mirroring
+     * (`0F5096E8`), sends OpenScreen `OFFER` on `urn:x-cast:com.google.cast.webrtc`, and validates
+     * `ANSWER` (requiring valid `udpPort` AND non-empty `sendIndexes` accepting our video stream).
      */
     fun launchCastStreamingMirror(
         host: String,
@@ -221,8 +224,13 @@ class GoogleCastClient(
                 disconnect(stopApp = true)
                 return StreamingAnswerOutcome(false, msg)
             }
-            if (!ans.ok || ans.udpPort !in 1..65535) {
-                val msg = "Cast Streaming 0F5096E8 rejected OFFER: ${ans.errorDetail}"
+            if (!ans.ok || ans.udpPort !in 1..65535 || ans.sendIndexes.isEmpty()) {
+                val detail = if (ans.ok && ans.sendIndexes.isEmpty()) {
+                    "0F5096E8 accepted 0 offered streams (sendIndexes=[])"
+                } else {
+                    ans.errorDetail
+                }
+                val msg = "Cast Streaming 0F5096E8 rejected OFFER: $detail"
                 SessionTimeline.err("CASTV2_ANSWER", msg, connId = connId)
                 log(ProbeLevel.FAIL, "CAST_RTP", msg)
                 disconnect(stopApp = true)
@@ -230,7 +238,7 @@ class GoogleCastClient(
             }
             val rxSsrc = ans.receiverSsrcs.firstOrNull() ?: 0
             SessionTimeline.rx("CASTV2_ANSWER", "OK udpPort=${ans.udpPort} rxSsrc=$rxSsrc indexes=${ans.sendIndexes}", connId)
-            log(ProbeLevel.OK, "CAST_RTP", "0F5096E8 ANSWER OK: udpPort=${ans.udpPort} (rxSsrc=$rxSsrc)")
+            log(ProbeLevel.OK, "CAST_RTP", "0F5096E8 ANSWER OK: udpPort=${ans.udpPort} (rxSsrc=$rxSsrc, sendIndexes=${ans.sendIndexes})")
             StreamingAnswerOutcome(
                 ok = true,
                 detail = "Cast Streaming 0F5096E8 ANSWER udpPort=${ans.udpPort}",
@@ -272,6 +280,7 @@ class GoogleCastClient(
         }
         activeSessionId = ""
         activeTransportId = ""
+        authLatch.getAndSet(null)?.countDown()
         launchLatch.getAndSet(null)?.countDown()
         mediaLatch.getAndSet(null)?.countDown()
         answerLatch.getAndSet(null)?.countDown()
@@ -312,11 +321,27 @@ class GoogleCastClient(
             startReaderAndHeartbeat(tls, connId)
 
             if (sendDeviceAuth) {
+                val aLatch = CountDownLatch(1)
+                authReplyRef.set(null)
+                authLatch.set(aLatch)
                 val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
                 val authPayload = CastV2Protocol.buildDeviceAuthChallengePayload(nonce)
                 sendBinary(CastV2Protocol.NS_AUTH, CastV2Protocol.RECEIVER_DEFAULT_ID, authPayload, connId)
-                runCatching { Thread.sleep(150L) }
-                if (!isStillValid()) return null
+                val gotAuth = aLatch.await(2_500L, TimeUnit.MILLISECONDS)
+                authLatch.set(null)
+                if (!isStillValid() || !isConnected()) return null
+                val authReply = authReplyRef.get()
+                if (authReply != null && authReply.hasError) {
+                    val err = "Cast DeviceAuth rejected challenge (errorType=${authReply.errorType})"
+                    launchErrorRef.set(err)
+                    SessionTimeline.err("CASTV2_AUTH", err, connId = connId)
+                    log(ProbeLevel.FAIL, "CAST_V2", err)
+                    disconnect(stopApp = false)
+                    return null
+                }
+                if (!gotAuth) {
+                    SessionTimeline.state("CASTV2_AUTH", "DeviceAuth reply timed out after 2.5s — continuing CONNECT", connId)
+                }
             }
 
             // Virtual connect to receiver-0 platform
@@ -380,6 +405,7 @@ class GoogleCastClient(
                 }
             } finally {
                 alive.set(false)
+                authLatch.get()?.countDown()
                 launchLatch.get()?.countDown()
                 mediaLatch.get()?.countDown()
                 answerLatch.get()?.countDown()
@@ -409,7 +435,14 @@ class GoogleCastClient(
 
     private fun handleIncoming(msg: CastV2Protocol.CastMessage, connId: Int) {
         if (msg.namespace == CastV2Protocol.NS_AUTH) {
-            SessionTimeline.rx("CASTV2_AUTH", "DeviceAuth reply bytes=${msg.payloadBinary?.size ?: 0}", connId)
+            val reply = CastV2Protocol.parseDeviceAuthReply(msg.payloadBinary)
+            SessionTimeline.rx(
+                "CASTV2_AUTH",
+                "DeviceAuth reply bytes=${msg.payloadBinary?.size ?: 0} hasResp=${reply.hasResponse} hasErr=${reply.hasError} errType=${reply.errorType}",
+                connId
+            )
+            authReplyRef.set(reply)
+            authLatch.get()?.countDown()
             return
         }
         val text = msg.payloadUtf8 ?: return

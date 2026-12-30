@@ -25,10 +25,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 object WifiP2pMiracastScanner {
 
     private val scanning = AtomicBoolean(false)
+    @Volatile private var lastSinkNames: List<String> = emptyList()
+    @Volatile private var lastSinkFoundAtMs: Long = 0L
+
+    /** Returns true if a read-only Wi-Fi Direct / Miracast display sink was observed within [maxAgeMs]. */
+    fun hasRecentWfdSink(maxAgeMs: Long = 60_000L): Boolean =
+        lastSinkNames.isNotEmpty() && (System.currentTimeMillis() - lastSinkFoundAtMs) <= maxAgeMs
+
+    fun recentWfdSinkNames(maxAgeMs: Long = 60_000L): List<String> =
+        if (hasRecentWfdSink(maxAgeMs)) lastSinkNames else emptyList()
 
     @SuppressLint("MissingPermission")
     fun scanOnce(
         context: Context,
+        onSinksFound: ((List<String>) -> Unit)? = null,
         onLog: (ProbeLogEntry) -> Unit
     ) {
         if (!hasRequiredPermissions(context)) return
@@ -62,6 +72,12 @@ object WifiP2pMiracastScanner {
                             mgr.requestPeers(channel) { peerList ->
                                 val devices = peerList?.deviceList.orEmpty()
                                 val sinks = devices.filter { isLikelyDisplaySink(it) }
+                                val names = sinks.map { it.deviceName.ifBlank { "Unnamed" } }
+                                if (names.isNotEmpty()) {
+                                    lastSinkNames = names
+                                    lastSinkFoundAtMs = System.currentTimeMillis()
+                                    runCatching { onSinksFound?.invoke(names) }
+                                }
                                 for (d in sinks) {
                                     val wfdTag = if (isWfdSink(d)) " [WFD-Sink]" else ""
                                     val msg = "Miracast / Wi-Fi Display peer nearby: ${d.deviceName.ifBlank { "Unnamed" }}$wfdTag (use Settings -> System Wireless Display)"

@@ -48,7 +48,7 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 description = "Standard Cast v2 TLS + device-auth channel (zero receiver APK).",
                 orderHint = 100,
                 requires = { v, caps -> CastCapToken.LINK_READY in caps && v.hasGoogleCast },
-                provides = setOf(CastCapToken.AUTH_OPEN, CastCapToken.AUTH_CAST_TLS),
+                provides = setOf(CastCapToken.AUTH_CAST_TLS),
                 params = mapOf("authMode" to "cast_v2_tls"),
                 probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
             )
@@ -63,7 +63,7 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 description = "Confirmed unencrypted /stream.xml 200 OK + RTSP 7000 open.",
                 orderHint = 100,
                 requires = { v, caps -> CastCapToken.LINK_READY in caps && v.hasAirPlayPorts },
-                provides = setOf(CastCapToken.AUTH_OPEN, CastCapToken.AUTH_AIRPLAY_CLEAR),
+                provides = setOf(CastCapToken.AUTH_AIRPLAY_CLEAR),
                 params = mapOf("authMode" to "airplay_clear"),
                 probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
             )
@@ -78,7 +78,7 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 description = "Lawful open pairing (Curve25519 / HAP Transient 3939) on dynamic AirPlay port.",
                 orderHint = 95,
                 requires = { v, caps -> CastCapToken.LINK_READY in caps && v.hasDynamicAirPlayPort },
-                provides = setOf(CastCapToken.AUTH_OPEN, CastCapToken.AUTH_AIRPLAY_OPEN_CRYPTO),
+                provides = setOf(CastCapToken.AUTH_AIRPLAY_OPEN_CRYPTO),
                 params = mapOf("authMode" to "airplay_open_crypto"),
                 probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
             )
@@ -93,7 +93,7 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 description = "Samsung TV remote WebSocket (:8002 WSS / :8001 WS) with cached token.",
                 orderHint = 92,
                 requires = { v, caps -> CastCapToken.LINK_READY in caps && v.hasTizenRemote },
-                provides = setOf(CastCapToken.AUTH_OPEN, CastCapToken.AUTH_TIZEN_REMOTE),
+                provides = setOf(CastCapToken.AUTH_TIZEN_REMOTE),
                 params = mapOf("authMode" to "tizen_remote_allow"),
                 probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
             )
@@ -108,7 +108,7 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 description = "LG Connect Apps LAN WebSocket (:3001/:3000) with cached client-key.",
                 orderHint = 90,
                 requires = { v, caps -> CastCapToken.LINK_READY in caps && v.hasWebOsSsap },
-                provides = setOf(CastCapToken.AUTH_OPEN, CastCapToken.AUTH_WEBOS_SSAP),
+                provides = setOf(CastCapToken.AUTH_WEBOS_SSAP),
                 params = mapOf("authMode" to "webos_ssap"),
                 probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
             )
@@ -123,7 +123,7 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 description = "W1-verified open local RemoteNow MQTT broker (no mTLS cert wall).",
                 orderHint = 88,
                 requires = { v, caps -> CastCapToken.LINK_READY in caps && v.hasVidaaOpenMqtt },
-                provides = setOf(CastCapToken.AUTH_OPEN, CastCapToken.AUTH_VIDAA_OPEN_MQTT),
+                provides = setOf(CastCapToken.AUTH_VIDAA_OPEN_MQTT),
                 params = mapOf("authMode" to "vidaa_mqtt_open"),
                 probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
             )
@@ -140,7 +140,7 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 requires = { v, caps -> CastCapToken.LINK_READY in caps && !v.drmWallDetected },
                 provides = setOf(CastCapToken.AUTH_OPEN),
                 params = mapOf("authMode" to "open_lan"),
-                probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
+                probeKernel = CastProbeKernelId.NONE
             )
         }
         if (vec.drmWallDetected) {
@@ -471,7 +471,7 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 bankId = bankId,
                 title = "Cast CC1AD845 Media Surface (CORS HLS / fMP4)",
                 shortLabelTag = "Cast Media",
-                description = "HTTP/1.1 CORS HLS + fMP4 (AAC-LC); enforces CC1AD845 no-video/mp2t constraint.",
+                description = "HTTP/1.1 CORS HLS + video-only fMP4; enforces CC1AD845 no-video/mp2t constraint.",
                 orderHint = 86,
                 requires = { _, caps -> CastCapToken.CTRL_CAST_MEDIA in caps },
                 provides = setOf(

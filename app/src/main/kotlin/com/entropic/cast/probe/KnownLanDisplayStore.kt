@@ -39,6 +39,7 @@ class KnownLanDisplayStore(context: Context) {
         warningSeverity: WarningSeverity = WarningSeverity.NONE,
         warningBadge: String = "",
         warningDetail: String = "",
+        overwriteWarning: Boolean = false,
         excludeGatewayIp: String = ""
     ) {
         val ip = hostIp.trim()
@@ -48,8 +49,9 @@ class KnownLanDisplayStore(context: Context) {
 
         synchronized(lock) {
             val now = System.currentTimeMillis()
-            val list = loadLocked(subnet, now).filterNot { it.hostIp.equals(ip, ignoreCase = true) }.toMutableList()
-            val prev = loadLocked(subnet, now).firstOrNull { it.hostIp.equals(ip, ignoreCase = true) }
+            val current = loadLocked(subnet, now)
+            val list = current.filterNot { it.hostIp.equals(ip, ignoreCase = true) }.toMutableList()
+            val prev = current.firstOrNull { it.hostIp.equals(ip, ignoreCase = true) }
             val mergedName = name.trim().takeIf { it.isNotBlank() && it != ip }
                 ?: prev?.name?.takeIf { it.isNotBlank() && it != ip }
                 ?: ip
@@ -58,9 +60,19 @@ class KnownLanDisplayStore(context: Context) {
                 addAll(services.filter { it.isNotBlank() })
             }
             val mergedPort = if (airPlayPort in 1..65535) airPlayPort else (prev?.airPlayPort ?: 0)
-            val mergedWarnSev = if (warningBadge.isNotBlank()) warningSeverity else (prev?.warningSeverity ?: WarningSeverity.NONE)
-            val mergedWarnBadge = warningBadge.ifBlank { prev?.warningBadge.orEmpty() }
-            val mergedWarnDetail = warningDetail.ifBlank { prev?.warningDetail.orEmpty() }
+            val mergedWarnSev: WarningSeverity
+            val mergedWarnBadge: String
+            val mergedWarnDetail: String
+            if (overwriteWarning) {
+                // Authoritative full probe result: clears stale transient warnings (e.g. VPN off / TV back online)
+                mergedWarnSev = warningSeverity
+                mergedWarnBadge = warningBadge
+                mergedWarnDetail = warningDetail
+            } else {
+                mergedWarnSev = if (warningBadge.isNotBlank()) warningSeverity else (prev?.warningSeverity ?: WarningSeverity.NONE)
+                mergedWarnBadge = warningBadge.ifBlank { prev?.warningBadge.orEmpty() }
+                mergedWarnDetail = warningDetail.ifBlank { prev?.warningDetail.orEmpty() }
+            }
             list.add(
                 0,
                 StoredDisplay(
@@ -75,6 +87,32 @@ class KnownLanDisplayStore(context: Context) {
                 )
             )
             saveLocked(subnet, list.take(MAX_PER_SUBNET))
+        }
+    }
+
+    /**
+     * Merges persisted deep-probe warnings (e.g. `⚠ VIDAA mTLS`, `⚠ Roku locked`, HTTP-403 `⚠ Encrypted / DRM`)
+     * onto live [LanReceiver] entries discovered by shallow SSDP/mDNS scans so badges remain visible on live TVs.
+     */
+    fun enrichWithStoredWarnings(
+        live: List<LanReceiver>,
+        phoneIp: String,
+        excludeGatewayIp: String = ""
+    ): List<LanReceiver> {
+        if (live.isEmpty()) return live
+        val storedByIp = recentForPhoneIp(phoneIp, excludeGatewayIp).associateBy { it.hostIp.lowercase() }
+        if (storedByIp.isEmpty()) return live
+        return live.map { rx ->
+            val saved = storedByIp[rx.hostIp.lowercase()]
+            if (!rx.hasWarning && saved != null && saved.hasWarning) {
+                rx.copy(
+                    warningSeverity = saved.warningSeverity,
+                    warningBadge = saved.warningBadge,
+                    warningDetail = saved.warningDetail
+                )
+            } else {
+                rx
+            }
         }
     }
 

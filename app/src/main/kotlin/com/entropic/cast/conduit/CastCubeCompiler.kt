@@ -1,5 +1,7 @@
 package com.entropic.cast.conduit
 
+import com.entropic.cast.stream.CastV2Protocol
+
 data class ConflictCheckResult(
     val valid: Boolean,
     val errors: List<String>
@@ -134,7 +136,7 @@ object CastCubeCompiler {
         }
 
         fun dfs(depth: Int, activeCaps: Set<CastCapToken>) {
-            if (results.size >= req.maxCandidates || visited >= MAX_VISITED_NODES) return
+            if (visited >= MAX_VISITED_NODES) return
             visited++
 
             if (depth == CastSlot.ordered.size) {
@@ -246,7 +248,7 @@ object CastCubeCompiler {
                 chosen[depth] = cand
                 dfs(depth + 1, activeCaps + cand.provides)
                 chosen[depth] = null
-                if (results.size >= req.maxCandidates || visited >= MAX_VISITED_NODES) return
+                if (visited >= MAX_VISITED_NODES) return
             }
         }
 
@@ -257,7 +259,7 @@ object CastCubeCompiler {
                 .thenByDescending { it.isHardwareDecoded }
                 .thenByDescending { it.orderHintSum }
                 .thenBy { it.automationTier.rank }
-        )
+        ).take(req.maxCandidates)
 
         return CompileResult(
             candidates = sorted,
@@ -270,6 +272,7 @@ object CastCubeCompiler {
     /**
      * Silent build-time micro-kernels (`W0..W3`): validate measured host/wire facts
      * without sending intrusive TV pairing dialogs or stealing the screen.
+     * Fully declarative over slot tokens, [TalkProtocol], and [PackContainer] (zero hardcoded recipe IDs).
      * Returns `null` on pass, or an explicit elimination reason string on rejection.
      */
     internal fun runSilentBuildKernel(recipe: CastRecipe, vec: SinkVector): String? {
@@ -280,17 +283,53 @@ object CastCubeCompiler {
                 vec.targetHost.isBlank() -> "Empty target IP"
                 else -> null
             }
-            CastProbeKernelId.W1_PROTOCOL_FEATURE -> when (recipe.id) {
-                "CTRL_CAST_STREAMING_0F5096E8" ->
-                    if (!vec.hasCastStreaming0F5096E8) "0F5096E8 unavailable on :8009" else null
-                "CTRL_CAST_MEDIA_CC1AD845" ->
-                    if (!vec.hasCastMediaCC1AD845) "CC1AD845 unavailable on :8009" else null
-                "CTRL_CAST_WEB_RECEIVER" ->
-                    if (!vec.hasCastDashcastConfirmed) "DashCast 84912283 not available" else null
-                "CTRL_VIDAA_MQTT_BROWSER", "AUTH_VIDAA_OPEN_MQTT" ->
-                    if (!vec.hasVidaaOpenMqtt) "VIDAA :36669 blocked (${vec.vidaaMqttState})" else null
-                "CTRL_ROKU_ECP" ->
-                    if (vec.verifiedRokuChannelId.isBlank()) "No installed Roku media channel" else null
+            CastProbeKernelId.W1_PROTOCOL_FEATURE -> when (recipe.slot) {
+                CastSlot.TRUST -> when {
+                    CastCapToken.AUTH_CAST_TLS in recipe.provides ->
+                        if (!vec.hasGoogleCast) "Google Cast :8009 not open" else null
+                    CastCapToken.AUTH_AIRPLAY_CLEAR in recipe.provides ->
+                        if (!vec.hasAirPlayPorts) "AirPlay 7000+7100 clear stream not confirmed" else null
+                    CastCapToken.AUTH_AIRPLAY_OPEN_CRYPTO in recipe.provides ->
+                        if (!vec.hasDynamicAirPlayPort) "Dynamic open AirPlay port not confirmed" else null
+                    CastCapToken.AUTH_TIZEN_REMOTE in recipe.provides ->
+                        if (!vec.hasTizenRemote) "Tizen LAN remote (:8001/:8002) not detected" else null
+                    CastCapToken.AUTH_WEBOS_SSAP in recipe.provides ->
+                        if (!vec.hasWebOsSsap) "LG webOS SSAP (:3000/:3001) not detected" else null
+                    CastCapToken.AUTH_VIDAA_OPEN_MQTT in recipe.provides ->
+                        if (!vec.hasVidaaOpenMqtt) "VIDAA :36669 blocked (${vec.vidaaMqttState})" else null
+                    CastCapToken.AUTH_OPEN in recipe.provides ->
+                        if (vec.drmWallDetected) "Closed DRM wall blocks open LAN lane" else null
+                    else -> null
+                }
+                CastSlot.TALK -> when (recipe.talkProtocol) {
+                    TalkProtocol.GOOGLE_CAST_STREAMING ->
+                        if (!vec.hasCastStreaming0F5096E8) "0F5096E8 unavailable on :8009" else null
+                    TalkProtocol.GOOGLE_CAST_V2 -> when (recipe.params["castAppId"]) {
+                        CastV2Protocol.APP_DEFAULT_MEDIA_RECEIVER ->
+                            if (!vec.hasCastMediaCC1AD845) "CC1AD845 unavailable on :8009" else null
+                        CastV2Protocol.APP_DASHCAST ->
+                            if (!vec.hasCastDashcastConfirmed) "DashCast 84912283 not available" else null
+                        else -> if (!vec.hasGoogleCast) "Google Cast :8009 not open" else null
+                    }
+                    TalkProtocol.AIRPLAY_CLASSIC ->
+                        if (!vec.hasAirPlayPorts) "AirPlay 7000+7100 clear stream not confirmed" else null
+                    TalkProtocol.AIRPLAY_DYNAMIC ->
+                        if (!vec.hasDynamicAirPlayPort) "Dynamic open AirPlay port not confirmed" else null
+                    TalkProtocol.TIZEN_BROWSER_MSE ->
+                        if (!vec.hasTizenRemote) "Tizen LAN remote (:8001/:8002) not detected" else null
+                    TalkProtocol.LG_WEBOS_SSAP ->
+                        if (!vec.hasWebOsSsap) "LG webOS SSAP (:3000/:3001) not detected" else null
+                    TalkProtocol.HISENSE_VIDAA_MQTT ->
+                        if (!vec.hasVidaaOpenMqtt) "VIDAA :36669 blocked (${vec.vidaaMqttState})" else null
+                    TalkProtocol.UPNP_AVTRANSPORT ->
+                        if (!vec.hasDlnaPort) "UPnP AVTransport control endpoint not detected" else null
+                    TalkProtocol.ROKU_ECP ->
+                        if (vec.verifiedRokuChannelId.isBlank()) "No installed Roku media channel" else null
+                    TalkProtocol.UNIVERSAL_BROWSER_QR ->
+                        if (vec.drmWallDetected) "Closed DRM wall" else null
+                    TalkProtocol.MIRACAST_OS_HANDOFF -> null
+                    null -> "Missing TalkProtocol binding"
+                }
                 else -> null
             }
             CastProbeKernelId.W2_ENCODER_CAP -> {
@@ -303,8 +342,27 @@ object CastCubeCompiler {
                     null
                 }
             }
-            CastProbeKernelId.W3_ENGINE_BIND -> {
-                if (recipe.packContainer == null) "Missing PackContainer binding" else null
+            CastProbeKernelId.W3_ENGINE_BIND -> when (recipe.packContainer) {
+                null -> "Missing PackContainer binding"
+                PackContainer.CAST_RTP_AES_CTR ->
+                    if (!vec.hasCastStreaming0F5096E8) "Cast Streaming 0F5096E8 not available for RTP bind" else null
+                PackContainer.AIRPLAY_128_AVCC ->
+                    if (!vec.hasAirPlayPorts && !vec.hasDynamicAirPlayPort) "No open AirPlay port for AVCC bind" else null
+                PackContainer.RTSP_RTP_H264 ->
+                    if (!vec.dlnaAdvertisesRtsp) "Receiver GetProtocolInfo did not advertise rtsp" else null
+                PackContainer.MPEG_TS_LIVE_ENDLESS ->
+                    if (!vec.prefersEndlessLiveTs) "Legacy MicroStack or missing DLNA blocks endless TS" else null
+                PackContainer.MPEG_TS_SIZED_1H ->
+                    if (!vec.hasDlnaPort) "UPnP AVTransport required for sized 1h TS" else null
+                PackContainer.FMP4_HTTP_LIVE ->
+                    if (!vec.hasCastMediaCC1AD845 && !vec.dlnaAdvertisesMp4) "Receiver does not advertise video/mp4 pull" else null
+                PackContainer.HLS_LIVE ->
+                    if (!vec.hasCastMediaCC1AD845 && !vec.hasDlnaPort && vec.verifiedRokuChannelId.isBlank()) "No HLS pull surface available" else null
+                PackContainer.DIRECT_FRAME_WS,
+                PackContainer.FMP4_WS_MSE,
+                PackContainer.MJPEG_LIVE ->
+                    if (vec.drmWallDetected) "Closed DRM wall blocks browser pipeline" else null
+                PackContainer.OS_MIRACAST_WFD -> null
             }
         }
     }

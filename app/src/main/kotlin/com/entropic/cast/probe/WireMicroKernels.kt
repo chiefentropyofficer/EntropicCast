@@ -126,8 +126,38 @@ object WireMicroKernels {
     }
 
     /**
+     * Pure-JVM classifier deciding whether a TLS failure on VIDAA `:36669` represents an
+     * unmistakable mutual-TLS client-cert wall vs a pre-2022 plain-TCP broker that reset a TLS ClientHello.
+     */
+    fun isExplicitMtlsCertAlert(tlsErrorMessage: String): Boolean {
+        val msg = tlsErrorMessage.lowercase(Locale.ROOT)
+        return "certificate_required" in msg ||
+            "bad_certificate" in msg ||
+            "handshake_failure" in msg ||
+            "ssl_error_certificate" in msg ||
+            ("certificate" in msg && "alert" in msg) ||
+            "tlsv1 alert" in msg ||
+            "sslv3 alert" in msg
+    }
+
+    /**
+     * Pure-JVM combiner for Step 1 (TLS error) + Step 2 (plain TCP MQTT result) on VIDAA `:36669`.
+     * Plain-TCP pre-2022 VIDAA brokers close/reset a TLS ClientHello, so plain TCP `OPEN_PLAIN`
+     * ALWAYS wins; only if plain TCP also returns no CONNACK after a TLS close/alert do we report `MTLS_CERT_REQUIRED`.
+     */
+    fun resolveVidaaFallbackState(
+        sawTlsError: Boolean,
+        sawExplicitMtlsAlert: Boolean,
+        plainTcpState: VidaaMqttState
+    ): VidaaMqttState = when {
+        plainTcpState.isLaunchableWithoutCert || plainTcpState == VidaaMqttState.AUTH_REJECTED -> plainTcpState
+        sawExplicitMtlsAlert || sawTlsError -> VidaaMqttState.MTLS_CERT_REQUIRED
+        else -> VidaaMqttState.UNREACHABLE
+    }
+
+    /**
      * W1 silent micro-kernel: probes Hisense VIDAA `:36669` with a real MQTT 3.1.1 CONNECT packet
-     * to distinguish open pre-2022 brokers from 2022-2026 VIDAA U4+ mutual-TLS brokers.
+     * to distinguish open pre-2022 brokers (plain TCP or TLS) from 2022-2026 VIDAA U4+ mutual-TLS brokers.
      */
     fun probeVidaaMqttConnack(
         host: String,
@@ -136,14 +166,17 @@ object WireMicroKernels {
     ): VidaaMqttState {
         val connectPkt = HisenseVidaaLauncher.buildMqttConnectPacket("entropic-w1-probe")
         val discPkt = HisenseVidaaLauncher.buildMqttDisconnectPacket()
+        var sawTlsError = false
 
         // 1. Try TLS first (standard VIDAA U3/U4+)
+        var tcpConnected = false
         try {
             val ctx = SSLContext.getInstance("TLS").apply {
                 init(null, arrayOf<TrustManager>(TrustAllProbeManager), SecureRandom())
             }
             val raw = Socket()
             raw.connect(InetSocketAddress(host, port), 1400)
+            tcpConnected = true
             raw.soTimeout = 1500
             val tls = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
             tls.use { s ->
@@ -159,20 +192,21 @@ object WireMicroKernels {
                     onLog(ProbeLogEntry(System.currentTimeMillis(), if (state.isLaunchableWithoutCert) ProbeLevel.OK else ProbeLevel.WARN, "W1_VIDAA", "MQTT TLS :$port -> ${state.wireName}"))
                     return state
                 }
+                sawTlsError = true
             }
         } catch (he: SSLHandshakeException) {
-            val msg = he.message.orEmpty().lowercase(Locale.ROOT)
-            val isMtls = "cert" in msg || "handshake" in msg || "alert" in msg || "closed" in msg || "reset" in msg
-            if (isMtls) {
+            sawTlsError = tcpConnected
+            if (isExplicitMtlsCertAlert(he.message.orEmpty())) {
                 onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "W1_VIDAA", "MQTT :$port requires VIDAA U4+ mutual-TLS client certificate (${he.message})"))
                 return VidaaMqttState.MTLS_CERT_REQUIRED
             }
+            // Connection closed/reset may be a pre-2022 plain-TCP MQTT broker rejecting TLS ClientHello -> always test Step 2!
         } catch (_: Throwable) {
-            // Fall through to plain TCP check for pre-2022 VIDAA firmware
+            if (tcpConnected) sawTlsError = true
         }
 
-        // 2. Try plain TCP MQTT (older pre-2022 VIDAA firmware)
-        return try {
+        // 2. Always try plain TCP MQTT (pre-2022 VIDAA firmware) before concluding mTLS
+        val plainState = try {
             Socket().use { s ->
                 s.connect(InetSocketAddress(host, port), 1200)
                 s.soTimeout = 1200
@@ -181,13 +215,21 @@ object WireMicroKernels {
                 val buf = ByteArray(16)
                 val n = s.getInputStream().read(buf)
                 runCatching { s.getOutputStream().write(discPkt); s.getOutputStream().flush() }
-                val state = if (n >= 4) parseMqttConnack(buf.copyOf(n), isTls = false) else VidaaMqttState.MTLS_CERT_REQUIRED
-                onLog(ProbeLogEntry(System.currentTimeMillis(), if (state.isLaunchableWithoutCert) ProbeLevel.OK else ProbeLevel.WARN, "W1_VIDAA", "MQTT TCP :$port -> ${state.wireName}"))
-                state
+                if (n >= 4) parseMqttConnack(buf.copyOf(n), isTls = false) else VidaaMqttState.UNREACHABLE
             }
         } catch (_: Throwable) {
             VidaaMqttState.UNREACHABLE
         }
+        val resolved = resolveVidaaFallbackState(sawTlsError, sawExplicitMtlsAlert = false, plainTcpState = plainState)
+        onLog(
+            ProbeLogEntry(
+                System.currentTimeMillis(),
+                if (resolved.isLaunchableWithoutCert) ProbeLevel.OK else ProbeLevel.WARN,
+                "W1_VIDAA",
+                "MQTT :$port fallback -> ${resolved.wireName}"
+            )
+        )
+        return resolved
     }
 
     /**

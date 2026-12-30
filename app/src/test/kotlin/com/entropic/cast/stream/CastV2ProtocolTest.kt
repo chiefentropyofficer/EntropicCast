@@ -39,14 +39,28 @@ fun main() {
         "$decoded"
     )
 
-    // 2. Binary DeviceAuth challenge payload round-trip
+    // 2. Binary DeviceAuth challenge payload round-trip + HashAlgorithm.SHA256 == 1 verification (Defect #1)
     val nonce = ByteArray(16) { (it + 0x10).toByte() }
     val authBin = CastV2Protocol.buildDeviceAuthChallengePayload(nonce)
     assertCast("DeviceAuth challenge starts with field 1 length-delimited (0x0A)", authBin.isNotEmpty() && authBin[0] == 0x0A.toByte())
     assertCast("DeviceAuth challenge embeds exact 16-byte nonce", authBin.size >= 22)
+    // Inner AuthChallenge tail must be field 3 (tag 0x18) = 1 (SHA256 in cast_channel.proto; NEVER 2!)
+    assertCast(
+        "DeviceAuth challenge encodes signature_algorithm=1 (0x08 0x01) and hash_algorithm=SHA256=1 (0x18 0x01)",
+        authBin.size >= 24 &&
+            authBin[2] == 0x08.toByte() && authBin[3] == 0x01.toByte() &&
+            authBin[authBin.size - 2] == 0x18.toByte() && authBin[authBin.size - 1] == 0x01.toByte(),
+        authBin.joinToString(" ") { "%02X".format(it) }
+    )
+
+    // DeviceAuthReply parsing: response (field 2 = 0x12) vs error (field 3 = 0x1A -> field 1 error_type = 2)
+    val respReply = CastV2Protocol.parseDeviceAuthReply(byteArrayOf(0x12, 0x04, 0x0A, 0x02, 0xAA.toByte(), 0xBB.toByte()))
+    assertCast("DeviceAuthReply decodes field-2 response cleanly", respReply.hasResponse && !respReply.hasError, "$respReply")
+    val errReply = CastV2Protocol.parseDeviceAuthReply(byteArrayOf(0x1A, 0x02, 0x08, 0x02))
+    assertCast("DeviceAuthReply decodes field-3 AuthError error_type=2", !errReply.hasResponse && errReply.hasError && errReply.errorType == 2, "$errReply")
 
     val binMsg = CastV2Protocol.CastMessage(
-        sourceId = "sender-1",
+        sourceId = CastV2Protocol.PLATFORM_SENDER_ID,
         destinationId = "receiver-0",
         namespace = CastV2Protocol.NS_AUTH,
         payloadType = CastV2Protocol.PAYLOAD_BINARY,
@@ -106,15 +120,17 @@ fun main() {
         aesIvMaskHex = "ffeeddccbbaa99887766554433221100"
     )
     assertCast(
-        "OpenScreen OFFER JSON carries mirroring, h264, pt=96, 1/90000, key & ivMask",
+        "OpenScreen OFFER JSON carries mirroring, h264, pt=96, 1/90000, uppercase key/ivMask, storeTime & rtpExtensions",
         offerJson.contains("\"type\":\"OFFER\"") &&
             offerJson.contains("\"castMode\":\"mirroring\"") &&
             offerJson.contains("\"codecName\":\"h264\"") &&
             offerJson.contains("\"rtpPayloadType\":96") &&
             offerJson.contains("\"timeBase\":\"1/90000\"") &&
             offerJson.contains("\"ssrc\":550001") &&
-            offerJson.contains("00112233445566778899aabbccddeeff") &&
-            offerJson.contains("ffeeddccbbaa99887766554433221100"),
+            offerJson.contains("\"storeTime\":") &&
+            offerJson.contains("\"rtpExtensions\":[\"adaptive_playout_delay\"]") &&
+            offerJson.contains("00112233445566778899AABBCCDDEEFF") &&
+            offerJson.contains("FFEEDDCCBBAA99887766554433221100"),
         offerJson
     )
 

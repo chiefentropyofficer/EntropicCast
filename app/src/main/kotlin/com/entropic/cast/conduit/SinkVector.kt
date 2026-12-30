@@ -407,11 +407,9 @@ data class SinkVector(
     val parsedVidaaMqttState: VidaaMqttState
         get() = VidaaMqttState.fromWire(vidaaMqttState)
 
-    /** True strictly when `:36669` MQTT CONNACK succeeded (eliminates VIDAA U4+ mTLS wall at build time!). */
+    /** True strictly when W1 verified `:36669` MQTT CONNACK succeeded (OPEN_TLS or OPEN_PLAIN; eliminates VIDAA U4+ mTLS wall at build time!). */
     val hasVidaaOpenMqtt: Boolean
-        get() = (vidaaDetected || 36669 in openPorts) &&
-            (parsedVidaaMqttState.isLaunchableWithoutCert ||
-                (parsedVidaaMqttState == VidaaMqttState.UNKNOWN && 36669 in openPorts && vidaaDetected))
+        get() = (vidaaDetected || 36669 in openPorts) && parsedVidaaMqttState.isLaunchableWithoutCert
 
     val hasHisenseVidaa: Boolean
         get() = hasVidaaOpenMqtt

@@ -326,6 +326,7 @@ object CastPipelineIrCompiler {
         val effectiveBps = listOfNotNull(
             baseProfile.bitrateBps,
             linkCeil.takeIf { !isAirPlay || baseProfile.bitrateBps > it },
+            vec.encoderMaxBitrateBps.takeIf { it > 0 },
             glovebox.videoBitrateCapBps.takeIf { it > 0 }
         ).minOrNull()?.coerceAtLeast(1_000_000) ?: baseProfile.bitrateBps
         val forceBase = glovebox.videoForceBaseline || baseProfile.avcProfile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline

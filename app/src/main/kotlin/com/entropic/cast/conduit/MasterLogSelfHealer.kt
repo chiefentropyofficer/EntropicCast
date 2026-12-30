@@ -68,6 +68,10 @@ enum class WireSymptom(val label: String, val causalSlots: List<CastSlot>) {
         "Google Cast Web Receiver (DashCast) failed to launch; fall back to CC1AD845",
         listOf(CastSlot.TALK, CastSlot.PACK)
     ),
+    CONTROL_LAUNCH_FAILED(
+        "Control protocol failed to launch receiver surface",
+        listOf(CastSlot.TALK, CastSlot.TRUST)
+    ),
     BROWSER_DIRECT_FAILED(
         "Browser EntropicDirect canvas failed; fall back to Browser MSE / MJPEG",
         listOf(CastSlot.PACK, CastSlot.SEND)
@@ -148,6 +152,7 @@ object LogCausalAnalyzer {
         var sawRtspRejected = false
         var sawCastStreamingFailed = false
         var sawCastDashcastFailed = false
+        var sawControlLaunchFailed = false
         var sawBrowserDirectFailed = false
         var sawEncoderErr = false
         var sawVpnIntercept = vec.proxyIntercepted
@@ -261,8 +266,8 @@ object LogCausalAnalyzer {
                     }
                 }
                 "TIZEN_WS", "WEBOS_SSAP", "VIDAA_MQTT", "ROKU_ECP" -> {
-                    if (e.dir == SessionTimeline.Dir.ERR || "unauthorized" in dl || "fail:" in dl) {
-                        soap404OrRefused = true
+                    if (e.dir == SessionTimeline.Dir.ERR || "unauthorized" in dl || "fail:" in dl || "rejected" in dl || "timed out" in dl) {
+                        sawControlLaunchFailed = true
                     }
                 }
                 "DLNA" -> {
@@ -287,7 +292,21 @@ object LogCausalAnalyzer {
         if (sawCastDashcastFailed) {
             symptoms += WireSymptom.CAST_DASHCAST_FAILED
         }
-        if (sawBrowserDirectFailed || (ir.pack.container == PackContainer.DIRECT_FRAME_WS && (feedback == VisualFeedback.BLACK_SCREEN || feedback == VisualFeedback.LOADING || feedback == VisualFeedback.ERROR))) {
+        val isAutomatedBrowserLaunch = ir.talk.protocol == TalkProtocol.TIZEN_BROWSER_MSE ||
+            ir.talk.protocol == TalkProtocol.LG_WEBOS_SSAP ||
+            ir.talk.protocol == TalkProtocol.HISENSE_VIDAA_MQTT
+        if (sawControlLaunchFailed ||
+            (isAutomatedBrowserLaunch && httpReqCount == 0 && !sawBrowserDirectFailed &&
+                feedback in setOf(VisualFeedback.BLACK_SCREEN, VisualFeedback.NO_DISPLAY, VisualFeedback.ERROR))
+        ) {
+            symptoms += WireSymptom.CONTROL_LAUNCH_FAILED
+        }
+        val directBrowserSurfaceReached = httpReqCount > 0 || ir.talk.protocol == TalkProtocol.UNIVERSAL_BROWSER_QR
+        if (sawBrowserDirectFailed ||
+            (ir.pack.container == PackContainer.DIRECT_FRAME_WS &&
+                directBrowserSurfaceReached &&
+                feedback in setOf(VisualFeedback.BLACK_SCREEN, VisualFeedback.LOADING, VisualFeedback.ERROR))
+        ) {
             symptoms += WireSymptom.BROWSER_DIRECT_FAILED
         }
         if (nonZeroRangeCount > 0) symptoms += WireSymptom.TAIL_RANGE_SEEK_STORM
@@ -471,6 +490,21 @@ object MasterLogSelfHealer {
             mutations += "CONT quarantined CONT_DIRECT_FRAME_WS (healing browser surface to MSE / MJPEG)"
         }
 
+        // 0e. Automated control protocol failed to launch receiver surface -> quarantine failing Slot-2 CTRL_* recipe (never manual QR/Miracast)
+        if (WireSymptom.CONTROL_LAUNCH_FAILED in allSymptoms) {
+            val failedCtrls = attempts
+                .filter { WireSymptom.CONTROL_LAUNCH_FAILED in it.analysis.symptoms }
+                .mapNotNull { it.adapter.recipes[CastSlot.TALK]?.id }
+                .filter { it != "CTRL_UNIVERSAL_BROWSER_QR" && it != "CTRL_MIRACAST_OS_HANDOFF" }
+                .distinct()
+            for (ctrlId in failedCtrls) {
+                nextChamber = CastEliminationChamber.quarantineSlotRecipe(
+                    nextChamber, CastSlot.TALK, ctrlId, "self_heal:control_launch_failed"
+                )
+                mutations += "CTRL quarantined $ctrlId (control launch rejected/unreached; advancing to next protocol)"
+            }
+        }
+
         // 1. Tail Range seek storm -> ignore non-zero Range (return 200 live), omit DLNA.ORG_PN, quarantine sized 1h TS
         if (WireSymptom.TAIL_RANGE_SEEK_STORM in allSymptoms) {
             if (box.dlnaRangePolicy != "200_IGNORE") {
@@ -516,6 +550,32 @@ object MasterLogSelfHealer {
             box = box.copy(dlnaStopBeforeSetUri = true)
             mutations += "TALK.stopBeforeSetUri -> true (UPnP 701/716 busy state)"
             slotsPatchedByGlovebox += CastSlot.TALK
+        }
+
+        // 3b. UPnP control URL returned 404 or refused connection -> reset control URL / toggle stopFirst, or quarantine UPnP on pass 2
+        if (WireSymptom.UPNP_CONTROL_404_OR_REFUSED in allSymptoms) {
+            if (healPass >= 2) {
+                nextChamber = CastEliminationChamber.quarantineSlotRecipe(
+                    nextChamber, CastSlot.TALK, "CTRL_UPNP_AVTRANSPORT", "self_heal:upnp_control_404_or_refused"
+                )
+                mutations += "CTRL quarantined CTRL_UPNP_AVTRANSPORT (UPnP control URL refused/404 across passes)"
+            } else {
+                if (box.avTransportControlUrl.isNotBlank() && box.avTransportControlUrl != vec.avTransportControlUrl) {
+                    box = box.copy(avTransportControlUrl = vec.avTransportControlUrl)
+                    mutations += "TALK.controlUrl -> reset to probed UPnP endpoint"
+                    slotsPatchedByGlovebox += CastSlot.TALK
+                }
+                if (box.dlnaStopBeforeSetUri) {
+                    box = box.copy(dlnaStopBeforeSetUri = false)
+                    mutations += "TALK.stopBeforeSetUri -> false (skip rejected Stop call)"
+                    slotsPatchedByGlovebox += CastSlot.TALK
+                }
+                if (!box.dlnaEmptyDidl) {
+                    box = box.copy(dlnaEmptyDidl = true)
+                    mutations += "PACK.didlMode -> EMPTY_METADATA (UPnP control error recovery)"
+                    slotsPatchedByGlovebox += CastSlot.PACK
+                }
+            }
         }
 
         // 4. Play 200 but receiver never fetched HTTP stream -> stopFirst + empty DIDL + rotate HTTP port
@@ -594,6 +654,21 @@ object MasterLogSelfHealer {
             }
         }
 
+        // 7b. Local capture or H.264 encoder error -> step down to Baseline L3.1 + conservative bitrate cap
+        if (WireSymptom.CAPTURE_OR_ENCODER_ERROR in allSymptoms) {
+            if (!box.videoForceBaseline) {
+                box = box.copy(videoForceBaseline = true)
+                mutations += "VIDEO.avcProfile -> Baseline L3.1 (MediaCodec encoder error recovery)"
+                slotsPatchedByGlovebox += CastSlot.VIDEO
+            }
+            val targetCap = if (box.videoBitrateCapBps in 1..2_000_000) 1_500_000 else 2_000_000
+            if (box.videoBitrateCapBps == 0 || targetCap < box.videoBitrateCapBps) {
+                box = box.copy(videoBitrateCapBps = targetCap)
+                mutations += "VIDEO.bitrateCap -> ${targetCap / 1000}kbps (encoder stability floor)"
+                slotsPatchedByGlovebox += CastSlot.VIDEO
+            }
+        }
+
         // 8. Fallback construction repair if symptoms were silent (pure black screen / loading with no explicit error code)
         if (mutations.isEmpty()) {
             if (healPass == 1) {
@@ -661,7 +736,7 @@ object MasterLogSelfHealer {
                 healedCandidates = emptyList(),
                 mutations = mutations,
                 summary = "Self-heal pass $healPass produced 0 novel untested adapters (${recompiled.rejectedReasons.joinToString(",")}).",
-                blockerReason = "No novel untested 7-slot constructions remain for ${vec.displayLabel}. Save Master Log in Settings for deep review."
+                blockerReason = "No novel untested 8-slot constructions remain for ${vec.displayLabel}. Save Master Log in Settings for deep review."
             )
         }
 

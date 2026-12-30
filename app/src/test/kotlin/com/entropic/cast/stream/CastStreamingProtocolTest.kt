@@ -104,9 +104,13 @@ fun main() {
     val compound = ByteArrayOutputStream().apply { write(castFbBytes); write(pliBytes) }.toByteArray()
     val fb = CastRtcpCodec.parseFeedbackCompound(compound)
     assertCs(
-        "Compound RTCP decodes CAST ACK=41, delay=180ms, 2 NACKs, and PLI=true",
-        fb.hasCastFeedback && fb.ackFrameIdLow8 == 41 && fb.targetDelayMs == 180 && fb.nacks.size == 2 && fb.requestPli,
+        "Compound RTCP decodes CAST ACK=41, delay=180ms, 2 NACKs, mediaSsrc=550123, and PLI=true",
+        fb.hasCastFeedback && fb.ackFrameIdLow8 == 41 && fb.targetDelayMs == 180 && fb.nacks.size == 2 && fb.requestPli && fb.mediaSsrc == 550_123,
         "$fb"
+    )
+    assertCs(
+        "toUpperHex encodes uppercase hex string",
+        CastStreamingCrypto.toUpperHex(byteArrayOf(0x0A, 0xFE.toByte(), 0x10)) == "0AFE10"
     )
 
     // 5. CastRetransmitRing NACK bitmask + whole-frame recovery + bounded eviction
@@ -123,7 +127,7 @@ fun main() {
     assertCs("Ring evicted stale frame 42 after circular wrap", ring.packetsForNack(CastNackTuple(42, 0, 0)).isEmpty())
     assertCs("Ring retained newest frame 131", ring.packetsForNack(CastNackTuple(131, 0, 0)).size == 1)
 
-    // 6. ANSWER JSON parsing
+    // 6. ANSWER JSON parsing (including empty sendIndexes rejection — Defect #2)
     val ansOk = CastStreamingSignaling.parseAnswerJson(
         """{"type":"ANSWER","seqNum":1,"result":"ok","answer":{"udpPort":2344,"sendIndexes":[0],"ssrcs":[888001]}}"""
     )
@@ -132,6 +136,10 @@ fun main() {
         ansOk.ok && ansOk.udpPort == 2344 && ansOk.sendIndexes == listOf(0) && ansOk.receiverSsrcs == listOf(888001),
         "$ansOk"
     )
+    val ansEmptyStreams = CastStreamingSignaling.parseAnswerJson(
+        """{"type":"ANSWER","seqNum":1,"result":"ok","answer":{"udpPort":2344,"sendIndexes":[],"ssrcs":[]}}"""
+    )
+    assertCs("ANSWER with empty sendIndexes=[] is rejected (ok=false)", !ansEmptyStreams.ok && ansEmptyStreams.errorDetail.isNotBlank(), "$ansEmptyStreams")
     val ansErr = CastStreamingSignaling.parseAnswerJson(
         """{"type":"ANSWER","seqNum":1,"result":"error","error":{"code":500,"description":"Unsupported codec"}}"""
     )

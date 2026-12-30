@@ -106,7 +106,17 @@ object CastAdapterStore {
      */
     fun cloneBlueprintForSink(blueprint: ResolvedCastAdapter, vec: SinkVector): CompiledCastAdapter? {
         val recipes = LinkedHashMap<CastSlot, CastRecipe>()
+        val bpLinkId = blueprint.chosenRecipeIds[CastSlot.LINK]
+        val exactLink = bpLinkId?.let { id ->
+            CastRecipeRegistry.candidatesForSlot(CastSlot.LINK, vec).firstOrNull { it.id == id }
+        }?.takeIf { it.requires(vec, emptySet()) && CastCubeCompiler.runSilentBuildKernel(it, vec) == null }
+        val reboundLink = exactLink ?: CastRecipeRegistry.candidatesForSlot(CastSlot.LINK, vec).firstOrNull { cand ->
+            cand.requires(vec, emptySet()) && CastCubeCompiler.runSilentBuildKernel(cand, vec) == null
+        } ?: return null
+        recipes[CastSlot.LINK] = reboundLink
+
         for (slot in CastSlot.ordered) {
+            if (slot == CastSlot.LINK) continue
             val id = blueprint.chosenRecipeIds[slot] ?: return null
             val r = CastRecipeRegistry.findById(id, vec) ?: return null
             recipes[slot] = r
@@ -130,6 +140,8 @@ object CastAdapterStore {
                 }
             }
         }
+        val recipeTupleKey = CastSlot.ordered.mapNotNull { recipes[it] }.joinToString("|") { "${it.slot.name}:${it.id}" }
+        val reboundAdapterKey = SinkFingerprint.sha256Hex(recipeTupleKey).take(16)
         val deliveryTier = CastCubeCompiler.classifyDeliveryTier(latency, automation, hwDecoded)
         val entries = CastSlot.ordered.mapNotNull { slot ->
             recipes[slot]?.let { r ->
@@ -137,7 +149,7 @@ object CastAdapterStore {
             }
         }
         return CompiledCastAdapter(
-            adapterKey = blueprint.adapterKey,
+            adapterKey = reboundAdapterKey,
             fingerprint = vec.fingerprint,
             recipes = recipes,
             compiledParams = params,

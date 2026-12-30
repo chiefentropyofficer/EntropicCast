@@ -53,7 +53,6 @@ class CastStreamingEngine(
     @Volatile private var udpSocket: DatagramSocket? = null
     @Volatile private var encoderThread: Thread? = null
     @Volatile private var rtcpRxThread: Thread? = null
-    @Volatile private var activeCodec: MediaCodec? = null
 
     fun isRunning(): Boolean = running.get()
     fun hasReceiverAck(): Boolean = receivedAckOrRr.get()
@@ -66,7 +65,8 @@ class CastStreamingEngine(
         ir: CastPipelineIR,
         captureHub: ScreenCaptureHub?,
         drawPattern: (Canvas, Int, Int, Long, Paint) -> Unit,
-        isStillValid: () -> Boolean = { true }
+        isStillValid: () -> Boolean = { true },
+        onEnded: ((reason: String) -> Unit)? = null
     ): Pair<Boolean, String> {
         stop()
         val host = ir.link.targetHost
@@ -89,8 +89,8 @@ class CastStreamingEngine(
             fps = fps,
             maxBitrateBps = maxBitrate,
             targetDelayMs = targetDelayMs,
-            aesKeyHex = CastStreamingCrypto.toLowerHex(aesKey),
-            aesIvMaskHex = CastStreamingCrypto.toLowerHex(aesIvMask),
+            aesKeyHex = CastStreamingCrypto.toUpperHex(aesKey),
+            aesIvMaskHex = CastStreamingCrypto.toUpperHex(aesIvMask),
             includeSilentOpusAudio = false
         )
 
@@ -99,7 +99,7 @@ class CastStreamingEngine(
             offerJson = offerJson,
             isStillValid = isStillValid
         )
-        if (!answer.ok || answer.udpPort !in 1..65535) {
+        if (!answer.ok || answer.udpPort !in 1..65535 || answer.sendIndexes.isEmpty()) {
             SessionTimeline.err("CAST_RTP", "0F5096E8 OFFER/ANSWER failed: ${answer.detail}", connId = connId)
             return false to answer.detail
         }
@@ -146,7 +146,7 @@ class CastStreamingEngine(
             }
         }
 
-        // RTCP receiver thread: handles CAST ACK/NACK retransmissions + PLI instant IDR kicks
+        // RTCP receiver thread: handles CAST ACK/NACK retransmissions + sets atomic PLI flag for encoderThread
         rtcpRxThread = Thread({
             val buf = ByteArray(2048)
             while (running.get() && !sock.isClosed) {
@@ -154,6 +154,7 @@ class CastStreamingEngine(
                     val dp = DatagramPacket(buf, buf.size)
                     sock.receive(dp)
                     val fb = CastRtcpCodec.parseFeedbackCompound(dp.data, dp.length)
+                    if (fb.mediaSsrc != 0 && fb.mediaSsrc != videoSsrc) continue
                     if (fb.hasCastFeedback || fb.hasReceiverReport) {
                         val first = receivedAckOrRr.compareAndSet(false, true)
                         if (first) {
@@ -170,8 +171,7 @@ class CastStreamingEngine(
                     }
                     if (fb.requestPli) {
                         pliRequested.set(true)
-                        requestSyncFrame()
-                        SessionTimeline.rx("CAST_RTP_PLI", "Receiver requested PLI -> IDR sync frame", connId)
+                        SessionTimeline.rx("CAST_RTP_PLI", "Receiver requested PLI -> queued IDR sync frame", connId)
                     }
                     for (nack in fb.nacks) {
                         val resend = ring.packetsForNack(nack)
@@ -204,7 +204,8 @@ class CastStreamingEngine(
                 sendUdp = ::sendUdp,
                 captureHub = captureHub,
                 drawPattern = drawPattern,
-                connId = connId
+                connId = connId,
+                onEnded = onEnded
             )
         }, "cast-rtp-enc").apply { isDaemon = true; start() }
 
@@ -224,18 +225,19 @@ class CastStreamingEngine(
         }
         runCatching { udpSocket?.close() }
         udpSocket = null
-        runCatching { rtcpRxThread?.join(400L) }
-        runCatching { encoderThread?.join(800L) }
+        val cur = Thread.currentThread()
+        val rx = rtcpRxThread
+        val enc = encoderThread
+        if (rx != null && rx !== cur) runCatching { rx.join(400L) }
+        if (enc != null && enc !== cur) runCatching { enc.join(800L) }
         rtcpRxThread = null
         encoderThread = null
-        activeCodec = null
         if (wasRunning) {
             log(ProbeLevel.INFO, "CAST_RTP", "Cast Streaming stopped (frames=${txFrames.get()}, pkts=${txPackets.get()}, retx=${txRetransmits.get()})")
         }
     }
 
-    private fun requestSyncFrame() {
-        val enc = activeCodec ?: return
+    private fun requestSyncFrameOnOwner(enc: MediaCodec) {
         runCatching {
             enc.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
         }
@@ -255,13 +257,15 @@ class CastStreamingEngine(
         sendUdp: (ByteArray) -> Unit,
         captureHub: ScreenCaptureHub?,
         drawPattern: (Canvas, Int, Int, Long, Paint) -> Unit,
-        connId: Int
+        connId: Int,
+        onEnded: ((String) -> Unit)?
     ) {
         val wantScreen = ir.video.captureSource == CaptureSource.LIVE_SCREEN && captureHub?.isActive() == true
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
         var attachedToHub = false
         val revoked = AtomicBoolean(false)
+        var exitReason = "Cast Streaming ended"
 
         try {
             fun buildFormat(extras: Boolean): MediaFormat =
@@ -290,7 +294,8 @@ class CastStreamingEngine(
                         }
                     }
                     if (wantScreen) {
-                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                        val repeatUs = ir.video.repeatPreviousFrameAfterUs.coerceIn(33_000L, 250_000L)
+                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, repeatUs)
                         setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                     }
                 }
@@ -308,7 +313,6 @@ class CastStreamingEngine(
             val surf = enc.createInputSurface()
             inputSurface = surf
             enc.start()
-            activeCodec = enc
 
             val useRealScreen = if (wantScreen && captureHub != null) {
                 val ok = captureHub.attachOutputSurface(
@@ -328,6 +332,7 @@ class CastStreamingEngine(
             val bufInfo = MediaCodec.BufferInfo()
             val paint = Paint(Paint.ANTI_ALIAS_FLAG)
             val t0 = SystemClock.elapsedRealtime()
+            val anchorUnixMs = System.currentTimeMillis()
             var lastSrMs = 0L
             var lastStatMs = t0
             var lastOctetsStat = 0L
@@ -352,85 +357,93 @@ class CastStreamingEngine(
                 }
 
                 if (pliRequested.compareAndSet(true, false)) {
-                    requestSyncFrame()
+                    requestSyncFrameOnOwner(enc)
                 }
 
-                val outIdx = enc.dequeueOutputBuffer(bufInfo, 20_000L)
-                when {
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val fmt = enc.outputFormat
-                        val sps = AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-0")
-                        val pps = AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-1")
-                        if (sps != null && pps != null) {
-                            csdAnnexB = buildAnnexBPrefix(sps, pps)
-                        }
-                    }
-                    outIdx >= 0 -> {
-                        val outBuf = enc.getOutputBuffer(outIdx)
-                        if (outBuf != null && bufInfo.size > 0) {
-                            val isConfig = (bufInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                            val isKey = (bufInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                            outBuf.position(bufInfo.offset)
-                            outBuf.limit(bufInfo.offset + bufInfo.size)
-                            val raw = ByteArray(bufInfo.size)
-                            outBuf.get(raw)
-
-                            if (isConfig) {
-                                csdAnnexB = raw
-                            } else if (sentFirstKey || isKey) {
-                                sentFirstKey = true
-                                val csd = csdAnnexB
-                                val au = if (isKey && csd != null && !containsSpsNal(raw)) {
-                                    ByteArrayOutputStream(csd.size + raw.size).apply {
-                                        write(csd)
-                                        write(raw)
-                                    }.toByteArray()
-                                } else {
-                                    raw
-                                }
-
-                                if (basePtsUs < 0L) basePtsUs = bufInfo.presentationTimeUs
-                                val relUs = (bufInfo.presentationTimeUs - basePtsUs).coerceAtLeast(0L)
-                                val rtpTs = (baseRtpTs + (relUs * 90L) / 1000L) and 0xFFFFFFFFL
-
-                                val refFrame = if (isKey) frameId else (frameId - 1).coerceAtLeast(0)
-                                val encrypted = CastStreamingCrypto.encryptFrame(au, aesKey, aesIvMask, frameId)
-                                val (packets, nextSeq) = CastStreamingPacketizer.packetizeFrame(
-                                    encryptedAccessUnit = encrypted,
-                                    frameId = frameId,
-                                    referenceFrameId = refFrame,
-                                    isKeyFrame = isKey,
-                                    rtpTimestamp90k = rtpTs,
-                                    ssrc = videoSsrc,
-                                    startSeqNum = rtpSeq,
-                                    adaptiveLatencyMs = if (isKey) targetDelayMs else 0
-                                )
-                                rtpSeq = nextSeq
-                                ring.storeFrame(frameId, packets)
-
-                                val nowMs = SystemClock.elapsedRealtime()
-                                if (nowMs - lastSrMs >= 500L) {
-                                    val sr = CastRtcpCodec.buildSenderReport(
-                                        senderSsrc = videoSsrc,
-                                        unixTimeMs = System.currentTimeMillis(),
-                                        rtpTimestamp90k = rtpTs,
-                                        packetCount = txPackets.get(),
-                                        octetCount = txOctets.get()
-                                    )
-                                    sendUdp(sr)
-                                    lastSrMs = nowMs
-                                }
-
-                                for (pkt in packets) {
-                                    sendUdp(pkt)
-                                    txPackets.incrementAndGet()
-                                    txOctets.addAndGet(pkt.size.toLong())
-                                }
-                                txFrames.incrementAndGet()
-                                frameId++
+                // Drain ALL ready codec output buffers (prevents CSD/FORMAT_CHANGED from lagging test-pattern frames)
+                var pollTimeoutUs = 20_000L
+                while (running.get()) {
+                    val outIdx = enc.dequeueOutputBuffer(bufInfo, pollTimeoutUs)
+                    pollTimeoutUs = 0L
+                    when {
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val fmt = enc.outputFormat
+                            val sps = AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-0")
+                            val pps = AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-1")
+                            if (sps != null && pps != null) {
+                                csdAnnexB = buildAnnexBPrefix(sps, pps)
                             }
                         }
-                        enc.releaseOutputBuffer(outIdx, false)
+                        outIdx >= 0 -> {
+                            val outBuf = enc.getOutputBuffer(outIdx)
+                            if (outBuf != null && bufInfo.size > 0) {
+                                val isConfig = (bufInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                val isKey = (bufInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                outBuf.position(bufInfo.offset)
+                                outBuf.limit(bufInfo.offset + bufInfo.size)
+                                val raw = ByteArray(bufInfo.size)
+                                outBuf.get(raw)
+
+                                if (isConfig) {
+                                    csdAnnexB = raw
+                                } else if (sentFirstKey || isKey) {
+                                    sentFirstKey = true
+                                    val csd = csdAnnexB
+                                    val au = if (isKey && csd != null && !containsSpsNal(raw)) {
+                                        ByteArrayOutputStream(csd.size + raw.size).apply {
+                                            write(csd)
+                                            write(raw)
+                                        }.toByteArray()
+                                    } else {
+                                        raw
+                                    }
+
+                                    if (basePtsUs < 0L) basePtsUs = bufInfo.presentationTimeUs
+                                    val relUs = (bufInfo.presentationTimeUs - basePtsUs).coerceAtLeast(0L)
+                                    val rtpTs = (baseRtpTs + (relUs * 90L) / 1000L) and 0xFFFFFFFFL
+
+                                    val refFrame = if (isKey) frameId else (frameId - 1).coerceAtLeast(0)
+                                    val encrypted = CastStreamingCrypto.encryptFrame(au, aesKey, aesIvMask, frameId)
+                                    val (packets, nextSeq) = CastStreamingPacketizer.packetizeFrame(
+                                        encryptedAccessUnit = encrypted,
+                                        frameId = frameId,
+                                        referenceFrameId = refFrame,
+                                        isKeyFrame = isKey,
+                                        rtpTimestamp90k = rtpTs,
+                                        ssrc = videoSsrc,
+                                        startSeqNum = rtpSeq,
+                                        adaptiveLatencyMs = if (isKey) targetDelayMs else 0
+                                    )
+                                    rtpSeq = nextSeq
+                                    ring.storeFrame(frameId, packets)
+
+                                    val nowMs = SystemClock.elapsedRealtime()
+                                    if (nowMs - lastSrMs >= 500L) {
+                                        val monoUnixMs = anchorUnixMs + (nowMs - t0)
+                                        val sr = CastRtcpCodec.buildSenderReport(
+                                            senderSsrc = videoSsrc,
+                                            unixTimeMs = monoUnixMs,
+                                            rtpTimestamp90k = rtpTs,
+                                            packetCount = txPackets.get(),
+                                            octetCount = txOctets.get()
+                                        )
+                                        sendUdp(sr)
+                                        lastSrMs = nowMs
+                                    }
+
+                                    for (pkt in packets) {
+                                        sendUdp(pkt)
+                                        txPackets.incrementAndGet()
+                                        txOctets.addAndGet(pkt.size.toLong())
+                                    }
+                                    txFrames.incrementAndGet()
+                                    frameId++
+                                }
+                            }
+                            enc.releaseOutputBuffer(outIdx, false)
+                        }
+                        else -> break
                     }
                 }
 
@@ -448,13 +461,18 @@ class CastStreamingEngine(
                     lastOctetsStat = txOctets.get()
                 }
             }
+            if (revoked.get()) {
+                exitReason = "Screen capture revoked during Cast Streaming"
+            } else if (!castClient.isConnected()) {
+                exitReason = "Cast TLS control channel disconnected"
+            }
         } catch (t: Throwable) {
+            exitReason = "Cast Streaming encoder error: ${t.message}"
             if (running.get()) {
                 SessionTimeline.err("CAST_RTP_ENC", "Cast Streaming encoder error", t, connId)
                 log(ProbeLevel.FAIL, "CAST_RTP", "Cast Streaming encoder ended: ${t.message}")
             }
         } finally {
-            activeCodec = null
             if (attachedToHub) {
                 runCatching { captureHub?.detachOutputSurface(inputSurface, connId) }
             }
@@ -462,6 +480,14 @@ class CastStreamingEngine(
             runCatching { codec?.release() }
             runCatching { inputSurface?.release() }
             ring.clear()
+            // Guaranteed cleanup + upward notification if loop exited unexpectedly (prevents zombie session!)
+            if (running.compareAndSet(true, false)) {
+                runCatching { udpSocket?.close() }
+                udpSocket = null
+                runCatching { castClient.disconnect(stopApp = false) }
+                log(ProbeLevel.WARN, "CAST_RTP", "Cast Streaming terminated: $exitReason")
+                runCatching { onEnded?.invoke(exitReason) }
+            }
         }
     }
 

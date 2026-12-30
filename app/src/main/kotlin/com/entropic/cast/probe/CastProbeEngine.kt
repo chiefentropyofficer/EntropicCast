@@ -351,6 +351,7 @@ class CastProbeEngine(
                         rokuMediaChannels = rokuMediaChannels,
                         androidTvCertCn = androidTvCertCn,
                         msMice7250Open = 7250 in verifiedOpenPorts,
+                        wfdMiracastPeerFound = WifiP2pMiracastScanner.hasRecentWfdSink(),
                         proxyIntercepted = proxyIntercepted,
                         hostUnreachable = hostUnreachable
                     )

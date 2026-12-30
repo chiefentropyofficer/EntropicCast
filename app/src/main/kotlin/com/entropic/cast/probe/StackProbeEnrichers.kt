@@ -52,7 +52,6 @@ object StackProbeEnrichers {
     private val PLIST_WIDTH_RX = Regex("<key>width</key>\\s*<integer>(\\d+)</integer>", RegexOption.IGNORE_CASE)
     private val PLIST_HEIGHT_RX = Regex("<key>height</key>\\s*<integer>(\\d+)</integer>", RegexOption.IGNORE_CASE)
     private val PLIST_REFRESH_RX = Regex("<key>refreshRate</key>\\s*<real>([0-9.]+)</real>", RegexOption.IGNORE_CASE)
-    private val SINK_TAG_RX = Regex("<(?:[A-Za-z0-9_.-]+:)?Sink[^>]*>([\\s\\S]*?)</(?:[A-Za-z0-9_.-]+:)?Sink>", RegexOption.IGNORE_CASE)
     private val ROKU_MODEL_RX = Regex("<model-name>([^<]+)</model-name>", RegexOption.IGNORE_CASE)
     private val ROKU_VER_RX = Regex("<software-version>([^<]+)</software-version>", RegexOption.IGNORE_CASE)
 
@@ -83,8 +82,8 @@ object StackProbeEnrichers {
         val vvVal = mdnsTxt["vv"].orEmpty()
         if (pkVal.isNotBlank() || vvVal == "2") hapPairable = true
         val advertisesClearEt = "0" in etParts
-        if (("3" in etParts || "5" in etParts) && !advertisesClearEt) {
-            // Advertises FairPlay / MFi encryption types without et=0 clear fallback; confirm on wire below
+        if (("1" in etParts || "3" in etParts || "4" in etParts || "5" in etParts) && !advertisesClearEt) {
+            // Advertises RSA/FairPlay/MFi encryption types without et=0 clear fallback; confirm on wire below
             requiresFairPlay = true
         }
 

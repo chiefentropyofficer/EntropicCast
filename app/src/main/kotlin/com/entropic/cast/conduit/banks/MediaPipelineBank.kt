@@ -460,7 +460,7 @@ object MediaPipelineBank : FeatureConstructorBank {
             bankId = bankId,
             title = "Live Fragmented MP4 (HTTP/1.1 CORS)",
             shortLabelTag = "Live fMP4 (video/mp4)",
-            description = "Chunked ISO BMFF fMP4 (H.264 + AAC-LC) over HTTP/1.1 CORS for Cast CC1AD845 & modern players.",
+            description = "Chunked ISO BMFF fMP4 (video-only H.264) over HTTP/1.1 CORS for Cast CC1AD845 & modern players.",
             orderHint = 78,
             requires = { _, caps ->
                 CastCapToken.SURFACE_MEDIA_URL_PULL in caps &&

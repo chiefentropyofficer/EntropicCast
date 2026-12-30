@@ -207,7 +207,7 @@ class MainActivity : Activity() {
                     snap.vidaaDetected ||
                     snap.msMice7250Open ||
                     snap.rokuModel.isNotBlank()
-                if (isGenuineReceiver && snap.targetHost.isNotBlank()) {
+                if ((isGenuineReceiver || ui.warningSeverity == com.entropic.cast.probe.WarningSeverity.BLOCKED) && snap.targetHost.isNotBlank()) {
                     val svcs = LinkedHashSet<String>().apply {
                         if (snap.airPlayPort > 0) add("AirPlay")
                         if (snap.avTransportControlUrl.isNotBlank()) add("DLNA")
@@ -226,6 +226,7 @@ class MainActivity : Activity() {
                         warningSeverity = ui.warningSeverity,
                         warningBadge = ui.warningBadge,
                         warningDetail = ui.warningDetail,
+                        overwriteWarning = true,
                         excludeGatewayIp = if (link.hasInternet) link.gatewayIp else ""
                     )
                 }
@@ -758,7 +759,11 @@ class MainActivity : Activity() {
             )
         )
         // Non-blocking read-only Wi-Fi Direct / Miracast peer scan (spots Kindlink / Miracast TVs nearby)
-        com.entropic.cast.probe.WifiP2pMiracastScanner.scanOnce(this) { entry -> postUi { appendLog(entry) } }
+        com.entropic.cast.probe.WifiP2pMiracastScanner.scanOnce(
+            context = this,
+            onSinksFound = { conduit.markWfdPeerFound() },
+            onLog = { entry -> postUi { appendLog(entry) } }
+        )
 
         val manualHost = settingsPane.getHostText()
         // Case 1: SoftAP / Direct Wi-Fi dongle (no internet, gateway is the dongle)
@@ -786,11 +791,12 @@ class MainActivity : Activity() {
                 val link = wifiManager.inspectActiveWifiLink()
                 val excludeGw = if (link.hasInternet) link.gatewayIp else ""
                 for (rx in found) knownDisplays.remember(rx, excludeGatewayIp = excludeGw)
-                lanReceivers = found
-                settingsPane.renderLanReceivers(found)
+                val enriched = knownDisplays.enrichWithStoredWarnings(found, link.phoneIp, excludeGatewayIp = excludeGw)
+                lanReceivers = enriched
+                settingsPane.renderLanReceivers(enriched)
                 settingsPane.setLanStatus(note)
-                if (!forceChooser && found.size == 1) {
-                    val rx = found.first()
+                if (!forceChooser && enriched.size == 1) {
+                    val rx = enriched.first()
                     lastLanHost = rx.hostIp
                     lastLanPorts = rx.ports
                     settingsPane.setHostText(rx.hostIp)
@@ -818,14 +824,14 @@ class MainActivity : Activity() {
                         rawManual
                     }
                     statusLabel.text = when {
-                        found.isNotEmpty() -> "${found.size} displays found"
+                        enriched.isNotEmpty() -> "${enriched.size} displays found"
                         recents.isNotEmpty() -> "Pick recent display"
                         else -> "No LAN display found"
                     }
                     showTrackedDialog(
                         ProbeFlowDialogs.showDisplayChooserDialog(
                             context = this,
-                            receivers = found,
+                            receivers = enriched,
                             recentReceivers = recents,
                             currentManualHost = safeManual,
                             vpnActive = wifiManager.isVpnActive(),
@@ -909,6 +915,10 @@ class MainActivity : Activity() {
         val isOsMiracast = when (action) {
             is PendingCaptureAction.Deck ->
                 lastConduitUi.deck.getOrNull(action.index)?.ir?.talk?.protocol == com.entropic.cast.conduit.TalkProtocol.MIRACAST_OS_HANDOFF
+            is PendingCaptureAction.Sealed ->
+                conduit.isSealedOsMiracast()
+            is PendingCaptureAction.Workbench ->
+                conduit.currentIr()?.talk?.protocol == com.entropic.cast.conduit.TalkProtocol.MIRACAST_OS_HANDOFF
             else -> false
         }
         val needsLiveScreen = when {
@@ -1417,8 +1427,9 @@ class MainActivity : Activity() {
                     val link = wifiManager.inspectActiveWifiLink()
                     val excludeGw = if (link.hasInternet) link.gatewayIp else ""
                     for (rx in foundLan) knownDisplays.remember(rx, excludeGatewayIp = excludeGw)
-                    lanReceivers = foundLan
-                    settingsPane.renderLanReceivers(foundLan)
+                    val enriched = knownDisplays.enrichWithStoredWarnings(foundLan, link.phoneIp, excludeGatewayIp = excludeGw)
+                    lanReceivers = enriched
+                    settingsPane.renderLanReceivers(enriched)
                 }
                 settingsPane.setLanStatus(lanNote)
                 refreshPrimaryButton()

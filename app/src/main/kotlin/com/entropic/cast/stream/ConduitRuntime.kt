@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 interface ControlDriver {
     val mode: CastStreamHandler.Mode
     val tag: String
-    val stopServerOnOpenFailure: Boolean get() = false
+    val stopServerOnOpenFailure: Boolean get() = true
     fun open(streamUrl: String, isStillValid: () -> Boolean): Pair<Boolean, String>
     fun close()
     fun isControlAlive(): Boolean = false
@@ -74,11 +74,13 @@ internal class CastStreamingSession(
     override val mode: CastStreamHandler.Mode = CastStreamHandler.Mode.GOOGLE_CAST
     private val killed = AtomicBoolean(false)
     private val abortSent = AtomicBoolean(false)
-    private val startGraceUntilMs = System.currentTimeMillis() + 6_000L
+    private val starting = AtomicBoolean(true)
 
     fun wasKilled(): Boolean = killed.get()
+    fun markStartFinished() { starting.set(false) }
 
     override fun stop() {
+        starting.set(false)
         if (!killed.compareAndSet(false, true)) return
         abortSent.set(true)
         Thread({
@@ -87,6 +89,7 @@ internal class CastStreamingSession(
     }
 
     override fun sendAbortToReceiver(reason: String) {
+        starting.set(false)
         if (abortSent.compareAndSet(false, true)) {
             handler.emit(ProbeLevel.INFO, "ABORT", "Fail-safe abort -> Cast Streaming 0F5096E8 ($reason)")
             Thread({
@@ -95,6 +98,5 @@ internal class CastStreamingSession(
         }
     }
 
-    override fun isAlive(): Boolean =
-        !killed.get() && (engine.isRunning() || System.currentTimeMillis() < startGraceUntilMs)
+    override fun isAlive(): Boolean = !killed.get() && (engine.isRunning() || starting.get())
 }

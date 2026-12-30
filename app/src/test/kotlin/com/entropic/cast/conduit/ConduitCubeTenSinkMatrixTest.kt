@@ -456,6 +456,167 @@ fun main() {
         "status=${directHeal.status} cands=${directHeal.healedCandidates.map { it.diversityGroupKey() }}"
     )
 
+    // 15D. Self-Heal D (Defect #8): Tizen pairing failure (TIZEN_WS ERR, httpReqCount=0) triggers CONTROL_LAUNCH_FAILED
+    // and quarantines CTRL_TIZEN_BROWSER_WS while keeping CONT_DIRECT_FRAME_WS ALIVE for Universal Browser QR!
+    val tizenPairFailEvents = listOf(
+        SessionTimeline.TimelineEvent(1L, 0L, "00:00:00.000", 1, SessionTimeline.Dir.ERR, "TIZEN_WS", "unauthorized: user denied remote pairing on TV")
+    )
+    val tizenPairAnalysis = LogCausalAnalyzer.analyze(tizenPairFailEvents, samIr0, VisualFeedback.BLACK_SCREEN, samsung)
+    assertMatrix(
+        "15D. Tizen WS pairing error reports CONTROL_LAUNCH_FAILED (NOT BROWSER_DIRECT_FAILED or UPNP_CONTROL_404_OR_REFUSED)",
+        WireSymptom.CONTROL_LAUNCH_FAILED in tizenPairAnalysis.symptoms &&
+            WireSymptom.BROWSER_DIRECT_FAILED !in tizenPairAnalysis.symptoms &&
+            WireSymptom.UPNP_CONTROL_404_OR_REFUSED !in tizenPairAnalysis.symptoms,
+        "${tizenPairAnalysis.symptoms}"
+    )
+    val tizenPairHeal = MasterLogSelfHealer.heal(
+        vec = samsung,
+        chamber = CastEliminationChamberState.empty(samsung.fingerprint),
+        glovebox = SinkGlovebox(samsung.fingerprint),
+        attempts = listOf(AttemptRecord(samTop[0], samIr0, 1L, 2L, VisualFeedback.BLACK_SCREEN, tizenPairAnalysis)),
+        healPass = 1,
+        triedIrHashes = setOf(samIr0.irHash)
+    )
+    assertMatrix(
+        "15D. Self-Heal quarantines CTRL_TIZEN_BROWSER_WS & preserves CONT_DIRECT_FRAME_WS for Universal QR",
+        tizenPairHeal.status == HealStatus.HEALED &&
+            tizenPairHeal.updatedChamber.isQuarantined(CastSlot.TALK, "CTRL_TIZEN_BROWSER_WS") &&
+            !tizenPairHeal.updatedChamber.isQuarantined(CastSlot.PACK, "CONT_DIRECT_FRAME_WS") &&
+            tizenPairHeal.healedCandidates.any { it.recipes[CastSlot.TALK]?.id == "CTRL_UPNP_AVTRANSPORT" },
+        "status=${tizenPairHeal.status} q=${tizenPairHeal.updatedChamber.quarantined.keys} cands=${tizenPairHeal.healedCandidates.map { it.diversityGroupKey() }}"
+    )
+
+    // 15E. Self-Heal E (Defect #8): CAPTURE_OR_ENCODER_ERROR forces Baseline L3.1 + 2 Mbps cap
+    val encErrEvents = listOf(
+        SessionTimeline.TimelineEvent(1L, 0L, "00:00:00.000", 1, SessionTimeline.Dir.ERR, "CAPTURE", "MediaCodec configure failed: unsupported profile")
+    )
+    val encErrAnalysis = LogCausalAnalyzer.analyze(encErrEvents, jvcHttpTop.first().let { CastPipelineIrCompiler.compileIr(it, jvcHttp, SinkGlovebox(jvcHttp.fingerprint)) }, VisualFeedback.ERROR, jvcHttp)
+    val jvcIr0 = CastPipelineIrCompiler.compileIr(jvcHttpTop[0], jvcHttp, SinkGlovebox(jvcHttp.fingerprint))
+    val encErrHeal = MasterLogSelfHealer.heal(
+        vec = jvcHttp,
+        chamber = CastEliminationChamberState.empty(jvcHttp.fingerprint),
+        glovebox = SinkGlovebox(jvcHttp.fingerprint),
+        attempts = listOf(AttemptRecord(jvcHttpTop[0], jvcIr0, 1L, 2L, VisualFeedback.ERROR, encErrAnalysis)),
+        healPass = 1,
+        triedIrHashes = setOf(jvcIr0.irHash)
+    )
+    assertMatrix(
+        "15E. Self-Heal CAPTURE_OR_ENCODER_ERROR sets videoForceBaseline=true & bitrateCap=2Mbps",
+        WireSymptom.CAPTURE_OR_ENCODER_ERROR in encErrAnalysis.symptoms &&
+            encErrHeal.updatedGlovebox.videoForceBaseline &&
+            encErrHeal.updatedGlovebox.videoBitrateCapBps == 2_000_000,
+        "syms=${encErrAnalysis.symptoms} box=${encErrHeal.updatedGlovebox.summaryText()}"
+    )
+
+    // 16. Slot-1 AUTH_OPEN isolation + zero duplicate paths + post-sort maxCandidates truncation (Defect #5)
+    val samDlnaAuthIds = samRes.candidates
+        .filter { it.recipes[CastSlot.TALK]?.id == "CTRL_UPNP_AVTRANSPORT" }
+        .mapNotNull { it.recipes[CastSlot.TRUST]?.id }
+        .toSet()
+    assertMatrix("16A. Samsung DLNA uses ONLY AUTH_OPEN_LAN (never AUTH_TIZEN_REMOTE)", samDlnaAuthIds == setOf("AUTH_OPEN_LAN"), "$samDlnaAuthIds")
+
+    val miQrAuthIds = miRes.candidates
+        .filter { it.recipes[CastSlot.TALK]?.id == "CTRL_UNIVERSAL_BROWSER_QR" }
+        .mapNotNull { it.recipes[CastSlot.TRUST]?.id }
+        .toSet()
+    assertMatrix("16B. Mi Stick Universal QR uses ONLY AUTH_OPEN_LAN (never AUTH_CAST_V2_TLS)", miQrAuthIds == setOf("AUTH_OPEN_LAN"), "$miQrAuthIds")
+
+    val kitchenSink = SinkVector(
+        fingerprint = "sink_kitchen",
+        displayLabel = "Kitchen-Sink Multi-Protocol TV",
+        targetHost = "192.0.2.250",
+        wifiConnected = true,
+        hasInternet = true,
+        frequencyMhz = 5180,
+        openPorts = listOf(7000, 7100, 8001, 8002, 8009, 3001, 36669, 8060, 49152),
+        ssdpServerHeader = "Linux/5.4 UPnP/1.0 Cling/2.0",
+        upnpServices = listOf("AVTransport:1", "ConnectionManager:1"),
+        avTransportControlUrl = "http://192.0.2.250:49152/avt",
+        dlnaSinkSchemes = listOf("http-get", "rtsp-rtp-udp"),
+        airPlayPort = 7000,
+        airPlayRtspResponded = true,
+        port7100DirectXmlOk = true,
+        castTls8009Open = true,
+        castAvailableApps = mapOf(CastV2Protocol.APP_CHROME_MIRRORING to true, CastV2Protocol.APP_DEFAULT_MEDIA_RECEIVER to true),
+        tizenOs = "Tizen",
+        webOsDetected = true,
+        vidaaDetected = true,
+        vidaaMqttState = VidaaMqttState.OPEN_TLS.wireName,
+        rokuModel = "Roku",
+        rokuMediaChannels = listOf("782875"),
+        wfdMiracastPeerFound = true,
+        encoderMaxWidth = 1920,
+        encoderMaxHeight = 1080
+    )
+    val ksAll = CastCubeCompiler.compile(CompileRequest(kitchenSink, maxCandidates = 200))
+    val ksTuples = ksAll.candidates.map { c ->
+        listOf(CastSlot.TALK, CastSlot.SURFACE, CastSlot.VIDEO, CastSlot.PACK, CastSlot.SEND).map { c.recipes[it]?.id }
+    }
+    assertMatrix(
+        "16C. Kitchen-sink TV has ZERO duplicate Slot 2..6 tuples from Slot-1 auth pollution",
+        ksTuples.size == ksTuples.toSet().size,
+        "total=${ksTuples.size} unique=${ksTuples.toSet().size}"
+    )
+    val ksTop4 = CastCubeCompiler.compile(CompileRequest(kitchenSink, maxCandidates = 4))
+    assertMatrix(
+        "16D. Post-sort truncation (maxCandidates=4) preserves top T0 realtime adapters",
+        ksTop4.candidates.size == 4 && ksTop4.candidates.all { it.deliveryTier == DeliveryTier.T0_AUTO_HW_REALTIME },
+        "${ksTop4.candidates.map { it.deliveryTier to it.diversityGroupKey() }}"
+    )
+
+    // 17. Declarative W1 & W3 build kernels without hardcoded recipe IDs (Defect #6)
+    val fakeAirPlayTalk = CastRecipe(
+        id = "CUSTOM_DYNAMIC_AIRPLAY_CTRL",
+        slot = CastSlot.TALK,
+        bankId = "custom_bank",
+        title = "Custom AirPlay",
+        description = "Synthetic test",
+        orderHint = 90,
+        requires = { _, _ -> true },
+        talkProtocol = TalkProtocol.AIRPLAY_CLASSIC,
+        probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
+    )
+    val fakeRtspPack = CastRecipe(
+        id = "CUSTOM_DYNAMIC_RTSP_PACK",
+        slot = CastSlot.PACK,
+        bankId = "custom_bank",
+        title = "Custom RTSP",
+        description = "Synthetic test",
+        orderHint = 90,
+        requires = { _, _ -> true },
+        packContainer = PackContainer.RTSP_RTP_H264,
+        probeKernel = CastProbeKernelId.W3_ENGINE_BIND
+    )
+    assertMatrix(
+        "17. Declarative W1/W3 kernels reject unprobed dynamic AirPlay & RTSP recipes without hardcoded IDs",
+        CastCubeCompiler.runSilentBuildKernel(fakeAirPlayTalk, jvcHttp) != null &&
+            CastCubeCompiler.runSilentBuildKernel(fakeRtspPack, jvcHttp) != null &&
+            CastCubeCompiler.runSilentBuildKernel(fakeRtspPack, jvcRtsp) == null
+    )
+
+    // 18. Cross-link Master Stack Blueprint cloning: 5 GHz sealed blueprint -> 2.4 GHz identical TV (Defect #7)
+    val sealedSam5g = samTop[0].toResolved(samsung, source = "sight_gate", sightGatePassed = true)
+    val samsung24g = samsung.copy(fingerprint = "sink_samsung_24g", frequencyMhz = 2437)
+    val cloned24g = CastAdapterStore.cloneBlueprintForSink(sealedSam5g, samsung24g)
+    assertMatrix(
+        "18. Cross-link Blueprint clones 5GHz Samsung blueprint onto 2.4GHz TV with rebound LINK_WIFI_LAN_24G & updated adapterKey",
+        cloned24g != null &&
+            cloned24g.recipes[CastSlot.LINK]?.id == "LINK_WIFI_LAN_24G" &&
+            cloned24g.recipes[CastSlot.TALK]?.id == sealedSam5g.chosenRecipeIds[CastSlot.TALK] &&
+            cloned24g.adapterKey != sealedSam5g.adapterKey &&
+            CastCubeCompiler.validateSelection(samsung24g, cloned24g.recipes).valid,
+        "cloned=${cloned24g?.chosenRecipeIds} key=${cloned24g?.adapterKey} vs ${sealedSam5g.adapterKey}"
+    )
+
+    // 19. SinkVector.hasVidaaOpenMqtt rejects UNKNOWN state (Defect #4c)
+    val vidaaUnknown = hisenseOpen.copy(vidaaMqttState = VidaaMqttState.UNKNOWN.wireName)
+    assertMatrix("19. SinkVector.hasVidaaOpenMqtt is false when vidaaMqttState == unknown", !vidaaUnknown.hasVidaaOpenMqtt)
+
+    // 20. CastPipelineIrCompiler honors vec.encoderMaxBitrateBps ceiling (Defect #11)
+    val lowEncJvc = jvcHttp.copy(encoderMaxBitrateBps = 2_500_000)
+    val lowEncIr = CastPipelineIrCompiler.compileIr(jvcHttpTop[0], lowEncJvc, SinkGlovebox(lowEncJvc.fingerprint))
+    assertMatrix("20. CastPipelineIrCompiler clamps video bitrate to vec.encoderMaxBitrateBps (2.5Mbps)", lowEncIr.video.bitrateBps <= 2_500_000, "bps=${lowEncIr.video.bitrateBps}")
+
     println(if (matrixFailures == 0) "CONDUIT_13_ARCHETYPE_ORTHOGONAL_MATRIX G0: ALL PASS" else "CONDUIT_13_ARCHETYPE_ORTHOGONAL_MATRIX G0: $matrixFailures FAILURE(S)")
     if (matrixFailures > 0) kotlin.system.exitProcess(1)
 }

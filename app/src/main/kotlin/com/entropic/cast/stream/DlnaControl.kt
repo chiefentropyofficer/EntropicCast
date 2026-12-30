@@ -74,7 +74,7 @@ class DlnaControl(
         }, "dlna-stop-soap").apply { isDaemon = true; start() }
     }
 
-    /** Executes a compiled 7-slot [CastPipelineIR] over UPnP AVTransport (RTSP/RTP, Live MPEG-TS, Sized TS, or HLS). */
+    /** Executes a compiled 8-slot [CastPipelineIR] over UPnP AVTransport (RTSP/RTP, Live MPEG-TS, Sized TS, fMP4, or HLS). */
     fun pushPipelineCast(
         ir: CastPipelineIR,
         captureHub: ScreenCaptureHub?,

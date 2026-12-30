@@ -291,7 +291,7 @@ class CastConduitCoordinator(
 
     /**
      * Solves for up to [maxCount] strongest genuinely distinct Display Adapter candidates
-     * and compiles each into an executable 7-slot [CastPipelineIR].
+     * and compiles each into an executable 8-slot [CastPipelineIR].
      */
     fun solveTopCandidates(maxCount: Int = 3): ConduitUiSnapshot {
         val myGen: Long
@@ -299,7 +299,6 @@ class CastConduitCoordinator(
         val chamber: CastEliminationChamberState
         val glovebox: SinkGlovebox
         val sealed: ResolvedCastAdapter?
-        val hasPrev: Boolean
         val capSrc: CaptureSource
         synchronized(lock) {
             vec = lastVector ?: return uiSnapshotLocked()
@@ -307,7 +306,6 @@ class CastConduitCoordinator(
             chamber = lastChamber ?: CastEliminationChamber.load(context, vec.fingerprint)
             glovebox = lastGlovebox ?: SinkGloveboxStore.load(context, vec.fingerprint)
             sealed = lastSealed ?: CastAdapterStore.loadPrimary(context, vec.fingerprint)
-            hasPrev = lastHasPrev
             capSrc = captureSourceMode
         }
 
@@ -322,6 +320,25 @@ class CastConduitCoordinator(
                     lastBlockerReason = reason
                 }
                 uiSnapshotLocked()
+            }
+        }
+
+        // Fast-path: check Master Receiver Stack Blueprint BEFORE full DFS (<3ms clone & cross-link rebind)
+        var effectiveSealed = sealed
+        var blueprintCloned = false
+        var bpMs = 0L
+        if (effectiveSealed == null || !effectiveSealed.scorecard.sightGatePassed) {
+            val bpT0 = System.nanoTime()
+            val bp = CastAdapterStore.loadBlueprint(context, vec.stackBlueprintKey)
+            if (bp != null) {
+                val cloned = CastAdapterStore.cloneBlueprintForSink(bp, vec)
+                bpMs = ((System.nanoTime() - bpT0) / 1_000_000L).coerceAtLeast(0L)
+                if (cloned != null) {
+                    effectiveSealed = cloned.toResolved(vec, source = "blueprint_clone", sightGatePassed = true)
+                    blueprintCloned = true
+                    SessionTimeline.state("CONDUIT_BP", "Cloned Master Stack Blueprint ${vec.stackBlueprintKey} in ${bpMs}ms -> ${cloned.displayTitle()}")
+                    log(ProbeLevel.OK, "CONDUIT_BP", "Matched Receiver Blueprint (${vec.stackBlueprintKey}, ${bpMs}ms) -> ${cloned.displayTitle()}")
+                }
             }
         }
 
@@ -346,22 +363,6 @@ class CastConduitCoordinator(
                 }
             )
         )
-
-        // If no per-sink sealed primary exists yet, check Master Receiver Stack Blueprint store (<3ms clone)
-        var effectiveSealed = sealed
-        var blueprintCloned = false
-        if (effectiveSealed == null || !effectiveSealed.scorecard.sightGatePassed) {
-            val bp = CastAdapterStore.loadBlueprint(context, vec.stackBlueprintKey)
-            if (bp != null) {
-                val cloned = CastAdapterStore.cloneBlueprintForSink(bp, vec)
-                if (cloned != null) {
-                    effectiveSealed = cloned.toResolved(vec, source = "blueprint_clone", sightGatePassed = true)
-                    blueprintCloned = true
-                    SessionTimeline.state("CONDUIT_BP", "Cloned Master Stack Blueprint ${vec.stackBlueprintKey} -> ${cloned.displayTitle()}")
-                    log(ProbeLevel.OK, "CONDUIT_BP", "Matched Receiver Blueprint (${vec.stackBlueprintKey}) -> ${cloned.displayTitle()}")
-                }
-            }
-        }
 
         val ordered = promoteSealed(vec, chamber, glovebox, compiled.candidates, effectiveSealed, capSrc)
         val topDistinct = CastCubeCompiler.pickTopDistinct(ordered, maxCount = maxCount)
@@ -401,7 +402,7 @@ class CastConduitCoordinator(
         if (!committed) return synchronized(lock) { uiSnapshotLocked() }
 
         if (deck.isNotEmpty()) {
-            val bpTag = if (blueprintCloned) " blueprint=${vec.stackBlueprintKey}" else ""
+            val bpTag = if (blueprintCloned) " blueprint=${vec.stackBlueprintKey}(${bpMs}ms)" else ""
             val summary = "fp=${vec.fingerprint} top=${deck.size} of ${ordered.size} candidates (${compiled.elapsedMs}ms) quarantined=${chamber.quarantined.size}$bpTag"
             SessionTimeline.state("CONDUIT_SOLVE", summary)
             log(ProbeLevel.OK, "CONDUIT_SOLVE", summary)
@@ -424,6 +425,26 @@ class CastConduitCoordinator(
     /** Legacy alias kept for Settings workbench "Re-solve" button. */
     fun resolveForCurrent(): ConduitUiSnapshot = solveTopCandidates(3)
 
+    /** Records an asynchronous Wi-Fi P2P WFD Miracast peer discovery onto the active SinkVector. */
+    fun markWfdPeerFound() {
+        synchronized(lock) {
+            val vec = lastVector ?: return
+            if (!vec.wfdMiracastPeerFound) {
+                lastVector = vec.copy(wfdMiracastPeerFound = true)
+            }
+        }
+    }
+
+    /** Returns true when the sealed Primary adapter targets Android OS Wireless Display handoff (no MediaProjection needed). */
+    fun isSealedOsMiracast(): Boolean = synchronized(lock) {
+        val deckSealed = activeDeck.firstOrNull { it.isSealed }
+        if (deckSealed != null) {
+            return@synchronized deckSealed.ir.talk.protocol == TalkProtocol.MIRACAST_OS_HANDOFF
+        }
+        val sealed = lastSealed ?: return@synchronized false
+        sealed.chosenRecipeIds[CastSlot.TALK] == "CTRL_MIRACAST_OS_HANDOFF"
+    }
+
     /** Prepares a specific Home deck candidate for live launch and captures the starting timeline sequence. */
     fun prepareDeckLaunch(deckIndex: Int): PreparedLaunch? {
         val launch = synchronized(lock) {
@@ -445,8 +466,34 @@ class CastConduitCoordinator(
         return launch
     }
 
-    /** Prepares the sealed Primary adapter directly (1-tap "Cast Sealed" shortcut on Home). */
+    /** Prepares the sealed Primary adapter directly (1-tap "Cast Sealed" shortcut on Home; zero-DFS fast path). */
     fun prepareSealedLaunch(): PreparedLaunch? {
+        val fastDirect = synchronized(lock) {
+            if (activeDeck.isNotEmpty()) return@synchronized null
+            val vec = lastVector ?: return@synchronized null
+            val sealed = lastSealed?.takeIf { it.scorecard.sightGatePassed } ?: return@synchronized null
+            val cloned = CastAdapterStore.cloneBlueprintForSink(sealed, vec) ?: return@synchronized null
+            val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
+            val ir = CastPipelineIrCompiler.compileIr(cloned, vec, box, captureSourceMode)
+            val startSeq = SessionTimeline.currentSeq()
+            val entry = CandidateDeckEntry(
+                index = 0,
+                adapter = cloned,
+                ir = ir,
+                status = CandidateStatus.CASTING,
+                isSealed = true,
+                isHealed = box.healPassCount > 0
+            )
+            lastCandidates = listOf(cloned)
+            selectedIndex = 0
+            activeDeck = listOf(entry)
+            solvedForCurrentTarget = true
+            PreparedLaunch(0, cloned, ir, box, startSeq)
+        }
+        if (fastDirect != null) {
+            logLaunchIr(fastDirect)
+            return fastDirect
+        }
         val hasDeck = synchronized(lock) { activeDeck.isNotEmpty() }
         if (!hasDeck) solveTopCandidates(3)
         val sealedIdx = synchronized(lock) {
@@ -517,7 +564,7 @@ class CastConduitCoordinator(
         }
 
         if (feedback == VisualFeedback.CRISP) {
-            val sealedSnap = sealCandidate(myGen, vec, launch.adapter, chamber, glovebox, source = "sight_gate")
+            sealCandidate(myGen, vec, launch.adapter, chamber, glovebox, source = "sight_gate")
                 ?: return FeedbackOutcome.NoActive
             synchronized(lock) {
                 if (targetGen == myGen) {
@@ -838,7 +885,7 @@ class CastConduitCoordinator(
         val target: CompiledCastAdapter = if (existingIdx >= 0) {
             compiledCandidates[existingIdx]
         } else {
-            CastCubeCompiler.compile(
+            CastAdapterStore.cloneBlueprintForSink(sealed, vec) ?: CastCubeCompiler.compile(
                 CompileRequest(
                     vector = vec,
                     chamber = chamber,
@@ -935,20 +982,30 @@ class CastConduitCoordinator(
     }
 
     fun resetChamber(): ConduitUiSnapshot? {
-        val (myGen, fp, vec) = synchronized(lock) {
+        val myGen: Long
+        val fp: String
+        val vec: SinkVector
+        val existingBox: SinkGlovebox
+        synchronized(lock) {
             val v = lastVector ?: return null
-            Triple(targetGen, v.fingerprint, v)
+            myGen = targetGen
+            fp = v.fingerprint
+            vec = v
+            existingBox = lastGlovebox ?: SinkGloveboxStore.load(context, v.fingerprint)
         }
         val cleanChamber = CastEliminationChamber.clear(context, fp)
         val cleanBox = SinkGloveboxStore.clear(context, fp).copy(
             avTransportControlUrl = vec.avTransportControlUrl,
             connectionManagerControlUrl = vec.connectionManagerControlUrl,
             avTransportEventSubUrl = vec.avTransportEventSubUrl,
+            tizenAuthToken = existingBox.tizenAuthToken,
+            webOsClientKey = existingBox.webOsClientKey,
+            castCustomAppId = existingBox.castCustomAppId,
             updatedAtMs = System.currentTimeMillis()
         )
         SinkGloveboxStore.save(context, cleanBox)
-        SessionTimeline.state("CONDUIT_CHAMBER", "fp=$fp reset=true gloveboxReset=true")
-        log(ProbeLevel.INFO, "CONDUIT_CHAMBER", "Cleared chamber quarantines & self-heal overrides for $fp")
+        SessionTimeline.state("CONDUIT_CHAMBER", "fp=$fp reset=true gloveboxReset=true pairingPreserved=true")
+        log(ProbeLevel.INFO, "CONDUIT_CHAMBER", "Cleared chamber quarantines & self-heal overrides for $fp (kept TV pairing keys)")
         synchronized(lock) {
             if (targetGen != myGen) return uiSnapshotLocked()
             lastChamber = cleanChamber

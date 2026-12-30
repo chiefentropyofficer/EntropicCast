@@ -186,25 +186,100 @@ object CastV2Protocol {
         )
     }
 
+    const val PLATFORM_SENDER_ID: String = "sender-0"
+    const val SIG_ALG_RSASSA_PKCS1V15: Long = 1L
+    const val HASH_ALG_SHA1: Long = 0L
+    const val HASH_ALG_SHA256: Long = 1L
+
+    data class DeviceAuthReply(
+        val hasResponse: Boolean = false,
+        val hasError: Boolean = false,
+        val errorType: Int = -1
+    )
+
     /**
-     * Builds a Cast v2 `DeviceAuthMessage { challenge: AuthChallenge { signature_algorithm: RSASSA_PKCS1v15, sender_nonce, hash_algorithm: SHA256 } }`
-     * payload (binary protobuf2) sent on `urn:x-cast:com.google.cast.tp.deviceauth` before launching `0F5096E8`.
+     * Builds a Cast v2 `DeviceAuthMessage { challenge: AuthChallenge { signature_algorithm: RSASSA_PKCS1v15(1), sender_nonce, hash_algorithm: SHA256(1) } }`
+     * payload (binary protobuf2) per Chromium `components/cast_channel/proto/cast_channel.proto`.
      */
     fun buildDeviceAuthChallengePayload(nonce: ByteArray): ByteArray {
         val challenge = ByteArrayOutputStream(32)
         // field 1: signature_algorithm = 1 (RSASSA_PKCS1v15)
         writeTag(challenge, 1, 0)
-        writeVarint(challenge, 1L)
+        writeVarint(challenge, SIG_ALG_RSASSA_PKCS1V15)
         // field 2: sender_nonce (16 random bytes)
         writeLengthDelimited(challenge, 2, nonce)
-        // field 3: hash_algorithm = 2 (SHA256)
+        // field 3: hash_algorithm = 1 (SHA256; SHA1=0, SHA256=1 in cast_channel.proto)
         writeTag(challenge, 3, 0)
-        writeVarint(challenge, 2L)
+        writeVarint(challenge, HASH_ALG_SHA256)
 
         val outer = ByteArrayOutputStream(40)
         // DeviceAuthMessage.challenge = field 1 (length-delimited)
         writeLengthDelimited(outer, 1, challenge.toByteArray())
         return outer.toByteArray()
+    }
+
+    /** Parses a binary `DeviceAuthMessage` reply (`response` field 2 vs `error` field 3). */
+    fun parseDeviceAuthReply(bytes: ByteArray?): DeviceAuthReply {
+        if (bytes == null || bytes.isEmpty()) return DeviceAuthReply()
+        var pos = 0
+        var hasResp = false
+        var hasErr = false
+        var errType = -1
+
+        fun readVarint(buf: ByteArray, pStart: Int): Pair<Long, Int> {
+            var p = pStart
+            var res = 0L
+            var shift = 0
+            while (p < buf.size && shift < 64) {
+                val b = buf[p++].toInt() and 0xFF
+                res = res or ((b and 0x7F).toLong() shl shift)
+                if ((b and 0x80) == 0) return res to p
+                shift += 7
+            }
+            return res to p
+        }
+
+        while (pos < bytes.size) {
+            val (tag, nextPos) = readVarint(bytes, pos)
+            pos = nextPos
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07L).toInt()
+            when (wireType) {
+                0 -> {
+                    val (_, np) = readVarint(bytes, pos)
+                    pos = np
+                }
+                2 -> {
+                    val (lenL, np) = readVarint(bytes, pos)
+                    pos = np
+                    val len = lenL.toInt().coerceAtLeast(0)
+                    val end = (pos + len).coerceAtMost(bytes.size)
+                    val slice = bytes.copyOfRange(pos, end)
+                    pos = end
+                    when (fieldNum) {
+                        2 -> hasResp = slice.isNotEmpty()
+                        3 -> {
+                            hasErr = true
+                            // AuthError { required ErrorType error_type = 1; }
+                            var ep = 0
+                            while (ep < slice.size) {
+                                val (et, enp) = readVarint(slice, ep)
+                                ep = enp
+                                if ((et ushr 3).toInt() == 1 && (et and 0x07L).toInt() == 0) {
+                                    val (ev, evp) = readVarint(slice, ep)
+                                    errType = ev.toInt()
+                                    ep = evp
+                                } else break
+                            }
+                        }
+                    }
+                }
+                1 -> pos = (pos + 8).coerceAtMost(bytes.size)
+                5 -> pos = (pos + 4).coerceAtMost(bytes.size)
+                else -> break
+            }
+        }
+        return DeviceAuthReply(hasResponse = hasResp, hasError = hasErr, errorType = errType)
     }
 
     // --- JSON Builders (zero android.org.json dependency in wire builders) ---
@@ -242,10 +317,12 @@ object CastV2Protocol {
     ): String {
         val streams = ArrayList<String>(2)
         var idx = 0
+        val keyUp = aesKeyHex.uppercase(java.util.Locale.ROOT)
+        val ivUp = aesIvMaskHex.uppercase(java.util.Locale.ROOT)
         if (includeSilentOpusAudio) {
-            streams += """{"index":${idx++},"type":"audio_source","codecName":"opus","rtpProfile":"cast","rtpPayloadType":127,"ssrc":$audioSsrc,"bitRate":64000,"sampleRate":48000,"timeBase":"1/48000","channels":2,"targetDelay":$targetDelayMs,"aesKey":"$aesKeyHex","aesIvMask":"$aesIvMaskHex","receiverRtcpEventLog":false}"""
+            streams += """{"index":${idx++},"type":"audio_source","codecName":"opus","rtpProfile":"cast","rtpPayloadType":127,"ssrc":$audioSsrc,"bitRate":64000,"sampleRate":48000,"timeBase":"1/48000","channels":2,"storeTime":$targetDelayMs,"targetDelay":$targetDelayMs,"aesKey":"$keyUp","aesIvMask":"$ivUp","receiverRtcpEventLog":false}"""
         }
-        streams += """{"index":$idx,"type":"video_source","codecName":"h264","rtpProfile":"cast","rtpPayloadType":96,"ssrc":$videoSsrc,"maxBitRate":$maxBitrateBps,"maxFrameRate":"${fps * 1000}/1000","renderMode":"video","resolutions":[{"width":$width,"height":$height}],"timeBase":"1/90000","targetDelay":$targetDelayMs,"aesKey":"$aesKeyHex","aesIvMask":"$aesIvMaskHex","receiverRtcpEventLog":false}"""
+        streams += """{"index":$idx,"type":"video_source","codecName":"h264","rtpProfile":"cast","rtpPayloadType":96,"ssrc":$videoSsrc,"maxBitRate":$maxBitrateBps,"maxFrameRate":"${fps * 1000}/1000","renderMode":"video","resolutions":[{"width":$width,"height":$height}],"timeBase":"1/90000","storeTime":$targetDelayMs,"targetDelay":$targetDelayMs,"rtpExtensions":["adaptive_playout_delay"],"aesKey":"$keyUp","aesIvMask":"$ivUp","receiverRtcpEventLog":false}"""
         return """{"type":"OFFER","seqNum":$seqNum,"offer":{"castMode":"mirroring","receiverGetStatus":true,"supportedStreams":[${streams.joinToString(",")}]}}"""
     }
 
