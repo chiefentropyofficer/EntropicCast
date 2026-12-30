@@ -49,6 +49,8 @@ object TsStreamRunner {
         val header = "HTTP/1.1 200 OK\r\n" +
             "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
             "Content-Type: ${profile.mimeType}\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
             contentLengthLine +
             "Accept-Ranges: ${profile.acceptRanges}\r\n" +
             "TransferMode.dlna.org: Streaming\r\n" +
@@ -103,7 +105,7 @@ object TsStreamRunner {
         val fps = videoPlan?.fps ?: 30
         val rawBitrate = videoPlan?.bitrateBps ?: 5_000_000
         val bitrate = if (profile.declareLength) minOf(rawBitrate, 3_000_000) else rawBitrate
-        val iFrameSec = videoPlan?.iFrameIntervalSec ?: if (profile.declareLength) 1 else 2
+        val iFrameSec = videoPlan?.iFrameIntervalSec ?: 1
         val bitrateMode = if (profile.declareLength) {
             MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
         } else {
@@ -159,7 +161,8 @@ object TsStreamRunner {
                         }
                     }
                     if (wantScreen) {
-                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, maxOf(videoPlan?.repeatPreviousFrameAfterUs ?: 250_000L, 250_000L))
+                        val minRepeat = if (profile.declareLength) 250_000L else 100_000L
+                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, maxOf(videoPlan?.repeatPreviousFrameAfterUs ?: minRepeat, minRepeat))
                         setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                     }
                 }

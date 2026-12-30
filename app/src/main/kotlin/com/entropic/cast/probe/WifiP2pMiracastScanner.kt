@@ -1,0 +1,120 @@
+package com.entropic.cast.probe
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import com.entropic.cast.log.SessionTimeline
+import com.entropic.cast.model.ProbeLevel
+import com.entropic.cast.model.ProbeLogEntry
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Read-only Wi-Fi Direct / Miracast Sink peer detector using stock Android [WifiP2pManager].
+ *
+ * Stock Android restricts creating a Miracast source (`setWfdInfo` requires privileged
+ * `CONFIGURE_WIFI_DISPLAY`), so this scanner strictly performs read-only peer discovery to
+ * identify nearby Wi-Fi Display / Miracast sinks (e.g., JVC Kindlink, LG Screen Share,
+ * Samsung Smart View) and guide the user cleanly to Android's native Wireless Display toggle.
+ */
+object WifiP2pMiracastScanner {
+
+    private val scanning = AtomicBoolean(false)
+
+    @SuppressLint("MissingPermission")
+    fun scanOnce(
+        context: Context,
+        onLog: (ProbeLogEntry) -> Unit
+    ) {
+        if (!hasRequiredPermissions(context)) return
+        if (!scanning.compareAndSet(false, true)) return
+
+        val appCtx = context.applicationContext
+        val mgr = appCtx.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+        if (mgr == null) {
+            scanning.set(false)
+            return
+        }
+        val mainLooper = Looper.getMainLooper()
+        val channel = runCatching { mgr.initialize(appCtx, mainLooper, null) }.getOrNull()
+        if (channel == null) {
+            scanning.set(false)
+            return
+        }
+
+        val handler = Handler(mainLooper)
+        fun cleanup() {
+            runCatching { mgr.stopPeerDiscovery(channel, null) }
+            runCatching { channel.close() }
+            scanning.set(false)
+        }
+
+        runCatching {
+            mgr.discoverPeers(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    handler.postDelayed({
+                        runCatching {
+                            mgr.requestPeers(channel) { peerList ->
+                                val devices = peerList?.deviceList.orEmpty()
+                                val sinks = devices.filter { isLikelyDisplaySink(it) }
+                                for (d in sinks) {
+                                    val wfdTag = if (isWfdSink(d)) " [WFD-Sink]" else ""
+                                    val msg = "Miracast / Wi-Fi Display peer nearby: ${d.deviceName.ifBlank { "Unnamed" }}$wfdTag (use Settings -> System Wireless Display)"
+                                    SessionTimeline.state("WFD_P2P", msg)
+                                    onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "WFD_P2P", msg))
+                                }
+                                if (sinks.isEmpty() && devices.isNotEmpty()) {
+                                    onLog(
+                                        ProbeLogEntry(
+                                            System.currentTimeMillis(),
+                                            ProbeLevel.INFO,
+                                            "WFD_P2P",
+                                            "Wi-Fi Direct saw ${devices.size} non-display peer(s)"
+                                        )
+                                    )
+                                }
+                                cleanup()
+                            }
+                        }.onFailure { cleanup() }
+                    }, 2_200L)
+                }
+
+                override fun onFailure(reason: Int) {
+                    cleanup()
+                }
+            })
+        }.onFailure {
+            cleanup()
+        }
+    }
+
+    private fun hasRequiredPermissions(context: Context): Boolean {
+        val hasFine = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val hasNearby = context.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+            return hasNearby || hasFine
+        }
+        return hasFine
+    }
+
+    private fun isWfdSink(device: WifiP2pDevice): Boolean {
+        val info = runCatching { device.wfdInfo }.getOrNull() ?: return false
+        return info.isEnabled && (info.deviceType == android.net.wifi.p2p.WifiP2pWfdInfo.DEVICE_TYPE_PRIMARY_SINK ||
+            info.deviceType == android.net.wifi.p2p.WifiP2pWfdInfo.DEVICE_TYPE_SECONDARY_SINK ||
+            info.deviceType == android.net.wifi.p2p.WifiP2pWfdInfo.DEVICE_TYPE_SOURCE_OR_PRIMARY_SINK)
+    }
+
+    private fun isLikelyDisplaySink(device: WifiP2pDevice): Boolean {
+        if (isWfdSink(device)) return true
+        val type = device.primaryDeviceType.orEmpty()
+        // WPS Category 7 = Displays (TV, Projector, Monitor)
+        if (type.startsWith("7-")) return true
+        val name = device.deviceName.orEmpty().lowercase()
+        return "tv" in name || "display" in name || "cast" in name || "mirror" in name || "kindlink" in name || "screen" in name
+    }
+}

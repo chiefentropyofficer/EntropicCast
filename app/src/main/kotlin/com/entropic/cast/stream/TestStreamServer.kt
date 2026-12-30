@@ -67,9 +67,14 @@ class TestStreamServer(
         onLog = onLog
     )
 
+    private val rtspServer = RtspH264LiveServer(
+        drawPattern = { c, w, h, seq, p -> hls.drawLiveTestPattern(c, w, h, seq, p) },
+        onLog = onLog
+    )
+
     private val dlna = DlnaControl(
         executor = executor,
-        isServerRunning = { running.get() },
+        isServerRunning = { running.get() || rtspServer.isRunning() },
         ensureServerRunning = { desiredPort ->
             if (!running.get() || localPort != desiredPort) {
                 if (running.get() && localPort != desiredPort) stopServer()
@@ -88,10 +93,15 @@ class TestStreamServer(
         refreshAvTransportUrl = { target ->
             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             if (wm != null) CastProbeEngine.refreshAvTransportControlUrl(wm, target, onLog) else null
-        }
+        },
+        startRtspServer = { ip, port, videoPlan, capHub ->
+            rtspServer.start(ip, port, videoPlan, capHub)
+        },
+        stopRtspServer = { rtspServer.stop() },
+        getRtspClientConnectCount = { rtspServer.clientConnectCount() }
     )
 
-    fun isRunning(): Boolean = running.get()
+    fun isRunning(): Boolean = running.get() || rtspServer.isRunning()
 
     fun startServer(port: Int = 8088): String {
         val myGen: Long
@@ -178,6 +188,7 @@ class TestStreamServer(
 
     fun stopServer() {
         hls.stop()
+        rtspServer.stop()
         dlna.stopMonitoring()
         activePipelineIr = null
         activeCaptureHub = null
@@ -212,7 +223,7 @@ class TestStreamServer(
     fun sendDlnaStop(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) =
         dlna.sendDlnaStop(targetHost, targetPort, controlUrlOverride)
 
-    /** Starts the local HTTP/WS server for Browser mirroring (/direct or /cast) and returns `(url, serverGen)`. */
+    /** Starts the local HTTP/WS server for Browser mirroring (/direct, /cast, /live.mjpeg) and returns `(url, serverGen)`. */
     fun prepareBrowserMseServer(ir: CastPipelineIR, captureHub: ScreenCaptureHub?): Pair<String, Long>? {
         val phoneIp = getLocalIpAddressForTarget(ir.link.targetHost)
         if (phoneIp.isBlank()) return null
@@ -225,9 +236,37 @@ class TestStreamServer(
         if (!running.get()) return null
         activePipelineIr = ir
         activeCaptureHub = captureHub
-        val path = ir.pack.streamPath.takeIf { it == "/direct" || it == "/cast" } ?: "/cast"
+        val path = ir.pack.streamPath.takeIf { it == "/direct" || it == "/cast" || it == "/live.mjpeg" } ?: "/direct"
         val url = "http://$phoneIp:$localPort$path"
         return url to serverGen.get()
+    }
+
+    /** Starts the local HTTP server + HLS segmenter for Cast v2 (CC1AD845) / Roku ECP and returns `(streamUrl, serverGen)`. */
+    fun prepareMediaPullServer(ir: CastPipelineIR, captureHub: ScreenCaptureHub?): Pair<String, Long>? {
+        val phoneIp = getLocalIpAddressForTarget(ir.link.targetHost)
+        if (phoneIp.isBlank()) return null
+        val desiredPort = ir.send.httpPort
+        if (!running.get() || localPort != desiredPort) {
+            if (running.get() && localPort != desiredPort) stopServer()
+            startServer(desiredPort)
+        }
+        bindLatch?.let { runCatching { it.await(2_000, TimeUnit.MILLISECONDS) } }
+        if (!running.get()) return null
+        activePipelineIr = ir
+        activeCaptureHub = captureHub
+        if (ir.pack.container == com.entropic.cast.conduit.PackContainer.HLS_LIVE) {
+            hls.ensureStarted(
+                videoPlan = ir.video,
+                segmentDurationSec = ir.pack.hlsSegmentSec,
+                startSegments = ir.pack.hlsStartSegments,
+                windowSize = ir.pack.hlsWindowSize,
+                captureHub = captureHub
+            )
+            hls.waitForLiveStartWindow()
+            if (!running.get()) return null
+        }
+        val path = ir.pack.streamPath.ifBlank { "/live.m3u8" }
+        return "http://$phoneIp:$localPort$path" to serverGen.get()
     }
 
     fun pushPipelineCast(
@@ -307,8 +346,20 @@ class TestStreamServer(
                 }
                 SessionTimeline.rx("HTTP_REQ", "remote=$remote srcPort=$srcPort req=[$reqLine] headers=[$headers]", connId)
                 val out = sock.getOutputStream()
+                if (method == "OPTIONS") {
+                    val corsResp = "HTTP/1.1 204 No Content\r\n" +
+                        "Access-Control-Allow-Origin: *\r\n" +
+                        "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
+                        "Access-Control-Allow-Headers: Range, Origin, Accept, Content-Type\r\n" +
+                        "Access-Control-Max-Age: 86400\r\n" +
+                        "Content-Length: 0\r\n" +
+                        "Connection: close\r\n\r\n"
+                    out.write(corsResp.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
                 if (method != "GET" && method != "HEAD") {
-                    out.write("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.write("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     out.flush()
                     return
                 }
@@ -316,6 +367,39 @@ class TestStreamServer(
                 val capHub = activeCaptureHub
                 when {
                     path == "/direct" -> serveBrowserDirectPage(out, isHead)
+                    path == "/live.mjpeg" -> {
+                        if (!isHead && !acquireTsEncoderSlot(sock, "$remote:$srcPort", path, connId)) {
+                            out.write("HTTP/1.1 503 Service Unavailable\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                            return
+                        }
+                        if (!isHead) {
+                            activeTsSocket = sock
+                            activeClientSockets.add(sock)
+                        }
+                        try {
+                            DirectFrameWsRunner.serveMjpeg(
+                                sock = sock,
+                                out = out,
+                                isHeadOnly = isHead,
+                                remote = "$remote:$srcPort",
+                                connId = connId,
+                                isServerRunning = { running.get() },
+                                drawPattern = { c, w, h, seq, p -> hls.drawLiveTestPattern(c, w, h, seq, p) },
+                                onLog = onLog,
+                                captureHub = capHub
+                            )
+                        } finally {
+                            if (!isHead) {
+                                activeClientSockets.remove(sock)
+                                tsHandoffLock.withLock {
+                                    if (activeTsSocket === sock) activeTsSocket = null
+                                    tsEncoderBusy.set(false)
+                                    tsHandoffCond.signalAll()
+                                }
+                            }
+                        }
+                    }
                     path == "/ws/direct" -> {
                         if (!isWsUpgrade || wsKey.isBlank()) {
                             out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -650,8 +734,8 @@ class TestStreamServer(
         private val RANGE_START_RX = Regex("bytes\\s*=\\s*(\\d+)\\s*-\\s*(\\d*)", RegexOption.IGNORE_CASE)
         private const val MAX_SYNTHETIC_TAIL_BYTES = 1_048_576L
 
-        // Pure ES5 zero-buffer Canvas Paint-ACK receiver for EntropicDirect (Chrome 56 / Tizen 4.0+ & all TV browsers).
-        // Never touches <video> or MSE, completely eliminating Tizen's 1.74 s multimedia pre-roll buffer.
+        // Pure ES5 zero-buffer Canvas Paint-ACK receiver for EntropicDirect v2 (Tizen 4.0+ Chrome 56, Cast Chromium, webOS, VIDAA, all TV browsers).
+        // Auto-negotiates WebP for crisp HD text & falls back to JPEG seamlessly; never touches <video>/MSE.
         private val BROWSER_DIRECT_HTML = """
 <!doctype html>
 <html>
@@ -674,7 +758,7 @@ canvas{display:block;background:#000;image-rendering:auto;}
   var c=document.getElementById('c');
   var ctx=c.getContext('2d');
   var st=document.getElementById('st');
-  var ws=null,decoding=false,pendingFull=null,pendingTiles=[],firstPainted=false;
+  var ws=null,decoding=false,pendingFull=null,pendingTiles=[],firstPainted=false,hasWebp=false;
   var ackBuf=new Uint8Array(4);
   ackBuf[0]=0x41;
   function setSt(t,hide){st.textContent=t;st.style.display=hide?'none':'block';}
@@ -697,23 +781,31 @@ canvas{display:block;background:#000;image-rendering:auto;}
     c.style.height=Math.round(h*sc)+'px';
   }
   window.addEventListener('resize',function(){fitCanvas(c.width,c.height);});
+  function probeWebp(cb){
+    var img=new Image();
+    img.onload=function(){hasWebp=(img.width>0&&img.height>0);cb();};
+    img.onerror=function(){hasWebp=false;cb();};
+    img.src='data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=';
+  }
   function decodeJob(job){
     decoding=true;
     var t0=Date.now();
-    var blob=new Blob([job.jpeg],{type:'image/jpeg'});
+    var mime=(job.type===3||job.type===4)?'image/webp':'image/jpeg';
+    var isFull=(job.type===1||job.type===3);
+    var blob=new Blob([job.data],{type:mime});
     var url=URL.createObjectURL(blob);
     var img=new Image();
     img.onload=function(){
       var decMs=Date.now()-t0;
       var paint=function(){
-        if(job.type===1&&(c.width!==job.w||c.height!==job.h)){fitCanvas(job.w,job.h);}
+        if(isFull&&(c.width!==job.w||c.height!==job.h)){fitCanvas(job.w,job.h);}
         ctx.drawImage(img,job.x,job.y,job.w,job.h);
         URL.revokeObjectURL(url);
         sendAck(job.fid,decMs);
         if(!firstPainted){
           firstPainted=true;
           setSt('',true);
-          sendText('first_paint:'+job.w+'x'+job.h+' decMs='+decMs);
+          sendText('first_paint:'+job.w+'x'+job.h+' decMs='+decMs+' mime='+mime);
         }
         decoding=false;
         drainNext();
@@ -747,7 +839,7 @@ canvas{display:block;background:#000;image-rendering:auto;}
     ws=new WebSocket(proto+location.host+'/ws/direct');
     ws.binaryType='arraybuffer';
     ws.onopen=function(){
-      setSt('EntropicDirect: zero-buffer ready',false);
+      setSt('EntropicDirect: HD zero-buffer ready',false);
       var hasRtc=!!(window.RTCPeerConnection||window.webkitRTCPeerConnection||window.mozRTCPeerConnection);
       var hasBmp=(typeof window.createImageBitmap==='function');
       sendText(JSON.stringify({
@@ -755,6 +847,7 @@ canvas{display:block;background:#000;image-rendering:auto;}
         ua:(navigator.userAgent||'').slice(0,96),
         vw:window.innerWidth||0,
         vh:window.innerHeight||0,
+        webp:hasWebp,
         webrtc:hasRtc,
         bitmap:hasBmp
       }));
@@ -771,18 +864,19 @@ canvas{display:block;background:#000;image-rendering:auto;}
       if(!buf||buf.byteLength<13)return;
       var dv=new DataView(buf);
       if(dv.getUint8(0)!==0x45)return;
+      var tp=dv.getUint8(1);
       var job={
-        type:dv.getUint8(1),
+        type:tp,
         fid:dv.getUint16(2,false),
         x:dv.getUint16(4,false),
         y:dv.getUint16(6,false),
         w:dv.getUint16(8,false),
         h:dv.getUint16(10,false),
-        jpeg:new Uint8Array(buf,12)
+        data:new Uint8Array(buf,12)
       };
       if(!decoding){
         decodeJob(job);
-      }else if(job.type===1){
+      }else if(tp===1||tp===3){
         if(pendingFull){sendAck(pendingFull.fid,0);}
         while(pendingTiles.length>0){sendAck(pendingTiles.shift().fid,0);}
         pendingFull=job;
@@ -794,14 +888,15 @@ canvas{display:block;background:#000;image-rendering:auto;}
     ws.onclose=function(){setSt('EntropicDirect: stream stopped',false);setTimeout(connect,2000);};
     ws.onerror=function(){setSt('EntropicDirect: reconnecting...',false);};
   }
-  connect();
+  probeWebp(connect);
 })();
 </script>
 </body>
 </html>
 """.trimIndent()
 
-        // Pure ES5 HTML5 MSE player compatible with Tizen 4.0 (Chromium M56+) and modern TV browsers.
+        // Hardened Pure ES5 HTML5 MSE player compatible with Tizen 4.0 (Chromium M56+) and modern TV browsers.
+        // Never drops init segment, avoids aggressive AVPlay live-seek crashes, and auto-falls back to /direct on fatal video error.
         private val BROWSER_MSE_HTML = """
 <!doctype html>
 <html>
@@ -822,51 +917,59 @@ video{position:fixed;left:0;top:0;width:100vw;height:100vh;object-fit:contain;ba
 (function(){
   var v=document.getElementById('v');
   var st=document.getElementById('st');
-  var ws=null,ms=null,sb=null,q=[],initAppended=false,lastTrim=0,playingSent=false;
+  var ws=null,ms=null,sb=null,q=[],initChunk=null,initAppended=false,lastTrim=0,playingSent=false,errCount=0,objUrl=null;
   function setSt(t,hide){st.textContent=t;st.style.display=hide?'none':'block';}
   function sendInfo(m){try{if(ws&&ws.readyState===1)ws.send(m);}catch(e){}}
+  function fallbackDirect(reason){
+    sendInfo('mse_fallback_direct:'+reason);
+    setSt('MSE unsupported ('+reason+') — switching to EntropicDirect...',false);
+    setTimeout(function(){location.replace('/direct');},350);
+  }
   function pump(){
     if(!sb||sb.updating||!ms||ms.readyState!=='open')return;
     var now=Date.now();
-    if(now-lastTrim>3000&&v.buffered&&v.buffered.length>0){
+    if(initAppended&&now-lastTrim>4000&&v.buffered&&v.buffered.length>0){
       try{
         var bs=v.buffered.start(0);
-        var te=v.currentTime-2.0;
-        if(te>bs+1.0){lastTrim=now;sb.remove(bs,te);return;}
+        var te=v.currentTime-3.0;
+        if(te>bs+1.5){lastTrim=now;sb.remove(bs,te);return;}
       }catch(e){}
+    }
+    if(!initAppended&&initChunk){
+      try{sb.appendBuffer(initChunk);initAppended=true;return;}
+      catch(e){sendInfo('init_err:'+e.message);fallbackDirect('init');return;}
     }
     if(q.length===0)return;
     var chunk=q.shift();
     try{
       sb.appendBuffer(chunk);
-      initAppended=true;
     }catch(e){
       sendInfo('append_err:'+e.message);
       if(e.name==='QuotaExceededError'&&v.buffered&&v.buffered.length>0){
-        try{sb.remove(v.buffered.start(0),Math.max(v.buffered.start(0)+0.5,v.currentTime-0.5));}catch(e2){}
+        try{sb.remove(v.buffered.start(0),Math.max(v.buffered.start(0)+1.0,v.currentTime-0.5));}catch(e2){}
+      }else if(++errCount>=3){
+        fallbackDirect('append');
       }
     }
   }
   function chaseLive(){
-    if(!v.buffered||v.buffered.length===0)return;
-    var last=v.buffered.length-1;
-    var sLast=v.buffered.start(last);
-    var end=v.buffered.end(last);
-    if(v.paused){try{var p=v.play();if(p&&p.catch)p.catch(function(){});}catch(e){}}
-    if(v.currentTime<sLast-0.02){
-      v.currentTime=Math.max(sLast,end-0.05);
-      v.playbackRate=1.0;
-      return;
-    }
-    var lag=end-v.currentTime;
-    if(lag>0.45){
-      v.currentTime=end-0.05;
-      v.playbackRate=1.0;
-    }else if(lag>0.16){
-      v.playbackRate=1.08;
-    }else if(lag<0.06){
-      v.playbackRate=1.0;
-    }
+    if(!sb||sb.updating||!v.buffered||v.buffered.length===0)return;
+    try{
+      var last=v.buffered.length-1;
+      var sLast=v.buffered.start(last);
+      var end=v.buffered.end(last);
+      if(v.paused&&end-sLast>=0.15){var p=v.play();if(p&&p.catch)p.catch(function(){});}
+      if(v.readyState<2)return;
+      var lag=end-v.currentTime;
+      if(lag>1.8){
+        v.currentTime=Math.max(sLast,end-0.3);
+        v.playbackRate=1.0;
+      }else if(lag>0.5){
+        v.playbackRate=1.06;
+      }else if(lag<0.2){
+        v.playbackRate=1.0;
+      }
+    }catch(e){}
   }
   v.addEventListener('playing',function(){
     setSt('',true);
@@ -874,20 +977,23 @@ video{position:fixed;left:0;top:0;width:100vw;height:100vh;object-fit:contain;ba
   });
   v.addEventListener('error',function(){
     var c=v.error?v.error.code:'?';
-    setSt('Video error: '+c,false);
     sendInfo('video_err:'+c);
+    fallbackDirect('video_'+c);
   });
   function setupMse(codec){
     var MS=window.MediaSource||window.WebKitMediaSource;
-    if(!MS){setSt('MSE unsupported in this browser',false);sendInfo('no_mse');return;}
+    if(!MS){fallbackDirect('no_mse');return;}
     var mime='video/mp4; codecs="'+codec+'"';
     if(!MS.isTypeSupported(mime)){
-      mime='video/mp4; codecs="avc1.640028"';
+      mime='video/mp4; codecs="avc1.4D401F"';
       if(!MS.isTypeSupported(mime))mime='video/mp4; codecs="avc1.42E01E"';
     }
+    if(!MS.isTypeSupported(mime)){fallbackDirect('codec');return;}
     sendInfo('mse_mime:'+mime);
+    if(objUrl){try{URL.revokeObjectURL(objUrl);}catch(e){}}
     ms=new MS();
-    v.src=URL.createObjectURL(ms);
+    objUrl=URL.createObjectURL(ms);
+    v.src=objUrl;
     ms.addEventListener('sourceopen',function(){
       try{
         sb=ms.addSourceBuffer(mime);
@@ -895,37 +1001,38 @@ video{position:fixed;left:0;top:0;width:100vw;height:100vh;object-fit:contain;ba
         sb.addEventListener('updateend',pump);
         pump();
       }catch(e){
-        setSt('SourceBuffer error: '+e.message,false);
         sendInfo('sb_err:'+e.message);
+        fallbackDirect('sb');
       }
     });
   }
   function connect(){
-    playingSent=false;initAppended=false;q=[];sb=null;ms=null;
+    playingSent=false;initAppended=false;initChunk=null;q=[];sb=null;ms=null;errCount=0;
     var proto=(location.protocol==='https:')?'wss://':'ws://';
     ws=new WebSocket(proto+location.host+'/ws/cast');
     ws.binaryType='arraybuffer';
     ws.onopen=function(){
-      setSt('EntropicCast: stream ready...',false);
-      var hasRtc=!!(window.RTCPeerConnection||window.webkitRTCPeerConnection);
-      sendInfo('ws_open:webrtc='+hasRtc+' ua='+navigator.userAgent.slice(0,72));
+      setSt('EntropicCast: MSE stream ready...',false);
+      sendInfo('ws_open:ua='+navigator.userAgent.slice(0,72));
     };
     ws.onmessage=function(ev){
       if(typeof ev.data==='string'){
         try{
           var m=JSON.parse(ev.data);
-          if(m.type==='init'){setSt('EntropicCast '+m.w+'x'+m.h,false);setupMse(m.codec||'avc1.640028');}
+          if(m.type==='init'){setSt('EntropicCast '+m.w+'x'+m.h,false);setupMse(m.codec||'avc1.4D401F');}
         }catch(e){}
         return;
       }
-      if(initAppended&&q.length>20){q.shift();}
-      q.push(new Uint8Array(ev.data));
+      var bytes=new Uint8Array(ev.data);
+      if(!initChunk){initChunk=bytes;pump();return;}
+      if(q.length>24){q.length=0;}
+      q.push(bytes);
       pump();
     };
     ws.onclose=function(){setSt('EntropicCast: stream stopped',false);setTimeout(connect,2500);};
     ws.onerror=function(){setSt('EntropicCast: reconnecting...',false);};
   }
-  setInterval(chaseLive,150);
+  setInterval(chaseLive,500);
   connect();
 })();
 </script>

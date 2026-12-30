@@ -44,7 +44,8 @@ object NetworkDiscovery {
         "_display._tcp.local",
         "_androidtvremote2._tcp.local",
         "_viziocast._tcp.local",
-        "_entropicsink._tcp.local"
+        "_entropicsink._tcp.local",
+        "_services._dns-sd._udp.local"
     )
 
     fun discoverSsdp(

@@ -1,0 +1,412 @@
+package com.entropic.cast.stream
+
+import com.entropic.cast.log.SessionTimeline
+import com.entropic.cast.model.ProbeLevel
+import com.entropic.cast.model.ProbeLogEntry
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+/**
+ * Pure-Kotlin Google Cast v2 (`:8009`) TLS session client targeting stock Chromecasts,
+ * Xiaomi Mi TV Stick / Mi Box, Android TV, and Google TV receivers with ZERO receiver APK installs.
+ *
+ * Supports two lawful zero-install modes over standard Cast v2 Protobuf:
+ *  1. **Zero-Lag EntropicDirect Web Receiver (`launchWebUrl`)**: launches DashCast (`84912283`)
+ *     or a user-configured custom Cast Web Receiver App ID, then navigates its Chromium browser
+ *     directly to `http://<phoneIp>:8088/direct` (`force: true`).
+ *  2. **Default Media Receiver (`launchDefaultMedia`)**: launches Google's built-in `CC1AD845`
+ *     and sends `LOAD` with `streamType: "LIVE"` (CORS-enabled Live HLS `/live.m3u8` or `/live.ts`).
+ */
+class GoogleCastClient(
+    private val onLog: (ProbeLogEntry) -> Unit
+) {
+    data class LaunchOutcome(
+        val ok: Boolean,
+        val detail: String,
+        val appId: String = "",
+        val sessionId: String = "",
+        val transportId: String = ""
+    )
+
+    private data class RunningApp(
+        val appId: String,
+        val sessionId: String,
+        val transportId: String,
+        val namespaces: List<String>
+    )
+
+    private val writeLock = Any()
+    private val reqSeq = AtomicInteger(1)
+    private val alive = AtomicBoolean(false)
+    private val senderId = "sender-entropic-${(System.currentTimeMillis() and 0xFFFF).toString(16)}"
+
+    @Volatile private var sslSocket: SSLSocket? = null
+    @Volatile private var outStream: BufferedOutputStream? = null
+    @Volatile private var readerThread: Thread? = null
+    @Volatile private var heartbeatThread: Thread? = null
+    @Volatile private var activeSessionId: String = ""
+    @Volatile private var activeTransportId: String = ""
+    @Volatile private var activeConnId: Int = 0
+
+    private val pendingLaunchAppId = AtomicReference<String?>(null)
+    private val launchLatch = AtomicReference<CountDownLatch?>(null)
+    private val launchedAppRef = AtomicReference<RunningApp?>(null)
+    private val launchErrorRef = AtomicReference<String?>(null)
+
+    private val mediaLatch = AtomicReference<CountDownLatch?>(null)
+    private val mediaOutcomeRef = AtomicReference<Pair<Boolean, String>?>(null)
+
+    fun isConnected(): Boolean = alive.get() && sslSocket?.isClosed == false
+
+    /** Opens TLS `:8009`, sends virtual `CONNECT`, launches [appId], and pushes [targetUrl] via DashCast/custom bus. */
+    fun launchWebUrl(
+        host: String,
+        targetUrl: String,
+        appId: String = CastV2Protocol.APP_DASHCAST,
+        port: Int = CastV2Protocol.PORT,
+        isStillValid: () -> Boolean = { true }
+    ): LaunchOutcome {
+        val connId = SessionTimeline.nextConnId()
+        activeConnId = connId
+        val app = connectAndLaunchApp(host, port, appId, connId, isStillValid)
+            ?: return LaunchOutcome(false, launchErrorRef.get() ?: "Cast v2 launch failed for $appId", appId = appId)
+        if (!isStillValid()) {
+            disconnect(stopApp = true)
+            return LaunchOutcome(false, "Cast cancelled", appId = appId)
+        }
+        return try {
+            // Connect to the launched application's transportId
+            sendJson(CastV2Protocol.NS_CONNECTION, app.transportId, CastV2Protocol.connectJson(), connId)
+            // Small settle delay so receiver JS registers its custom message bus before we push the URL
+            runCatching { Thread.sleep(450L) }
+            if (!isStillValid() || !isConnected()) {
+                return LaunchOutcome(false, "Cast disconnected before URL push", appId = appId)
+            }
+            val ns = CastV2Protocol.pickWebReceiverNamespace(app.namespaces)
+            val payload = CastV2Protocol.dashCastLoadUrlJson(targetUrl, force = true)
+            sendJson(ns, app.transportId, payload, connId)
+            SessionTimeline.tx("CASTV2_URL", "app=$appId ns=$ns url=$targetUrl", connId)
+            log(ProbeLevel.OK, "CAST_V2", "Launched $appId -> EntropicDirect ($targetUrl) via $ns")
+            LaunchOutcome(
+                ok = true,
+                detail = "Cast v2 Web Receiver ($appId) -> $targetUrl",
+                appId = appId,
+                sessionId = app.sessionId,
+                transportId = app.transportId
+            )
+        } catch (t: Throwable) {
+            SessionTimeline.err("CASTV2", "URL push failed ($appId)", t, connId)
+            disconnect(stopApp = false)
+            LaunchOutcome(false, "Cast v2 URL push error: ${t.message}", appId = appId)
+        }
+    }
+
+    /** Opens TLS `:8009`, launches Google Default Media Receiver (`CC1AD845`), and issues `LOAD` for [streamUrl]. */
+    fun launchDefaultMedia(
+        host: String,
+        streamUrl: String,
+        contentType: String,
+        isHlsTs: Boolean = true,
+        port: Int = CastV2Protocol.PORT,
+        isStillValid: () -> Boolean = { true }
+    ): LaunchOutcome {
+        val connId = SessionTimeline.nextConnId()
+        activeConnId = connId
+        val appId = CastV2Protocol.APP_DEFAULT_MEDIA_RECEIVER
+        val app = connectAndLaunchApp(host, port, appId, connId, isStillValid)
+            ?: return LaunchOutcome(false, launchErrorRef.get() ?: "Cast v2 launch failed for $appId", appId = appId)
+        if (!isStillValid()) {
+            disconnect(stopApp = true)
+            return LaunchOutcome(false, "Cast cancelled", appId = appId)
+        }
+        return try {
+            sendJson(CastV2Protocol.NS_CONNECTION, app.transportId, CastV2Protocol.connectJson(), connId)
+            runCatching { Thread.sleep(250L) }
+            val mLatch = CountDownLatch(1)
+            mediaOutcomeRef.set(null)
+            mediaLatch.set(mLatch)
+            val reqId = reqSeq.incrementAndGet()
+            val loadJson = CastV2Protocol.mediaLoadLiveJson(
+                requestId = reqId,
+                sessionId = app.sessionId,
+                streamUrl = streamUrl,
+                contentType = contentType,
+                isHlsTs = isHlsTs
+            )
+            sendJson(CastV2Protocol.NS_MEDIA, app.transportId, loadJson, connId)
+            SessionTimeline.tx("CASTV2_LOAD", "app=$appId mime=$contentType url=$streamUrl", connId)
+            mLatch.await(8_500L, TimeUnit.MILLISECONDS)
+            mediaLatch.set(null)
+            val res = mediaOutcomeRef.get()
+            if (res != null && !res.first) {
+                log(ProbeLevel.FAIL, "CAST_V2", "Default Media Receiver rejected LOAD: ${res.second}")
+                return LaunchOutcome(false, res.second, appId = appId, sessionId = app.sessionId, transportId = app.transportId)
+            }
+            val msg = res?.second ?: "Cast v2 Default Media Receiver loaded $streamUrl"
+            log(ProbeLevel.OK, "CAST_V2", msg)
+            LaunchOutcome(true, msg, appId = appId, sessionId = app.sessionId, transportId = app.transportId)
+        } catch (t: Throwable) {
+            SessionTimeline.err("CASTV2", "Media LOAD failed", t, connId)
+            disconnect(stopApp = false)
+            LaunchOutcome(false, "Cast v2 LOAD error: ${t.message}", appId = appId)
+        }
+    }
+
+    /** Sends Cast v2 `STOP` (if [stopApp] is true) and closes the TLS control channel cleanly. */
+    fun disconnect(stopApp: Boolean = true) {
+        val wasAlive = alive.getAndSet(false)
+        val sid = activeSessionId
+        val tid = activeTransportId
+        val cid = activeConnId
+        if (wasAlive) {
+            runCatching {
+                if (stopApp && sid.isNotBlank()) {
+                    sendJson(
+                        CastV2Protocol.NS_RECEIVER,
+                        CastV2Protocol.RECEIVER_DEFAULT_ID,
+                        CastV2Protocol.stopAppJson(reqSeq.incrementAndGet(), sid),
+                        cid
+                    )
+                    Thread.sleep(100L)
+                }
+                if (tid.isNotBlank()) {
+                    sendJson(CastV2Protocol.NS_CONNECTION, tid, CastV2Protocol.closeJson(), cid)
+                }
+                sendJson(CastV2Protocol.NS_CONNECTION, CastV2Protocol.RECEIVER_DEFAULT_ID, CastV2Protocol.closeJson(), cid)
+            }
+        }
+        activeSessionId = ""
+        activeTransportId = ""
+        launchLatch.getAndSet(null)?.countDown()
+        mediaLatch.getAndSet(null)?.countDown()
+        runCatching { heartbeatThread?.interrupt() }
+        runCatching { sslSocket?.close() }
+        sslSocket = null
+        outStream = null
+        readerThread = null
+        heartbeatThread = null
+    }
+
+    private fun connectAndLaunchApp(
+        host: String,
+        port: Int,
+        appId: String,
+        connId: Int,
+        isStillValid: () -> Boolean
+    ): RunningApp? {
+        disconnect(stopApp = false)
+        launchErrorRef.set(null)
+        launchedAppRef.set(null)
+        try {
+            val sslCtx = SSLContext.getInstance("TLS")
+            sslCtx.init(null, arrayOf<TrustManager>(TrustAllCastCertManager), SecureRandom())
+            val plain = Socket()
+            plain.connect(InetSocketAddress(host, port), 5_000)
+            plain.soTimeout = 0
+            plain.tcpNoDelay = true
+            val tls = sslCtx.socketFactory.createSocket(plain, host, port, true) as SSLSocket
+            tls.startHandshake()
+            sslSocket = tls
+            outStream = BufferedOutputStream(tls.outputStream, 8192)
+            alive.set(true)
+            SessionTimeline.state("CASTV2_TLS", "Connected TLS $host:$port cipher=${tls.session?.cipherSuite}", connId)
+            log(ProbeLevel.OK, "CAST_V2", "Connected to Cast v2 TLS $host:$port")
+
+            startReaderAndHeartbeat(tls, connId)
+
+            // Virtual connect to receiver-0 platform
+            sendJson(CastV2Protocol.NS_CONNECTION, CastV2Protocol.RECEIVER_DEFAULT_ID, CastV2Protocol.connectJson(), connId)
+            runCatching { Thread.sleep(100L) }
+            if (!isStillValid()) return null
+
+            val latch = CountDownLatch(1)
+            pendingLaunchAppId.set(appId)
+            launchLatch.set(latch)
+            val launchReqId = reqSeq.incrementAndGet()
+            sendJson(
+                CastV2Protocol.NS_RECEIVER,
+                CastV2Protocol.RECEIVER_DEFAULT_ID,
+                CastV2Protocol.launchJson(launchReqId, appId),
+                connId
+            )
+            SessionTimeline.tx("CASTV2_LAUNCH", "appId=$appId reqId=$launchReqId", connId)
+            log(ProbeLevel.STEP, "CAST_V2", "Launching Cast app $appId on $host...")
+
+            latch.await(11_000L, TimeUnit.MILLISECONDS)
+            launchLatch.set(null)
+            pendingLaunchAppId.set(null)
+            val app = launchedAppRef.get()
+            if (app == null) {
+                val err = launchErrorRef.get() ?: "Timed out waiting for Cast app $appId RECEIVER_STATUS"
+                SessionTimeline.err("CASTV2_LAUNCH", err, connId = connId)
+                log(ProbeLevel.FAIL, "CAST_V2", err)
+                disconnect(stopApp = false)
+                return null
+            }
+            activeSessionId = app.sessionId
+            activeTransportId = app.transportId
+            SessionTimeline.state(
+                "CASTV2_APP_READY",
+                "appId=${app.appId} session=${app.sessionId} transport=${app.transportId} ns=${app.namespaces}",
+                connId
+            )
+            return app
+        } catch (t: Throwable) {
+            val msg = "Cast v2 connect/launch failed ($host:$port): ${t.javaClass.simpleName}: ${t.message}"
+            launchErrorRef.set(msg)
+            SessionTimeline.err("CASTV2", msg, t, connId)
+            log(ProbeLevel.FAIL, "CAST_V2", msg)
+            disconnect(stopApp = false)
+            return null
+        }
+    }
+
+    private fun startReaderAndHeartbeat(tls: SSLSocket, connId: Int) {
+        val input = BufferedInputStream(tls.inputStream, 16 * 1024)
+        readerThread = Thread({
+            try {
+                while (alive.get() && !tls.isClosed) {
+                    val msg = CastV2Protocol.readFramed(input) ?: break
+                    handleIncoming(msg, connId)
+                }
+            } catch (t: Throwable) {
+                if (alive.get()) {
+                    SessionTimeline.state("CASTV2_RX", "Cast socket closed: ${t.javaClass.simpleName}: ${t.message}", connId)
+                }
+            } finally {
+                alive.set(false)
+                launchLatch.get()?.countDown()
+                mediaLatch.get()?.countDown()
+            }
+        }, "castv2-rx-c$connId").apply { isDaemon = true; start() }
+
+        heartbeatThread = Thread({
+            try {
+                while (alive.get() && !tls.isClosed) {
+                    Thread.sleep(4_500L)
+                    if (!alive.get() || tls.isClosed) break
+                    sendJson(
+                        CastV2Protocol.NS_HEARTBEAT,
+                        CastV2Protocol.RECEIVER_DEFAULT_ID,
+                        CastV2Protocol.pingJson(),
+                        connId,
+                        quiet = true
+                    )
+                }
+            } catch (_: InterruptedException) {
+                // Clean stop
+            } catch (_: Throwable) {
+                alive.set(false)
+            }
+        }, "castv2-hb-c$connId").apply { isDaemon = true; start() }
+    }
+
+    private fun handleIncoming(msg: CastV2Protocol.CastMessage, connId: Int) {
+        val text = msg.payloadUtf8 ?: return
+        if (msg.namespace == CastV2Protocol.NS_HEARTBEAT) {
+            if (text.contains("\"PING\"")) {
+                runCatching {
+                    sendJson(CastV2Protocol.NS_HEARTBEAT, msg.sourceId, CastV2Protocol.pongJson(), connId, quiet = true)
+                }
+            }
+            return
+        }
+        SessionTimeline.rx("CASTV2_RX", "ns=${msg.namespace} src=${msg.sourceId} body=${text.take(360)}", connId)
+        val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
+        val type = obj.optString("type", "")
+        when (type) {
+            "RECEIVER_STATUS" -> {
+                val wantApp = pendingLaunchAppId.get()
+                val apps = obj.optJSONObject("status")?.optJSONArray("applications") ?: return
+                for (i in 0 until apps.length()) {
+                    val a = apps.optJSONObject(i) ?: continue
+                    val aid = a.optString("appId", "")
+                    val tid = a.optString("transportId", "")
+                    val sid = a.optString("sessionId", "")
+                    if (wantApp != null && aid.equals(wantApp, ignoreCase = true) && tid.isNotBlank()) {
+                        val nsArr = a.optJSONArray("namespaces")
+                        val nsList = ArrayList<String>()
+                        if (nsArr != null) {
+                            for (j in 0 until nsArr.length()) {
+                                val n = nsArr.optJSONObject(j)?.optString("name", "").orEmpty()
+                                if (n.isNotBlank()) nsList += n
+                            }
+                        }
+                        launchedAppRef.set(RunningApp(aid, sid, tid, nsList))
+                        launchLatch.get()?.countDown()
+                    }
+                }
+            }
+            "LAUNCH_ERROR" -> {
+                val reason = obj.optString("reason", "UNKNOWN")
+                launchErrorRef.set("Cast LAUNCH_ERROR ($reason)")
+                launchLatch.get()?.countDown()
+            }
+            "MEDIA_STATUS" -> {
+                val statusArr = obj.optJSONArray("status")
+                val first = statusArr?.optJSONObject(0)
+                val playerState = first?.optString("playerState", "").orEmpty()
+                val idleReason = first?.optString("idleReason", "").orEmpty()
+                if (playerState == "PLAYING" || playerState == "BUFFERING") {
+                    mediaOutcomeRef.set(true to "Cast Default Media Receiver $playerState")
+                    mediaLatch.get()?.countDown()
+                } else if (playerState == "IDLE" && idleReason == "ERROR") {
+                    mediaOutcomeRef.set(false to "Cast Default Media Receiver IDLE/ERROR")
+                    mediaLatch.get()?.countDown()
+                }
+            }
+            "LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST" -> {
+                val reason = obj.optString("reason", type)
+                mediaOutcomeRef.set(false to "Cast media $type ($reason)")
+                mediaLatch.get()?.countDown()
+            }
+        }
+    }
+
+    private fun sendJson(
+        namespace: String,
+        destinationId: String,
+        json: String,
+        connId: Int,
+        quiet: Boolean = false
+    ) {
+        val out = outStream ?: throw IllegalStateException("Cast v2 not connected")
+        val msg = CastV2Protocol.CastMessage(
+            sourceId = senderId,
+            destinationId = destinationId,
+            namespace = namespace,
+            payloadType = CastV2Protocol.PAYLOAD_STRING,
+            payloadUtf8 = json
+        )
+        if (!quiet) {
+            SessionTimeline.tx("CASTV2_TX", "ns=$namespace dst=$destinationId body=${json.take(260)}", connId)
+        }
+        synchronized(writeLock) {
+            CastV2Protocol.writeFramed(out, msg)
+        }
+    }
+
+    private fun log(level: ProbeLevel, tag: String, msg: String) {
+        onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, msg))
+    }
+
+    private object TrustAllCastCertManager : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    }
+}

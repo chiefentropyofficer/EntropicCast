@@ -123,6 +123,7 @@ class MainActivity : Activity() {
     private var homeStage: HomeStage = HomeStage.IDLE
     private var lastConduitUi: ConduitUiSnapshot = ConduitUiSnapshot()
     private var activeLaunch: PreparedLaunch? = null
+    private var activeBrowserQrUrl: String? = null
     private var pendingCaptureAction: PendingCaptureAction? = null
 
     private var lanReceivers: List<LanReceiver> = emptyList()
@@ -201,6 +202,8 @@ class MainActivity : Activity() {
                     snap.airPlayPort > 0 ||
                     snap.tizenOs.isNotBlank() ||
                     snap.castTls8009Open ||
+                    snap.webOsDetected ||
+                    snap.vidaaDetected ||
                     snap.msMice7250Open ||
                     snap.rokuModel.isNotBlank()
                 if (isGenuineReceiver && snap.targetHost.isNotBlank()) {
@@ -209,6 +212,8 @@ class MainActivity : Activity() {
                         if (snap.avTransportControlUrl.isNotBlank()) add("DLNA")
                         if (snap.tizenOs.isNotBlank()) add("Tizen")
                         if (snap.castTls8009Open) add("Cast")
+                        if (snap.webOsDetected) add("webOS")
+                        if (snap.vidaaDetected) add("VIDAA")
                         if (snap.msMice7250Open) add("MS-MICE")
                         if (snap.rokuModel.isNotBlank()) add("Roku")
                     }
@@ -662,6 +667,7 @@ class MainActivity : Activity() {
                         ProbeFlowDialogs.buildFeedbackTabCard(
                             context = this,
                             launch = launch,
+                            browserQrUrl = activeBrowserQrUrl,
                             onBlackScreen = { submitCastFeedback(VisualFeedback.BLACK_SCREEN) },
                             onLoading = { submitCastFeedback(VisualFeedback.LOADING) },
                             onCasting = { submitCastFeedback(VisualFeedback.CRISP) },
@@ -748,6 +754,8 @@ class MainActivity : Activity() {
                 "Run Probe: ssid=${link.ssid.ifBlank { "?" }} ip=${link.phoneIp.ifBlank { "?" }} gw=${link.gatewayIp.ifBlank { "?" }} internet=${link.hasInternet} lanBind=$lanBound"
             )
         )
+        // Non-blocking read-only Wi-Fi Direct / Miracast peer scan (spots Kindlink / Miracast TVs nearby)
+        com.entropic.cast.probe.WifiP2pMiracastScanner.scanOnce(this) { entry -> postUi { appendLog(entry) } }
 
         val manualHost = settingsPane.getHostText()
         // Case 1: SoftAP / Direct Wi-Fi dongle (no internet, gateway is the dongle)
@@ -859,6 +867,7 @@ class MainActivity : Activity() {
         wifiManager.bindToActiveWifiForLan()
         probingNow = true
         activeLaunch = null
+        activeBrowserQrUrl = null
         lastConduitUi = conduit.clearCurrentTarget(label)
         homeStage = HomeStage.IDLE
         selectTab(CastNavSlot.PROBE)
@@ -944,6 +953,7 @@ class MainActivity : Activity() {
             }
             is PendingCaptureAction.ManualAirPlay -> {
                 activeLaunch = null
+                activeBrowserQrUrl = null
                 val ok = castLauncher.startCast(
                     mode = CastStreamHandler.Mode.AIRPLAY,
                     host = action.host,
@@ -961,6 +971,7 @@ class MainActivity : Activity() {
             castHandler.stopAll("switching candidate")
         }
         activeLaunch = launch
+        activeBrowserQrUrl = null
         lastConduitUi = conduit.snapshot()
         homeStage = HomeStage.FEEDBACK
         refreshHomeStage()
@@ -976,6 +987,17 @@ class MainActivity : Activity() {
             },
             onTizenTokenReceived = { token ->
                 conduit.saveTizenAuthToken(launchedFp, token)
+            },
+            onWebOsClientKeyReceived = { key ->
+                conduit.saveWebOsClientKey(launchedFp, key)
+            },
+            onBrowserUrlReady = { url, _ ->
+                postUi {
+                    if (activeLaunch?.ir?.irHash == launch.ir.irHash) {
+                        activeBrowserQrUrl = url
+                        refreshHomeStage()
+                    }
+                }
             },
             onStartOutcome = { startedOk, detail ->
                 postUi {
@@ -1008,6 +1030,7 @@ class MainActivity : Activity() {
 
         if (feedback != VisualFeedback.CRISP) {
             castHandler.stopAll("feedback:${feedback.wireName}")
+            activeBrowserQrUrl = null
         }
 
         Thread({
@@ -1054,6 +1077,7 @@ class MainActivity : Activity() {
                     is FeedbackOutcome.Blocked -> {
                         lastConduitUi = outcome.snapshot
                         activeLaunch = null
+                        activeBrowserQrUrl = null
                         captureHub.release()
                         homeStage = HomeStage.DECK
                         statusLabel.text = "Stopped: see diagnosis"
@@ -1064,6 +1088,7 @@ class MainActivity : Activity() {
 
                     FeedbackOutcome.NoActive -> {
                         activeLaunch = null
+                        activeBrowserQrUrl = null
                         homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
                         refreshHomeStage()
                         refreshPrimaryButton()
@@ -1078,6 +1103,7 @@ class MainActivity : Activity() {
         castHandler.stopAll(reason)
         captureHub.release()
         activeLaunch = null
+        activeBrowserQrUrl = null
         if (homeStage == HomeStage.FEEDBACK || homeStage == HomeStage.SEALED_ACTIVE) {
             homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
         }
@@ -1119,6 +1145,17 @@ class MainActivity : Activity() {
     private fun buildSettingsCallbacks(): SettingsDebugPane.Callbacks = object : SettingsDebugPane.Callbacks {
         override fun onOpenOsWifiSettings() {
             wifiManager.openOsWifiSettings(this@MainActivity)
+        }
+
+        override fun onOpenSystemCastSettings() {
+            val opened = runCatching {
+                startActivity(Intent(Settings.ACTION_CAST_SETTINGS))
+                true
+            }.getOrDefault(false)
+            if (!opened) {
+                runCatching { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                Toast.makeText(this@MainActivity, "Open System Cast / Wireless Display in Android Settings", Toast.LENGTH_SHORT).show()
+            }
         }
 
         override fun onProbeManualIp(host: String) {
@@ -1271,6 +1308,21 @@ class MainActivity : Activity() {
             } else {
                 Toast.makeText(this@MainActivity, "Probe a target first", Toast.LENGTH_SHORT).show()
             }
+        }
+
+        override fun onSaveCustomCastAppId(appId: String) {
+            if (conduit.currentVector() == null) {
+                Toast.makeText(this@MainActivity, "Probe a Cast receiver first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            lastConduitUi = conduit.saveCustomCastAppId(appId)
+            refreshWorkbench()
+            refreshHomeStage()
+            Toast.makeText(
+                this@MainActivity,
+                if (appId.isBlank()) "Reset Cast App ID to DashCast (84912283)" else "Cast App ID set: $appId",
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         override fun onTvMarkerLog(entry: ProbeLogEntry) {

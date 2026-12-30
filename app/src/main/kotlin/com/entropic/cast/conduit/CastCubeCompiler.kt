@@ -1,7 +1,5 @@
 package com.entropic.cast.conduit
 
-import android.os.SystemClock
-
 data class ConflictCheckResult(
     val valid: Boolean,
     val errors: List<String>
@@ -16,7 +14,7 @@ data class CompileRequest(
     val excludedIrHashes: Set<String> = emptySet(),
     val ignoreFailedAdaptersIfIrNovel: Boolean = false,
     val captureSource: CaptureSource = CaptureSource.LIVE_SCREEN,
-    val maxCandidates: Int = 24
+    val maxCandidates: Int = 48
 )
 
 data class CompileResult(
@@ -31,7 +29,7 @@ data class CompileResult(
  * viable, conflict-free candidate adapters plus Top-N distinct strategy selection.
  */
 object CastCubeCompiler {
-    private const val MAX_VISITED_NODES = 512
+    private const val MAX_VISITED_NODES = 2048
 
     fun validateSelection(
         vec: SinkVector,
@@ -70,7 +68,7 @@ object CastCubeCompiler {
     /**
      * Picks up to [maxCount] strongest genuinely distinct candidates:
      *  1. First takes the #1 ranked adapter from each distinct [CompiledCastAdapter.diversityGroupKey]
-     *     (e.g. AirPlay Mirror, Endless Live TS, Fast HLS, Sized TS, Cushioned HLS).
+     *     (e.g. AirPlay Mirror, Cast Direct, Tizen Direct, DLNA RTSP, Endless Live TS, Fast HLS).
      *  2. Fills any remaining slots with the strongest alternate profiles not yet chosen.
      */
     fun pickTopDistinct(candidates: List<CompiledCastAdapter>, maxCount: Int = 3): List<CompiledCastAdapter> {
@@ -94,7 +92,7 @@ object CastCubeCompiler {
     }
 
     fun compile(req: CompileRequest): CompileResult {
-        val t0 = SystemClock.elapsedRealtime()
+        val t0 = System.nanoTime()
         val vec = req.vector
         val chamber = req.chamber
         val box = req.glovebox ?: SinkGlovebox(vec.fingerprint)
@@ -203,7 +201,7 @@ object CastCubeCompiler {
             candidates = sorted,
             rejectedReasons = rejected.distinct().take(12),
             blockedByDrmWall = drmBlocked && sorted.isEmpty(),
-            elapsedMs = SystemClock.elapsedRealtime() - t0
+            elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
         )
     }
 

@@ -461,6 +461,7 @@ object ProbeFlowDialogs {
     fun buildFeedbackTabCard(
         context: Context,
         launch: PreparedLaunch,
+        browserQrUrl: String? = null,
         onBlackScreen: () -> Unit,
         onLoading: () -> Unit,
         onCasting: () -> Unit,
@@ -507,28 +508,91 @@ object ProbeFlowDialogs {
             setPadding(0, 0, 0, context.dp(6))
         })
 
-        if (launch.ir.talk.protocol == com.entropic.cast.conduit.TalkProtocol.TIZEN_BROWSER_MSE) {
-            val isDirect = launch.ir.pack.container == com.entropic.cast.conduit.PackContainer.DIRECT_FRAME_WS
-            card.addView(TextView(context).apply {
-                text = when {
-                    launch.ir.talk.tizenAuthToken.isBlank() ->
-                        "First time: press 'Allow' on your Samsung TV remote to open Browser Mirror."
-                    isDirect ->
-                        "Opening Samsung TV Browser for ~50-120 ms zero-buffer EntropicDirect mirroring..."
-                    else ->
-                        "Opening Samsung TV Browser for 1080p MSE mirroring..."
+        val hintText = when (launch.ir.talk.protocol) {
+            com.entropic.cast.conduit.TalkProtocol.TIZEN_BROWSER_MSE -> when {
+                launch.ir.talk.tizenAuthToken.isBlank() ->
+                    "First time: press 'Allow' on your Samsung TV remote to open Browser Mirror."
+                launch.ir.pack.container == com.entropic.cast.conduit.PackContainer.DIRECT_FRAME_WS ->
+                    "Opening Samsung TV Browser for ~60-120 ms EntropicDirect HD mirroring (WebP + crisp settle)..."
+                else ->
+                    "Opening Samsung TV Browser for hardened MSE mirroring..."
+            }
+            com.entropic.cast.conduit.TalkProtocol.GOOGLE_CAST_V2 -> when (launch.ir.pack.container) {
+                com.entropic.cast.conduit.PackContainer.DIRECT_FRAME_WS ->
+                    "Launching Cast Web Receiver (${launch.ir.talk.castAppId}) -> EntropicDirect HD zero-lag canvas..."
+                else ->
+                    "Launching Google Default Media Receiver (CC1AD845) over TLS :8009 (CORS live stream)..."
+            }
+            com.entropic.cast.conduit.TalkProtocol.LG_WEBOS_SSAP ->
+                if (launch.ir.talk.webOsClientKey.isBlank()) {
+                    "First time: press 'Accept' on your LG TV prompt to launch webOS EntropicDirect HD..."
+                } else {
+                    "Launching LG webOS Browser -> EntropicDirect HD zero-lag canvas..."
                 }
-                setTextColor(DatumTokens.CAUTION)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(0, 0, 0, context.dp(8))
-            })
-        } else if (launch.ir.talk.protocol == com.entropic.cast.conduit.TalkProtocol.AIRPLAY_DYNAMIC) {
+            com.entropic.cast.conduit.TalkProtocol.HISENSE_VIDAA_MQTT ->
+                "Sending Hisense VIDAA MQTT launchapp -> EntropicDirect HD zero-lag canvas..."
+            com.entropic.cast.conduit.TalkProtocol.ROKU_ECP ->
+                "Launching Roku ECP channel ${launch.ir.talk.rokuChannelId} -> Live HLS stream..."
+            com.entropic.cast.conduit.TalkProtocol.AIRPLAY_DYNAMIC ->
+                "Negotiating open-crypto AirPlay on :${launch.ir.talk.rtspPort} (Curve25519 / HAP)..."
+            com.entropic.cast.conduit.TalkProtocol.UPNP_AVTRANSPORT ->
+                if (launch.ir.pack.container == com.entropic.cast.conduit.PackContainer.RTSP_RTP_H264) {
+                    "Starting local RTSP/RTP H.264 server (:8554) and pushing rtsp:// to DLNA renderer (~200ms)..."
+                } else null
+            com.entropic.cast.conduit.TalkProtocol.UNIVERSAL_BROWSER_QR ->
+                "Open the URL or scan the QR below in ANY TV, Fire Stick Silk, or PC browser:"
+            else -> null
+        }
+
+        if (!hintText.isNullOrBlank()) {
             card.addView(TextView(context).apply {
-                text = "Negotiating open-crypto AirPlay on :${launch.ir.talk.rtspPort} (Curve25519 / HAP)..."
+                text = hintText
                 setTextColor(DatumTokens.CAUTION)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(0, 0, 0, context.dp(8))
+                setPadding(0, 0, 0, context.dp(6))
             })
+        }
+
+        if (!browserQrUrl.isNullOrBlank()) {
+            val qrRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(context.dp(8), context.dp(8), context.dp(8), context.dp(8))
+                background = DatumDrawables.recessedWell(context)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = context.dp(8) }
+            }
+            val qrBmp = renderQrBitmap(browserQrUrl, targetPx = context.dp(104))
+            if (qrBmp != null) {
+                qrRow.addView(android.widget.ImageView(context).apply {
+                    setImageBitmap(qrBmp)
+                    layoutParams = LinearLayout.LayoutParams(context.dp(104), context.dp(104)).apply {
+                        marginEnd = context.dp(10)
+                    }
+                })
+            }
+            val urlCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            urlCol.addView(TextView(context).apply {
+                text = browserQrUrl
+                setTextColor(DatumTokens.PROVEN)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.MONOSPACE
+                setTextIsSelectable(true)
+            })
+            val mjpegUrl = "${browserQrUrl.substringBeforeLast('/')}/live.mjpeg"
+            urlCol.addView(TextView(context).apply {
+                text = "Zero-JS fallback:\n$mjpegUrl"
+                setTextColor(DatumTokens.INK_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                typeface = Typeface.MONOSPACE
+                setPadding(0, context.dp(4), 0, 0)
+            })
+            qrRow.addView(urlCol)
+            card.addView(qrRow)
         }
 
         val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
@@ -546,6 +610,28 @@ object ProbeFlowDialogs {
         )
         card.addView(btnRow)
         return card
+    }
+
+    private fun renderQrBitmap(url: String, targetPx: Int): android.graphics.Bitmap? {
+        val mat = QrMatrixEncoder.encode(url) ?: return null
+        val quiet = 2
+        val total = mat.size + quiet * 2
+        val scale = (targetPx / total).coerceAtLeast(2)
+        val dim = total * scale
+        val pixels = IntArray(dim * dim) { Color.WHITE }
+        for (y in 0 until mat.size) {
+            for (x in 0 until mat.size) {
+                if (mat[x, y]) {
+                    val px0 = (x + quiet) * scale
+                    val py0 = (y + quiet) * scale
+                    for (dy in 0 until scale) {
+                        val rowOff = (py0 + dy) * dim + px0
+                        for (dx in 0 until scale) pixels[rowOff + dx] = Color.BLACK
+                    }
+                }
+            }
+        }
+        return android.graphics.Bitmap.createBitmap(pixels, dim, dim, android.graphics.Bitmap.Config.ARGB_8888)
     }
 
     /** Shown once the user confirms "Casting" so they can keep casting cleanly or stop/switch anytime. */

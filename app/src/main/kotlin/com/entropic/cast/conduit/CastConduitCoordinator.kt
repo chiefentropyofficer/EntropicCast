@@ -186,9 +186,13 @@ class CastConduitCoordinator(
             tizenOs = snap.tizenOs,
             tizenModel = snap.tizenModel,
             tizenTokenAuth = snap.tizenTokenAuth,
+            webOsDetected = snap.webOsDetected,
+            vidaaDetected = snap.vidaaDetected,
             rokuModel = snap.rokuModel,
+            rokuMediaChannels = snap.rokuMediaChannels,
             androidTvCertCn = snap.androidTvCertCn,
             msMice7250Open = snap.msMice7250Open,
+            hostUnreachable = snap.hostUnreachable,
             hasHwAvcEncoder = enc?.isHardware == true,
             encoderName = enc?.name.orEmpty(),
             encoderMaxWidth = enc?.maxWidth ?: 1280,
@@ -237,9 +241,13 @@ class CastConduitCoordinator(
             attemptLedger.clear()
             sessionHealPass = 0
             lastHealBanner = glovebox.lastHealSummary
-            lastBlockerReason = if (vec.proxyIntercepted) {
-                "Local VPN/firewall proxy intercepted LAN traffic to ${vec.targetHost}. Bypass RFC1918/local LAN in your VPN app and re-probe."
-            } else ""
+            lastBlockerReason = when {
+                vec.proxyIntercepted ->
+                    "Local VPN/firewall proxy intercepted LAN traffic to ${vec.targetHost}. Bypass RFC1918/local LAN in your VPN app and re-probe."
+                vec.hostUnreachable ->
+                    "Host ${vec.targetHost} did not respond to LAN TCP probes (TV may be off or switched to Miracast/Kindlink P2P). Universal Browser QR still works if TV has a browser."
+                else -> ""
+            }
             return uiSnapshotLocked()
         }
     }
@@ -311,7 +319,7 @@ class CastConduitCoordinator(
                 chamber = chamber,
                 glovebox = glovebox,
                 captureSource = capSrc,
-                maxCandidates = 24
+                maxCandidates = 48
             )
         )
         val ordered = promoteSealed(vec, chamber, glovebox, compiled.candidates, sealed, capSrc)
@@ -331,7 +339,7 @@ class CastConduitCoordinator(
 
         val blocker = when {
             deck.isNotEmpty() -> ""
-            compiled.blockedByDrmWall -> "Receiver enforces FairPlay/closed DRM with no open DLNA or unencrypted AirPlay lane."
+            compiled.blockedByDrmWall -> "Receiver enforces FairPlay/closed DRM with no open Cast, DLNA, browser, or clear AirPlay lane."
             else -> "No viable adapter found (${compiled.rejectedReasons.joinToString(", ")}). Try Reset Chamber in Settings."
         }
 
@@ -724,6 +732,52 @@ class CastConduitCoordinator(
         }
         SessionTimeline.state("TIZEN_TOKEN", "Persisted Tizen remote token for fp=$fingerprint")
         log(ProbeLevel.OK, "TIZEN_TOKEN", "Saved TV remote pairing token (future Browser Mirror launches silently)")
+    }
+
+    fun saveWebOsClientKey(fingerprint: String, clientKey: String) {
+        val clean = clientKey.trim()
+        if (fingerprint.isBlank() || clean.isBlank()) return
+        val existing = synchronized(lock) {
+            if (lastVector?.fingerprint == fingerprint) lastGlovebox else null
+        } ?: SinkGloveboxStore.load(context, fingerprint)
+        if (existing.webOsClientKey == clean) return
+        val updated = existing.copy(
+            webOsClientKey = clean,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        SinkGloveboxStore.save(context, updated)
+        synchronized(lock) {
+            if (lastVector?.fingerprint == fingerprint) {
+                lastGlovebox = updated
+            }
+        }
+        SessionTimeline.state("WEBOS_KEY", "Persisted LG webOS client-key for fp=$fingerprint")
+        log(ProbeLevel.OK, "WEBOS_KEY", "Saved LG webOS pairing key (future launches skip the TV prompt)")
+    }
+
+    fun saveCustomCastAppId(appId: String): ConduitUiSnapshot {
+        val clean = appId.trim()
+        val vec = synchronized(lock) { lastVector } ?: return snapshot()
+        val existing = synchronized(lock) { lastGlovebox } ?: SinkGloveboxStore.load(context, vec.fingerprint)
+        val updated = existing.copy(
+            castCustomAppId = clean,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        SinkGloveboxStore.save(context, updated)
+        synchronized(lock) {
+            if (lastVector?.fingerprint == vec.fingerprint) {
+                lastGlovebox = updated
+                if (activeDeck.isNotEmpty()) {
+                    activeDeck = activeDeck.map { entry ->
+                        entry.copy(ir = CastPipelineIrCompiler.compileIr(entry.adapter, vec, updated, captureSourceMode))
+                    }
+                }
+            }
+        }
+        val msg = if (clean.isNotBlank()) "Custom Cast Web Receiver App ID set to $clean" else "Reset Cast Web Receiver App ID to default (DashCast)"
+        SessionTimeline.state("CAST_APP_ID", msg)
+        log(ProbeLevel.OK, "CAST_APP_ID", msg)
+        return snapshot()
     }
 
     private fun promoteSealed(

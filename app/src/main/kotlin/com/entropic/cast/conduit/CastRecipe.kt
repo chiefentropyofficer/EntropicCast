@@ -4,6 +4,11 @@ import com.entropic.cast.conduit.packs.AirPlayClassicPack
 import com.entropic.cast.conduit.packs.AirPlayDynamicPack
 import com.entropic.cast.conduit.packs.BrowserMsePack
 import com.entropic.cast.conduit.packs.DlnaFloorPack
+import com.entropic.cast.conduit.packs.GoogleCastV2Pack
+import com.entropic.cast.conduit.packs.HisenseVidaaPack
+import com.entropic.cast.conduit.packs.LgWebOsPack
+import com.entropic.cast.conduit.packs.RokuEcpPack
+import com.entropic.cast.conduit.packs.UniversalBrowserPack
 import com.entropic.cast.conduit.packs.UniversalLinkPack
 import com.entropic.cast.stream.AirPlayVideoProfile
 import com.entropic.cast.stream.MuxProfile
@@ -44,8 +49,13 @@ object CastRecipeRegistry {
         UniversalLinkPack,
         AirPlayClassicPack,
         AirPlayDynamicPack,
+        GoogleCastV2Pack,
         BrowserMsePack,
-        DlnaFloorPack
+        LgWebOsPack,
+        HisenseVidaaPack,
+        RokuEcpPack,
+        DlnaFloorPack,
+        UniversalBrowserPack
     )
 
     fun activePacksFor(vec: SinkVector): List<ReceiverPack> =
@@ -161,8 +171,17 @@ data class CompiledCastAdapter(
             laneKey() == "airplay" -> "airplay_classic"
             laneKey() == "airplay_dynamic" && packId == "PACK_AIRPLAY_DYN_AES_CTR" -> "airplay_dynamic_aes"
             laneKey() == "airplay_dynamic" -> "airplay_dynamic_clear"
+            laneKey() == "cast_direct" -> "cast_direct"
+            laneKey() == "cast_hls" -> "cast_hls"
+            laneKey() == "cast_ts" -> "cast_ts"
             laneKey() == "tizen_direct" -> "tizen_direct"
             laneKey() == "tizen_mse" -> "tizen_browser_mse"
+            laneKey() == "webos_direct" -> "webos_direct"
+            laneKey() == "webos_mse" -> "webos_mse"
+            laneKey() == "vidaa_direct" -> "vidaa_direct"
+            laneKey() == "roku_ecp" -> "roku_ecp"
+            laneKey() == "universal_direct" -> "universal_direct"
+            packId == "PACK_RTSP_RTP_H264" -> "dlna_rtsp_mirror"
             packId == "PACK_MPEGTS_LIVE_ENDLESS" -> "dlna_ts_live"
             packId == "PACK_MPEGTS_SIZED_1H" -> "dlna_ts_sized"
             packId == "PACK_HLS_FAST_1S" -> "dlna_hls_fast"
@@ -181,12 +200,21 @@ data class CompiledCastAdapter(
             }
             "airplay_dynamic_clear" -> "AirPlay Dynamic · Open Pairing (et=0)"
             "airplay_dynamic_aes" -> "AirPlay Dynamic · Open-Crypto (AES-CTR)"
-            "tizen_direct" -> "EntropicDirect Zero-Buffer Mirror"
+            "cast_direct" -> "Google Cast · EntropicDirect HD (Zero-Lag)"
+            "cast_hls" -> "Google Cast · Default Receiver HLS (CC1AD845)"
+            "cast_ts" -> "Google Cast · Default Receiver Live TS"
+            "tizen_direct" -> "EntropicDirect HD Mirror (Zero-Lag)"
             "tizen_browser_mse" -> "Tizen Browser Mirror (Low-Lat MSE)"
+            "webos_direct" -> "LG webOS · EntropicDirect HD (Zero-Lag)"
+            "webos_mse" -> "LG webOS · Browser MSE Mirror"
+            "vidaa_direct" -> "Hisense VIDAA · EntropicDirect HD (Zero-Lag)"
+            "roku_ecp" -> "Roku ECP · Live HLS Deeplink"
+            "dlna_rtsp_mirror" -> "DLNA Realtime RTSP Mirror (~200ms)"
             "dlna_ts_live" -> "DLNA Live MPEG-TS (Endless)"
             "dlna_ts_sized" -> "DLNA Sized MPEG-TS (Legacy 1h)"
             "dlna_hls_fast" -> "DLNA Live HLS (Fast 1s)"
             "dlna_hls_cushion" -> "DLNA Live HLS (Cushioned 2s)"
+            "universal_direct" -> "Universal Browser Mirror (QR / LAN URL)"
             else -> pack?.title ?: shortLabel()
         }
     }

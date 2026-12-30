@@ -29,12 +29,18 @@ object DirectFrameProtocol {
     const val MAGIC_ACK: Byte = 0x41   // 'A'
     const val TYPE_FULL_JPEG: Byte = 0x01
     const val TYPE_TILE_JPEG: Byte = 0x02
+    const val TYPE_FULL_WEBP: Byte = 0x03
+    const val TYPE_TILE_WEBP: Byte = 0x04
     const val HEADER_SIZE: Int = 12
     const val ACK_SIZE: Int = 4
 
     /** Default pixel budget (~700K active pixels -> ~568x1232 portrait or ~1112x624 landscape). */
     const val DEFAULT_MAX_PIXELS: Int = 700_000
     const val DEFAULT_MAX_DIM: Int = 1280
+
+    /** High-fidelity EntropicDirect v2 pixel budget (~1.28M active pixels -> crisp 768x1664 portrait / 1504x848 landscape). */
+    const val HIGH_RES_MAX_PIXELS: Int = 1_280_000
+    const val HIGH_RES_MAX_DIM: Int = 1920
 
     data class DirtyRect(
         val x: Int,
@@ -50,7 +56,7 @@ object DirectFrameProtocol {
     )
 
     /**
-     * Computes JPEG-MCU-aligned (multiple of 8) capture dimensions matching the phone's exact
+     * Computes JPEG/WebP MCU-aligned (multiple of 8) capture dimensions matching the phone's exact
      * aspect ratio with zero black pillarbox/letterbox waste.
      */
     fun computeCaptureSize(
@@ -69,6 +75,10 @@ object DirectFrameProtocol {
         val h = align8((ch * scale).roundToInt()).coerceIn(240, maxDim)
         return w to h
     }
+
+    /** Crisp HD capture sizing for EntropicDirect v2 (especially effective with WebP + Settle frame). */
+    fun computeHighResCaptureSize(contentW: Int, contentH: Int): Pair<Int, Int> =
+        computeCaptureSize(contentW, contentH, maxPixels = HIGH_RES_MAX_PIXELS, maxDim = HIGH_RES_MAX_DIM)
 
     private fun align8(v: Int): Int = ((v + 4) / 8) * 8
 
@@ -175,7 +185,7 @@ object DirectFrameProtocol {
      * Enforces an absolute ceiling of 1-2 in-flight frames so receiver lag cannot accumulate.
      */
     class PacingController(
-        initialQuality: Int = 76
+        initialQuality: Int = 82
     ) {
         private val sentAtMs = LongArray(256)
         private val sentIds = IntArray(256) { -1 }
@@ -231,11 +241,11 @@ object DirectFrameProtocol {
             }
             smoothedRttMs = smoothedRttMs * 0.72 + rtt * 0.28
             // Lock in-flight window to 1 whenever RTT rises so glass-to-glass stays snappy
-            maxInFlight = if (smoothedRttMs >= 65.0) 1 else 2
+            maxInFlight = if (smoothedRttMs >= 80.0) 1 else 2
             quality = when {
-                smoothedRttMs < 32.0 -> (quality + 2).coerceAtMost(MAX_QUALITY)
-                smoothedRttMs > 90.0 -> (quality - 5).coerceAtLeast(MIN_QUALITY)
-                smoothedRttMs > 62.0 -> (quality - 2).coerceAtLeast(MIN_QUALITY)
+                smoothedRttMs < 55.0 -> (quality + 2).coerceAtMost(MAX_QUALITY)
+                smoothedRttMs > 155.0 -> (quality - 4).coerceAtLeast(MIN_QUALITY)
+                smoothedRttMs > 105.0 -> (quality - 2).coerceAtLeast(MIN_QUALITY)
                 else -> quality
             }
             return rtt
@@ -250,8 +260,10 @@ object DirectFrameProtocol {
         }
 
         companion object {
-            const val MIN_QUALITY = 54
-            const val MAX_QUALITY = 84
+            const val MIN_QUALITY = 70
+            const val MAX_QUALITY = 92
+            const val SETTLE_QUALITY = 94
+            const val SETTLE_IDLE_MS = 140L
             const val ACK_WATCHDOG_MS = 450L
         }
     }

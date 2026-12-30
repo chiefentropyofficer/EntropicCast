@@ -1,0 +1,630 @@
+package com.entropic.cast.stream
+
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.Surface
+import com.entropic.cast.capture.ScreenCaptureHub
+import com.entropic.cast.conduit.CaptureSource
+import com.entropic.cast.conduit.VideoPlan
+import com.entropic.cast.log.SessionTimeline
+import com.entropic.cast.model.ProbeLevel
+import com.entropic.cast.model.ProbeLogEntry
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.InputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
+
+/**
+ * Pure-Kotlin real-time RTSP 1.0 + RFC 6184 RTP/H.264 + RFC 3550 RTCP Sender Report live server.
+ *
+ * Targets Android `stagefright/1.2` (`NuPlayer::RTSPSource`, e.g. JVC TV-KD2 / Skyworth / Cling DLNA
+ * renderers) as well as Kodi, VLC, and `ffplay`, completely bypassing `NuCachedSource2`'s 2-5 s
+ * HTTP prebuffer to deliver ~150-400 ms live H.264 mirroring over stock DLNA (`rtsp://<ip>:8554/live`).
+ *
+ * Supports BOTH UDP (`RTP/AVP;unicast;client_port=A-B`) and TCP Interleaved
+ * (`RTP/AVP/TCP;unicast;interleaved=0-1`) seamlessly per client.
+ */
+class RtspH264LiveServer(
+    private val drawPattern: (Canvas, Int, Int, Long, Paint) -> Unit,
+    private val onLog: (ProbeLogEntry) -> Unit
+) {
+    private class RtspClientSession(
+        val sessionId: String,
+        val connId: Int,
+        val socket: Socket,
+        val tcpOut: BufferedOutputStream,
+        val remoteAddr: InetAddress,
+        val ssrc: Int
+    ) {
+        val writeLock = Any()
+        @Volatile var isTcpInterleaved: Boolean = false
+        @Volatile var rtpChannel: Int = 0
+        @Volatile var rtcpChannel: Int = 1
+        @Volatile var clientRtpPort: Int = 0
+        @Volatile var clientRtcpPort: Int = 0
+        @Volatile var udpRtpSocket: DatagramSocket? = null
+        @Volatile var udpRtcpSocket: DatagramSocket? = null
+        @Volatile var playing: Boolean = false
+        @Volatile var waitingFirstIdr: Boolean = true
+        @Volatile var seq: Int = Random.nextInt(1000, 30000)
+        @Volatile var baseRtpTs: Long = Random.nextInt(10000, 900000).toLong()
+        @Volatile var lastRtpTs: Long = baseRtpTs
+        @Volatile var sentPackets: Long = 0L
+        @Volatile var sentOctets: Long = 0L
+        @Volatile var lastSrMs: Long = 0L
+
+        fun closeQuietly() {
+            playing = false
+            runCatching { udpRtpSocket?.close() }
+            runCatching { udpRtcpSocket?.close() }
+            runCatching { socket.close() }
+        }
+    }
+
+    private val lifecycleLock = Any()
+    private val running = AtomicBoolean(false)
+    private val gen = AtomicLong(0L)
+    private val clientConnectCounter = AtomicInteger(0)
+    private val clientPlayCounter = AtomicInteger(0)
+    private val clients = CopyOnWriteArrayList<RtspClientSession>()
+
+    @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var encoderThread: Thread? = null
+    @Volatile private var acceptThread: Thread? = null
+    @Volatile private var activeCodec: MediaCodec? = null
+    @Volatile private var cachedSps: ByteArray? = null
+    @Volatile private var cachedPps: ByteArray? = null
+    @Volatile private var csdLatch: CountDownLatch = CountDownLatch(1)
+    @Volatile private var activeWidth: Int = 1280
+    @Volatile private var activeHeight: Int = 720
+    @Volatile private var activeFps: Int = 30
+    @Volatile private var advertisedIp: String = ""
+    @Volatile var boundPort: Int = 8554
+        private set
+
+    fun isRunning(): Boolean = running.get()
+    fun clientConnectCount(): Int = clientConnectCounter.get()
+    fun clientPlayCount(): Int = clientPlayCounter.get()
+
+    /** Starts the RTSP listener and hardware H.264 encoder, returning the live `rtsp://` URL or null on bind failure. */
+    fun start(
+        serverIp: String,
+        preferredPort: Int = 8554,
+        videoPlan: VideoPlan? = null,
+        captureHub: ScreenCaptureHub? = null
+    ): String? {
+        stop()
+        val myGen = gen.incrementAndGet()
+        val ss = runCatching {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(preferredPort))
+            }
+        }.getOrElse {
+            runCatching {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(0))
+                }
+            }.getOrNull()
+        } ?: return null
+
+        synchronized(lifecycleLock) {
+            serverSocket = ss
+            boundPort = ss.localPort
+            advertisedIp = serverIp
+            cachedSps = null
+            cachedPps = null
+            csdLatch = CountDownLatch(1)
+            clientConnectCounter.set(0)
+            clientPlayCounter.set(0)
+            activeWidth = (videoPlan?.width ?: 1280).coerceIn(640, 1920)
+            activeHeight = (videoPlan?.height ?: 720).coerceIn(360, 1080)
+            activeFps = (videoPlan?.fps ?: 30).coerceIn(15, 60)
+            running.set(true)
+        }
+
+        val url = "rtsp://$serverIp:$boundPort/live"
+        SessionTimeline.state("RTSP_SRV", "Listening on $url (${activeWidth}x${activeHeight}@${activeFps})", 0)
+        log(ProbeLevel.OK, "RTSP_SRV", "Real-time RTSP/RTP H.264 server listening on $url")
+
+        encoderThread = Thread({
+            runEncoderLoop(myGen, videoPlan, captureHub)
+        }, "rtsp-h264-enc").apply { isDaemon = true; start() }
+
+        acceptThread = Thread({
+            try {
+                while (running.get() && gen.get() == myGen) {
+                    val sock = runCatching { ss.accept() }.getOrNull() ?: break
+                    Thread({ handleRtspClient(sock, myGen) }, "rtsp-cli-${sock.port}").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            } finally {
+                runCatching { ss.close() }
+            }
+        }, "rtsp-accept").apply { isDaemon = true; start() }
+
+        return url
+    }
+
+    fun stop() {
+        val wasRunning: Boolean
+        val ss: ServerSocket?
+        synchronized(lifecycleLock) {
+            gen.incrementAndGet()
+            wasRunning = running.getAndSet(false)
+            ss = serverSocket
+            serverSocket = null
+        }
+        runCatching { ss?.close() }
+        for (c in clients) c.closeQuietly()
+        clients.clear()
+        csdLatch.countDown()
+        if (wasRunning) {
+            SessionTimeline.state("RTSP_SRV", "Stopped RTSP/RTP H.264 server", 0)
+            log(ProbeLevel.INFO, "RTSP_SRV", "RTSP/RTP server stopped")
+        }
+    }
+
+    private fun requestSyncFrame() {
+        val enc = activeCodec ?: return
+        runCatching {
+            val b = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
+            enc.setParameters(b)
+        }
+    }
+
+    private fun runEncoderLoop(myGen: Long, videoPlan: VideoPlan?, captureHub: ScreenCaptureHub?) {
+        val connId = SessionTimeline.nextConnId()
+        val width = activeWidth
+        val height = activeHeight
+        val fps = activeFps
+        val bitrate = (videoPlan?.bitrateBps ?: 5_000_000).coerceIn(1_500_000, 8_000_000)
+        val wantScreen = (videoPlan == null || videoPlan.captureSource == CaptureSource.LIVE_SCREEN) &&
+            captureHub?.isActive() == true
+
+        var codec: MediaCodec? = null
+        var inputSurface: Surface? = null
+        var attachedToHub = false
+        val revoked = AtomicBoolean(false)
+
+        try {
+            fun buildFormat(extras: Boolean): MediaFormat =
+                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                    setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                    if (extras) {
+                        setInteger(MediaFormat.KEY_LATENCY, 1)
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        // Baseline/Main L3.1-L4.1 maximizes Android stagefright RTSP decoder compatibility
+                        val prof = videoPlan?.avcProfile ?: MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+                        val lvl = if (width > 1280 || height > 720) {
+                            MediaCodecInfo.CodecProfileLevel.AVCLevel41
+                        } else {
+                            MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                        }
+                        setInteger(MediaFormat.KEY_PROFILE, prof)
+                        setInteger(MediaFormat.KEY_LEVEL, lvl)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, 26)
+                            setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, 28)
+                        }
+                    } else {
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    }
+                    if (wantScreen) {
+                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                        setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+                    }
+                }
+
+            var enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec = enc
+            try {
+                enc.configure(buildFormat(extras = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (_: Throwable) {
+                runCatching { enc.release() }
+                enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                codec = enc
+                enc.configure(buildFormat(extras = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
+            val surf = enc.createInputSurface()
+            inputSurface = surf
+            enc.start()
+            activeCodec = enc
+
+            val useRealScreen = if (wantScreen && captureHub != null) {
+                val ok = captureHub.attachOutputSurface(
+                    targetSurface = surf,
+                    width = width,
+                    height = height,
+                    fps = fps,
+                    steadyPacing = true,
+                    connId = connId
+                ) { revoked.set(true) }
+                attachedToHub = ok
+                ok
+            } else false
+
+            val info = MediaCodec.BufferInfo()
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            val t0 = SystemClock.elapsedRealtime()
+            var patternSeq = 0L
+            var firstPtsUs = -1L
+            var lastStatMs = t0
+            var framesSinceStat = 0
+
+            while (running.get() && gen.get() == myGen && !revoked.get()) {
+                if (!useRealScreen) {
+                    val due = t0 + (1000L * patternSeq) / fps
+                    val wait = due - SystemClock.elapsedRealtime()
+                    if (wait > 0) runCatching { Thread.sleep(wait) }
+                    if (!running.get() || gen.get() != myGen) break
+                    patternSeq++
+                    val canvas = surf.lockHardwareCanvas()
+                    drawPattern(canvas, width, height, patternSeq, paint)
+                    surf.unlockCanvasAndPost(canvas)
+                }
+
+                val outIdx = enc.dequeueOutputBuffer(info, 20_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val fmt = enc.outputFormat
+                        SessionTimeline.state("RTSP_ENC_FMT", "$fmt", connId)
+                        AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-0")?.let { cachedSps = it }
+                        AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-1")?.let { cachedPps = it }
+                        if (cachedSps != null && cachedPps != null) csdLatch.countDown()
+                    }
+                    outIdx >= 0 -> {
+                        val buf = enc.getOutputBuffer(outIdx)
+                        if (buf != null && info.size > 0) {
+                            val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                            buf.position(info.offset)
+                            buf.limit(info.offset + info.size)
+                            val raw = ByteArray(info.size)
+                            buf.get(raw)
+                            val nalus = RtpH264Packetizer.extractAnnexBNalus(raw)
+                            for (n in nalus) {
+                                if (n.isEmpty()) continue
+                                when (n[0].toInt() and 0x1F) {
+                                    7 -> cachedSps = n
+                                    8 -> cachedPps = n
+                                }
+                            }
+                            if (cachedSps != null && cachedPps != null) csdLatch.countDown()
+
+                            if (!isConfig && nalus.isNotEmpty() && clients.isNotEmpty()) {
+                                if (firstPtsUs < 0L) firstPtsUs = info.presentationTimeUs
+                                val relUs = (info.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
+                                val relTs90k = (relUs * 90L) / 1000L
+                                dispatchAccessUnit(nalus, isKey, relTs90k)
+                                framesSinceStat++
+                            }
+                        }
+                        enc.releaseOutputBuffer(outIdx, false)
+                    }
+                }
+
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastStatMs >= 2_000L) {
+                    val activeCli = clients.count { it.playing }
+                    if (activeCli > 0) {
+                        val first = clients.firstOrNull { it.playing }
+                        SessionTimeline.tx(
+                            "RTP_STAT",
+                            "clients=$activeCli fps=${"%.1f".format(Locale.US, framesSinceStat * 1000.0 / (now - lastStatMs))} " +
+                                "mode=${if (first?.isTcpInterleaved == true) "TCP" else "UDP"} pkts=${first?.sentPackets ?: 0} bytes=${first?.sentOctets ?: 0}",
+                            connId
+                        )
+                    }
+                    framesSinceStat = 0
+                    lastStatMs = now
+                }
+            }
+        } catch (t: Throwable) {
+            if (running.get() && gen.get() == myGen) {
+                SessionTimeline.err("RTSP_ENC", "RTSP encoder error", t, connId)
+            }
+        } finally {
+            activeCodec = null
+            if (attachedToHub) {
+                runCatching { captureHub?.detachOutputSurface(inputSurface, connId) }
+            }
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { inputSurface?.release() }
+            csdLatch.countDown()
+        }
+    }
+
+    private fun dispatchAccessUnit(nalus: List<ByteArray>, isKey: Boolean, relTs90k: Long) {
+        val nowMs = SystemClock.elapsedRealtime()
+        val nowEpochMs = System.currentTimeMillis()
+        for (cli in clients) {
+            if (!cli.playing) continue
+            if (cli.waitingFirstIdr && !isKey) continue
+            val firstIdrNow = cli.waitingFirstIdr && isKey
+            if (firstIdrNow) cli.waitingFirstIdr = false
+
+            val rtpTs = (cli.baseRtpTs + relTs90k) and 0xFFFFFFFFL
+            val (packets, nextSeq) = RtpH264Packetizer.packetizeAccessUnit(
+                nalus = nalus,
+                sps = cachedSps,
+                pps = cachedPps,
+                isKeyframe = isKey,
+                rtpTimestamp90k = rtpTs,
+                ssrc = cli.ssrc,
+                seqStart = cli.seq
+            )
+            cli.seq = nextSeq
+            cli.lastRtpTs = rtpTs
+
+            try {
+                if (cli.isTcpInterleaved) {
+                    synchronized(cli.writeLock) {
+                        for (pkt in packets) {
+                            cli.tcpOut.write(RtpH264Packetizer.frameInterleaved(cli.rtpChannel, pkt))
+                            cli.sentPackets++
+                            cli.sentOctets += (pkt.size - 12).coerceAtLeast(0)
+                        }
+                        if (firstIdrNow || nowMs - cli.lastSrMs >= 1_000L) {
+                            val (ntpS, ntpF) = RtpH264Packetizer.unixMsToNtp(nowEpochMs)
+                            val sr = RtpH264Packetizer.buildRtcpSenderReport(
+                                cli.ssrc, ntpS, ntpF, rtpTs, cli.sentPackets, cli.sentOctets
+                            )
+                            cli.tcpOut.write(RtpH264Packetizer.frameInterleaved(cli.rtcpChannel, sr))
+                            cli.lastSrMs = nowMs
+                        }
+                        cli.tcpOut.flush()
+                    }
+                } else {
+                    val rtpSock = cli.udpRtpSocket ?: continue
+                    val dstPort = cli.clientRtpPort
+                    for (pkt in packets) {
+                        rtpSock.send(DatagramPacket(pkt, pkt.size, cli.remoteAddr, dstPort))
+                        cli.sentPackets++
+                        cli.sentOctets += (pkt.size - 12).coerceAtLeast(0)
+                    }
+                    if (firstIdrNow || nowMs - cli.lastSrMs >= 1_000L) {
+                        val rtcpSock = cli.udpRtcpSocket
+                        if (rtcpSock != null && cli.clientRtcpPort > 0) {
+                            val (ntpS, ntpF) = RtpH264Packetizer.unixMsToNtp(nowEpochMs)
+                            val sr = RtpH264Packetizer.buildRtcpSenderReport(
+                                cli.ssrc, ntpS, ntpF, rtpTs, cli.sentPackets, cli.sentOctets
+                            )
+                            rtcpSock.send(DatagramPacket(sr, sr.size, cli.remoteAddr, cli.clientRtcpPort))
+                            cli.lastSrMs = nowMs
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                SessionTimeline.state("RTSP_TX", "Client TX closed (${cli.remoteAddr.hostAddress}): ${t.message}", cli.connId)
+                cli.closeQuietly()
+                clients.remove(cli)
+            }
+        }
+    }
+
+    private fun handleRtspClient(sock: Socket, myGen: Long) {
+        val connId = SessionTimeline.nextConnId()
+        val remoteIp = sock.inetAddress?.hostAddress ?: "unknown"
+        clientConnectCounter.incrementAndGet()
+        SessionTimeline.state("RTSP_CONN", "OPEN remote=$remoteIp:${sock.port}", connId)
+        log(ProbeLevel.OK, "RTSP_SRV", "RTSP client connected from $remoteIp:${sock.port}")
+
+        val sessionId = "%08X".format(Locale.US, Random.nextInt())
+        val ssrc = Random.nextInt()
+        val tcpOut = BufferedOutputStream(sock.getOutputStream(), 32 * 1024)
+        val cli = RtspClientSession(sessionId, connId, sock, tcpOut, sock.inetAddress, ssrc)
+
+        try {
+            sock.tcpNoDelay = true
+            sock.soTimeout = 30_000
+            val input = BufferedInputStream(sock.getInputStream(), 8192)
+            while (running.get() && gen.get() == myGen && !sock.isClosed) {
+                // Handle client-sent interleaved RTCP Receiver Reports ('$' framing) if TCP interleaved
+                input.mark(1)
+                val firstByte = input.read()
+                if (firstByte < 0) break
+                if (firstByte == '$'.code) {
+                    val ch = input.read()
+                    val hi = input.read()
+                    val lo = input.read()
+                    if (ch < 0 || hi < 0 || lo < 0) break
+                    val skipLen = (hi shl 8) or lo
+                    var skipped = 0
+                    while (skipped < skipLen) {
+                        val n = input.skip((skipLen - skipped).toLong()).toInt()
+                        if (n <= 0) {
+                            if (input.read() < 0) break
+                            skipped++
+                        } else skipped += n
+                    }
+                    continue
+                }
+                input.reset()
+
+                val reqLine = readAsciiLine(input) ?: break
+                if (reqLine.isBlank()) continue
+                val parts = reqLine.trim().split(WHITESPACE_RX)
+                val method = parts.getOrNull(0)?.uppercase(Locale.US).orEmpty()
+                val reqUrl = parts.getOrNull(1).orEmpty()
+                val headers = LinkedHashMap<String, String>()
+                while (true) {
+                    val line = readAsciiLine(input) ?: break
+                    if (line.isEmpty()) break
+                    val idx = line.indexOf(':')
+                    if (idx > 0) {
+                        headers[line.substring(0, idx).trim().lowercase(Locale.US)] = line.substring(idx + 1).trim()
+                    }
+                }
+                val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
+                if (contentLen in 1..65536) {
+                    val body = ByteArray(contentLen)
+                    var read = 0
+                    while (read < contentLen) {
+                        val n = input.read(body, read, contentLen - read)
+                        if (n < 0) break
+                        read += n
+                    }
+                }
+
+                val cseq = headers["cseq"] ?: "1"
+                SessionTimeline.rx("RTSP_REQ", "$method $reqUrl CSeq=$cseq transport=${headers["transport"].orEmpty()}", connId)
+
+                when (method) {
+                    "OPTIONS" -> {
+                        sendRtspReply(
+                            cli,
+                            "RTSP/1.0 200 OK\r\nCSeq: $cseq\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, GET_PARAMETER, TEARDOWN\r\n\r\n"
+                        )
+                    }
+                    "DESCRIBE" -> {
+                        runCatching { csdLatch.await(1_800L, TimeUnit.MILLISECONDS) }
+                        val sps = cachedSps ?: DEFAULT_FALLBACK_SPS
+                        val pps = cachedPps ?: DEFAULT_FALLBACK_PPS
+                        val sdp = RtpH264Packetizer.buildSdp(advertisedIp, sps, pps, activeWidth, activeHeight, activeFps)
+                        val base = "rtsp://$advertisedIp:$boundPort/live/"
+                        val sdpBytes = sdp.toByteArray(Charsets.UTF_8)
+                        val reply = "RTSP/1.0 200 OK\r\n" +
+                            "CSeq: $cseq\r\n" +
+                            "Content-Base: $base\r\n" +
+                            "Content-Type: application/sdp\r\n" +
+                            "Content-Length: ${sdpBytes.size}\r\n\r\n" +
+                            sdp
+                        sendRtspReply(cli, reply)
+                        SessionTimeline.tx("RTSP_SDP", "Sent SDP (${sdpBytes.size}B, realCsd=${cachedSps != null})", connId)
+                    }
+                    "SETUP" -> {
+                        val tr = RtpH264Packetizer.parseRtspTransport(headers["transport"].orEmpty())
+                        val ssrcHex = "%08X".format(Locale.US, cli.ssrc)
+                        val transportReply = if (tr.isTcpInterleaved) {
+                            cli.isTcpInterleaved = true
+                            cli.rtpChannel = tr.interleavedRtpChannel
+                            cli.rtcpChannel = tr.interleavedRtcpChannel
+                            "RTP/AVP/TCP;unicast;interleaved=${cli.rtpChannel}-${cli.rtcpChannel};ssrc=$ssrcHex"
+                        } else {
+                            cli.isTcpInterleaved = false
+                            cli.clientRtpPort = tr.clientRtpPort
+                            cli.clientRtcpPort = tr.clientRtcpPort
+                            val rtpSock = DatagramSocket()
+                            val rtcpSock = DatagramSocket()
+                            cli.udpRtpSocket = rtpSock
+                            cli.udpRtcpSocket = rtcpSock
+                            "RTP/AVP;unicast;client_port=${tr.clientRtpPort}-${tr.clientRtcpPort};server_port=${rtpSock.localPort}-${rtcpSock.localPort};ssrc=$ssrcHex"
+                        }
+                        if (cli !in clients) clients += cli
+                        val reply = "RTSP/1.0 200 OK\r\n" +
+                            "CSeq: $cseq\r\n" +
+                            "Transport: $transportReply\r\n" +
+                            "Session: ${cli.sessionId};timeout=60\r\n\r\n"
+                        sendRtspReply(cli, reply)
+                        SessionTimeline.tx("RTSP_SETUP", transportReply, connId)
+                    }
+                    "PLAY" -> {
+                        val startSeq = cli.seq
+                        val startTs = cli.baseRtpTs
+                        val trackUrl = "rtsp://$advertisedIp:$boundPort/live/trackID=0"
+                        val reply = "RTSP/1.0 200 OK\r\n" +
+                            "CSeq: $cseq\r\n" +
+                            "Session: ${cli.sessionId}\r\n" +
+                            "Range: npt=0.000-\r\n" +
+                            "RTP-Info: url=$trackUrl;seq=$startSeq;rtptime=$startTs\r\n\r\n"
+                        sendRtspReply(cli, reply)
+                        cli.waitingFirstIdr = true
+                        cli.playing = true
+                        clientPlayCounter.incrementAndGet()
+                        requestSyncFrame()
+                        SessionTimeline.state(
+                            "RTSP_PLAY",
+                            "Streaming ${if (cli.isTcpInterleaved) "TCP" else "UDP"} RTP/H.264 to $remoteIp (seq=$startSeq rtptime=$startTs)",
+                            connId
+                        )
+                        log(
+                            ProbeLevel.OK,
+                            "RTSP_SRV",
+                            "Receiver PLAYING real-time RTSP/H.264 (${if (cli.isTcpInterleaved) "TCP interleaved" else "UDP :${cli.clientRtpPort}"})"
+                        )
+                    }
+                    "GET_PARAMETER" -> {
+                        sendRtspReply(cli, "RTSP/1.0 200 OK\r\nCSeq: $cseq\r\nSession: ${cli.sessionId}\r\n\r\n")
+                    }
+                    "TEARDOWN" -> {
+                        cli.playing = false
+                        sendRtspReply(cli, "RTSP/1.0 200 OK\r\nCSeq: $cseq\r\nSession: ${cli.sessionId}\r\n\r\n")
+                        break
+                    }
+                    else -> {
+                        sendRtspReply(cli, "RTSP/1.0 501 Not Implemented\r\nCSeq: $cseq\r\n\r\n")
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            if (running.get() && gen.get() == myGen) {
+                SessionTimeline.state("RTSP_CONN", "Client closed ($remoteIp): ${t.message}", connId)
+            }
+        } finally {
+            clients.remove(cli)
+            cli.closeQuietly()
+            SessionTimeline.state("RTSP_CONN", "CLOSE remote=$remoteIp", connId)
+        }
+    }
+
+    private fun sendRtspReply(cli: RtspClientSession, text: String) {
+        synchronized(cli.writeLock) {
+            cli.tcpOut.write(text.toByteArray(Charsets.US_ASCII))
+            cli.tcpOut.flush()
+        }
+    }
+
+    private fun readAsciiLine(input: InputStream): String? {
+        val sb = StringBuilder(128)
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) {
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') sb.setLength(sb.length - 1)
+                return sb.toString()
+            }
+            if (sb.length < 4096) sb.append(b.toChar())
+        }
+    }
+
+    private fun log(level: ProbeLevel, tag: String, msg: String) {
+        onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, msg))
+    }
+
+    companion object {
+        private val WHITESPACE_RX = Regex("\\s+")
+        // Minimal Main L3.1 720p fallback SPS/PPS only if hardware encoder did not emit CSD within 1.8s
+        private val DEFAULT_FALLBACK_SPS = byteArrayOf(0x67, 0x4D, 0x40, 0x1F, 0x96.toByte(), 0x54, 0x02, 0x80.toByte(), 0x2D, 0xD8.toByte(), 0x08, 0x80.toByte(), 0x00, 0x00, 0x03, 0x00, 0x80.toByte(), 0x00, 0x00, 0x1E, 0x07, 0x8C.toByte(), 0x18, 0xCB.toByte())
+        private val DEFAULT_FALLBACK_PPS = byteArrayOf(0x68, 0xEE.toByte(), 0x3C, 0x80.toByte())
+    }
+}

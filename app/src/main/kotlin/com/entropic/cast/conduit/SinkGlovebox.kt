@@ -30,6 +30,8 @@ data class SinkGlovebox(
     val videoForceBaseline: Boolean = false,
     val videoBitrateCapBps: Int = 0,
     val tizenAuthToken: String = "",
+    val webOsClientKey: String = "",
+    val castCustomAppId: String = "",
     val healPassCount: Int = 0,
     val lastHealSummary: String = "",
     val lastCooldownAtMs: Long = 0L,
@@ -49,6 +51,8 @@ data class SinkGlovebox(
         if (videoForceBaseline) append(" forceBaseline")
         if (videoBitrateCapBps > 0) append(" capBps=${videoBitrateCapBps / 1000}k")
         if (tizenAuthToken.isNotBlank()) append(" tizenPaired")
+        if (webOsClientKey.isNotBlank()) append(" webOsPaired")
+        if (castCustomAppId.isNotBlank()) append(" castApp=$castCustomAppId")
         if (healPassCount > 0) append(" heals=$healPassCount")
     }
 
@@ -75,6 +79,8 @@ data class SinkGlovebox(
         put("video_force_baseline", videoForceBaseline)
         put("video_bitrate_cap_bps", videoBitrateCapBps)
         put("tizen_auth_token", tizenAuthToken)
+        put("webos_client_key", webOsClientKey)
+        put("cast_custom_app_id", castCustomAppId)
         put("heal_pass_count", healPassCount)
         put("last_heal_summary", lastHealSummary)
         put("last_cooldown_at_ms", lastCooldownAtMs)
@@ -88,13 +94,15 @@ data class SinkGlovebox(
         fun fromJson(o: JSONObject, fallbackFp: String): SinkGlovebox {
             val fp = o.optString("fingerprint", fallbackFp).ifBlank { fallbackFp }
             if (o.optInt("schema_version", 1) < CURRENT_SCHEMA_VERSION) {
-                // Reset stale pre-Batch-1.6 self-heal bitrate/baseline overrides while preserving discovered URLs & Tizen token
+                // Reset stale pre-Batch-1.6 self-heal bitrate/baseline overrides while preserving discovered URLs & pairing keys
                 return SinkGlovebox(
                     fingerprint = fp,
                     avTransportControlUrl = o.optString("av_transport_control_url", ""),
                     connectionManagerControlUrl = o.optString("conn_mgr_control_url", ""),
                     avTransportEventSubUrl = o.optString("av_transport_event_url", ""),
                     tizenAuthToken = o.optString("tizen_auth_token", ""),
+                    webOsClientKey = o.optString("webos_client_key", ""),
+                    castCustomAppId = o.optString("cast_custom_app_id", ""),
                     updatedAtMs = System.currentTimeMillis()
                 )
             }
@@ -120,6 +128,8 @@ data class SinkGlovebox(
                 videoForceBaseline = o.optBoolean("video_force_baseline", false),
                 videoBitrateCapBps = o.optInt("video_bitrate_cap_bps", 0),
                 tizenAuthToken = o.optString("tizen_auth_token", ""),
+                webOsClientKey = o.optString("webos_client_key", ""),
+                castCustomAppId = o.optString("cast_custom_app_id", ""),
                 healPassCount = o.optInt("heal_pass_count", 0),
                 lastHealSummary = o.optString("last_heal_summary", ""),
                 lastCooldownAtMs = o.optLong("last_cooldown_at_ms", 0L),

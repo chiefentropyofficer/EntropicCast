@@ -106,6 +106,8 @@ class LanReceiverScanner(
                                 entry.services += "webOS"
                             dev.st.contains("samsung.com", true) ->
                                 entry.services += "Tizen"
+                            dev.server.contains("VIDAA", true) || dev.st.contains("hisense", true) ->
+                                entry.services += "VIDAA"
                             entry.services.isEmpty() ->
                                 entry.services += "UPnP"
                         }

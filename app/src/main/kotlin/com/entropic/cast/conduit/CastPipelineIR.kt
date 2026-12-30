@@ -10,9 +10,28 @@ enum class RangePolicy { REJECT_NONZERO_416, IGNORE_RETURN_200_LIVE }
 
 enum class DidlMode { WITH_PN_SIZED, LIVE_NO_PN, EMPTY_METADATA }
 
-enum class TalkProtocol { AIRPLAY_CLASSIC, AIRPLAY_DYNAMIC, UPNP_AVTRANSPORT, TIZEN_BROWSER_MSE }
+enum class TalkProtocol {
+    AIRPLAY_CLASSIC,
+    AIRPLAY_DYNAMIC,
+    UPNP_AVTRANSPORT,
+    TIZEN_BROWSER_MSE,
+    GOOGLE_CAST_V2,
+    LG_WEBOS_SSAP,
+    HISENSE_VIDAA_MQTT,
+    ROKU_ECP,
+    UNIVERSAL_BROWSER_QR
+}
 
-enum class PackContainer { AIRPLAY_128_AVCC, MPEG_TS_SIZED_1H, MPEG_TS_LIVE_ENDLESS, HLS_LIVE, FMP4_WS_MSE, DIRECT_FRAME_WS }
+enum class PackContainer {
+    AIRPLAY_128_AVCC,
+    MPEG_TS_SIZED_1H,
+    MPEG_TS_LIVE_ENDLESS,
+    HLS_LIVE,
+    FMP4_WS_MSE,
+    DIRECT_FRAME_WS,
+    RTSP_RTP_H264,
+    MJPEG_LIVE
+}
 
 data class LinkPlan(
     val recipeId: String,
@@ -42,7 +61,12 @@ data class TalkPlan(
     val tizenTokenAuth: Boolean = false,
     val tizenAuthToken: String = "",
     val airPlayPreferHap: Boolean = false,
-    val airPlayEncryptVideo: Boolean = false
+    val airPlayEncryptVideo: Boolean = false,
+    val webOsClientKey: String = "",
+    val webOsPreferTls: Boolean = true,
+    val castAppId: String = "",
+    val rokuChannelId: String = "",
+    val rtspServerPort: Int = 8554
 )
 
 data class VideoPlan(
@@ -113,6 +137,11 @@ data class CastPipelineIR(
             TalkProtocol.AIRPLAY_CLASSIC -> "rtsp=${talk.rtspPort}->${talk.mirrorPort}"
             TalkProtocol.AIRPLAY_DYNAMIC -> "dynRtsp=${talk.rtspPort}->dataPort hap=${talk.airPlayPreferHap} encVid=${talk.airPlayEncryptVideo}"
             TalkProtocol.TIZEN_BROWSER_MSE -> "tizenWs=${if (talk.tizenTokenAuth) "8002/TLS" else "8001/WS"} path=${pack.streamPath} paired=${talk.tizenAuthToken.isNotBlank()}"
+            TalkProtocol.GOOGLE_CAST_V2 -> "castV2=:8009 app=${talk.castAppId} path=${pack.streamPath}"
+            TalkProtocol.LG_WEBOS_SSAP -> "webosSsap=${if (talk.webOsPreferTls) "3001/TLS" else "3000/WS"} path=${pack.streamPath} paired=${talk.webOsClientKey.isNotBlank()}"
+            TalkProtocol.HISENSE_VIDAA_MQTT -> "vidaaMqtt=:36669 path=${pack.streamPath}"
+            TalkProtocol.ROKU_ECP -> "rokuEcp=:8060 ch=${talk.rokuChannelId} path=${pack.streamPath}"
+            TalkProtocol.UNIVERSAL_BROWSER_QR -> "qrUrl=http://:${send.httpPort}${pack.streamPath}"
             TalkProtocol.UPNP_AVTRANSPORT -> "stopFirst=${talk.stopBeforeSetUri} url=${talk.avTransportControlUrl.ifBlank { ":60099" }}"
         }
         val profLabel = when (video.avcProfile) {
@@ -183,10 +212,27 @@ object CastPipelineIrCompiler {
         val isTizenDirect = lane == "tizen_direct"
         val isTizenMse = lane == "tizen_mse"
         val isTizenBrowser = isTizenDirect || isTizenMse
+        val isCastDirect = lane == "cast_direct"
+        val isCastHls = lane == "cast_hls"
+        val isCastTs = lane == "cast_ts"
+        val isCastV2 = isCastDirect || isCastHls || isCastTs || lane == "cast_media"
+        val isWebOsDirect = lane == "webos_direct"
+        val isWebOsMse = lane == "webos_mse"
+        val isWebOs = isWebOsDirect || isWebOsMse
+        val isVidaaDirect = lane == "vidaa_direct"
+        val isRokuEcp = lane == "roku_ecp"
+        val isUniversalDirect = lane == "universal_direct"
+        val isRtspPack = packR?.id == "PACK_RTSP_RTP_H264"
+
         val talkProtocol = when {
             isAirPlayClassic -> TalkProtocol.AIRPLAY_CLASSIC
             isAirPlayDynamic -> TalkProtocol.AIRPLAY_DYNAMIC
             isTizenBrowser -> TalkProtocol.TIZEN_BROWSER_MSE
+            isCastV2 -> TalkProtocol.GOOGLE_CAST_V2
+            isWebOs -> TalkProtocol.LG_WEBOS_SSAP
+            isVidaaDirect -> TalkProtocol.HISENSE_VIDAA_MQTT
+            isRokuEcp -> TalkProtocol.ROKU_ECP
+            isUniversalDirect -> TalkProtocol.UNIVERSAL_BROWSER_QR
             else -> TalkProtocol.UPNP_AVTRANSPORT
         }
         val resolvedAvt = glovebox.avTransportControlUrl.ifBlank {
@@ -201,6 +247,13 @@ object CastPipelineIrCompiler {
             else -> 300L
         }
         val useTizenTls = vec.tizenTokenAuth || (8002 in vec.openPorts)
+        val useWebOsTls = (3001 in vec.openPorts) || (3000 !in vec.openPorts)
+        val resolvedCastAppId = when {
+            isCastDirect -> glovebox.castCustomAppId.trim().ifBlank { talkR?.params?.get("castAppId").orEmpty() }
+            isCastV2 -> talkR?.params?.get("castAppId").orEmpty()
+            else -> ""
+        }
+        val resolvedRokuCh = talkR?.params?.get("rokuChannel").orEmpty()
         val preferHap = talkR?.params?.get("preferHap") == "true" || trustR?.params?.get("preferHap") == "true"
         val encryptVid = packR?.params?.get("encryptVideo") == "true"
         val talkPlan = TalkPlan(
@@ -218,7 +271,12 @@ object CastPipelineIrCompiler {
             tizenTokenAuth = useTizenTls,
             tizenAuthToken = glovebox.tizenAuthToken,
             airPlayPreferHap = preferHap,
-            airPlayEncryptVideo = encryptVid
+            airPlayEncryptVideo = encryptVid,
+            webOsClientKey = glovebox.webOsClientKey,
+            webOsPreferTls = useWebOsTls,
+            castAppId = resolvedCastAppId,
+            rokuChannelId = resolvedRokuCh,
+            rtspServerPort = 8554
         )
 
         val baseProfile = videoR?.videoProfile ?: run {
@@ -226,7 +284,7 @@ object CastPipelineIrCompiler {
             val h = videoR?.params?.get("height")?.toIntOrNull() ?: 720
             val fps = videoR?.params?.get("fps")?.toIntOrNull() ?: 30
             val bps = videoR?.params?.get("bitrateBps")?.toIntOrNull() ?: 5_000_000
-            val iSec = videoR?.params?.get("iFrameSec")?.toIntOrNull() ?: 2
+            val iSec = videoR?.params?.get("iFrameSec")?.toIntOrNull() ?: 1
             val cbr = videoR?.params?.get("bitrateMode") == "cbr"
             val profStr = videoR?.params?.get("profile").orEmpty()
             val prof = when (profStr) {
@@ -249,7 +307,7 @@ object CastPipelineIrCompiler {
                 bitrateBps = bps,
                 iFrameIntervalSec = iSec,
                 bitrateMode = if (cbr) MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR else MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                repeatPreviousFrameAfterUs = if (isAirPlay) 100_000L else 250_000L,
+                repeatPreviousFrameAfterUs = if (isAirPlay || isRtspPack) 100_000L else 250_000L,
                 avcProfile = prof,
                 avcLevel = lvl
             )
@@ -288,9 +346,10 @@ object CastPipelineIrCompiler {
 
         val container = when {
             isAirPlay -> PackContainer.AIRPLAY_128_AVCC
-            isTizenDirect -> PackContainer.DIRECT_FRAME_WS
-            isTizenMse -> PackContainer.FMP4_WS_MSE
-            packR?.muxProfile?.modeKey == MuxProfile.MPEG_TS_LIVE.modeKey -> PackContainer.MPEG_TS_LIVE_ENDLESS
+            isTizenDirect || isCastDirect || isWebOsDirect || isVidaaDirect || isUniversalDirect -> PackContainer.DIRECT_FRAME_WS
+            isTizenMse || isWebOsMse -> PackContainer.FMP4_WS_MSE
+            isRtspPack -> PackContainer.RTSP_RTP_H264
+            packR?.muxProfile?.modeKey == MuxProfile.MPEG_TS_LIVE.modeKey || isCastTs -> PackContainer.MPEG_TS_LIVE_ENDLESS
             packR?.muxProfile != null -> PackContainer.MPEG_TS_SIZED_1H
             else -> PackContainer.HLS_LIVE
         }
@@ -308,11 +367,15 @@ object CastPipelineIrCompiler {
             it.isNotBlank() &&
                 container != PackContainer.HLS_LIVE &&
                 container != PackContainer.FMP4_WS_MSE &&
-                container != PackContainer.DIRECT_FRAME_WS
+                container != PackContainer.DIRECT_FRAME_WS &&
+                container != PackContainer.RTSP_RTP_H264 &&
+                container != PackContainer.MJPEG_LIVE
         } ?: when (container) {
             PackContainer.HLS_LIVE -> "application/vnd.apple.mpegurl"
             PackContainer.FMP4_WS_MSE -> "video/mp4"
-            PackContainer.DIRECT_FRAME_WS -> "image/jpeg"
+            PackContainer.DIRECT_FRAME_WS -> "image/webp"
+            PackContainer.RTSP_RTP_H264 -> "video/H264"
+            PackContainer.MJPEG_LIVE -> "multipart/x-mixed-replace"
             PackContainer.MPEG_TS_SIZED_1H -> baseMux?.mimeType ?: "video/mp2t"
             else -> probedTsMime
         }
@@ -329,7 +392,7 @@ object CastPipelineIrCompiler {
         }
         val didlMode = when {
             glovebox.dlnaEmptyDidl -> DidlMode.EMPTY_METADATA
-            container == PackContainer.MPEG_TS_LIVE_ENDLESS || glovebox.dlnaOmitOrgPn -> DidlMode.LIVE_NO_PN
+            container == PackContainer.MPEG_TS_LIVE_ENDLESS || container == PackContainer.RTSP_RTP_H264 || glovebox.dlnaOmitOrgPn -> DidlMode.LIVE_NO_PN
             else -> DidlMode.WITH_PN_SIZED
         }
         val hlsSegSec = glovebox.hlsSegmentSecOverride.takeIf { it > 0 }
@@ -338,9 +401,13 @@ object CastPipelineIrCompiler {
             ?: packR?.params?.get("hlsStartSegs")?.toIntOrNull() ?: 2
         val defaultHlsWin = if (hlsSegSec >= 2) 6 else 3
         val hlsWindowSize = (packR?.params?.get("hlsWindowSize")?.toIntOrNull() ?: defaultHlsWin).coerceIn(3, 8)
-        val defaultStreamPath = when {
-            isTizenDirect -> "/direct"
-            isTizenMse -> "/cast"
+        val defaultStreamPath = when (container) {
+            PackContainer.DIRECT_FRAME_WS -> "/direct"
+            PackContainer.FMP4_WS_MSE -> "/cast"
+            PackContainer.RTSP_RTP_H264 -> "/live"
+            PackContainer.MJPEG_LIVE -> "/live.mjpeg"
+            PackContainer.MPEG_TS_LIVE_ENDLESS -> MuxProfile.MPEG_TS_LIVE.streamPath
+            PackContainer.MPEG_TS_SIZED_1H -> MuxProfile.MPEG_TS.streamPath
             else -> "/live.m3u8"
         }
         val packPlan = PackPlan(
@@ -382,7 +449,11 @@ object CastPipelineIrCompiler {
         val canonical = listOf(
             linkPlan.recipeId, linkPlan.maxBitrateCeilingBps,
             trustPlan.recipeId,
-            talkPlan.recipeId, talkPlan.rtspPort, talkPlan.mirrorPort, talkPlan.avTransportControlUrl, talkPlan.stopBeforeSetUri, talkPlan.rtspMaxAttempts, talkPlan.rtspCooldownMs, talkPlan.tizenTokenAuth, talkPlan.airPlayPreferHap, talkPlan.airPlayEncryptVideo,
+            talkPlan.recipeId, talkPlan.protocol.name, talkPlan.rtspPort, talkPlan.mirrorPort,
+            talkPlan.avTransportControlUrl, talkPlan.stopBeforeSetUri, talkPlan.rtspMaxAttempts,
+            talkPlan.rtspCooldownMs, talkPlan.tizenTokenAuth, talkPlan.airPlayPreferHap,
+            talkPlan.airPlayEncryptVideo, talkPlan.webOsPreferTls, talkPlan.castAppId,
+            talkPlan.rokuChannelId, talkPlan.rtspServerPort,
             videoPlan.recipeId, videoPlan.width, videoPlan.height, videoPlan.bitrateBps, videoPlan.avcProfile, videoPlan.captureSource.name,
             packPlan.recipeId, packPlan.container.name, packPlan.streamPath, packPlan.useQ3232Timestamps, packPlan.didlMode.name, packPlan.mimeType, packPlan.hlsSegmentSec, packPlan.hlsStartSegments, packPlan.hlsWindowSize,
             sendPlan.recipeId, sendPlan.rangePolicy.name, sendPlan.httpPort,

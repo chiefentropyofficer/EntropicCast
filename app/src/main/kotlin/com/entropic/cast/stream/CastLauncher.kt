@@ -37,6 +37,8 @@ class CastLauncher(
         captureFallback: ScreenCapturePermission? = null,
         onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null,
         onTizenTokenReceived: ((token: String) -> Unit)? = null,
+        onWebOsClientKeyReceived: ((key: String) -> Unit)? = null,
+        onBrowserUrlReady: ((url: String, title: String) -> Unit)? = null,
         onStartOutcome: ((ok: Boolean, detail: String) -> Unit)? = null
     ): Boolean {
         val host = ir.link.targetHost
@@ -70,6 +72,33 @@ class CastLauncher(
                 onTizenTokenReceived = onTizenTokenReceived,
                 onStartOutcome = onStartOutcome
             )
+            TalkProtocol.GOOGLE_CAST_V2 -> startGoogleCastPipeline(
+                ir = ir,
+                captureHub = captureHub,
+                onStartOutcome = onStartOutcome
+            )
+            TalkProtocol.LG_WEBOS_SSAP -> startWebOsPipeline(
+                ir = ir,
+                captureHub = captureHub,
+                onWebOsClientKeyReceived = onWebOsClientKeyReceived,
+                onStartOutcome = onStartOutcome
+            )
+            TalkProtocol.HISENSE_VIDAA_MQTT -> startVidaaPipeline(
+                ir = ir,
+                captureHub = captureHub,
+                onStartOutcome = onStartOutcome
+            )
+            TalkProtocol.ROKU_ECP -> startRokuPipeline(
+                ir = ir,
+                captureHub = captureHub,
+                onStartOutcome = onStartOutcome
+            )
+            TalkProtocol.UNIVERSAL_BROWSER_QR -> startUniversalBrowserPipeline(
+                ir = ir,
+                captureHub = captureHub,
+                onBrowserUrlReady = onBrowserUrlReady,
+                onStartOutcome = onStartOutcome
+            )
             TalkProtocol.UPNP_AVTRANSPORT -> {
                 val mode = if (ir.pack.container == PackContainer.HLS_LIVE) {
                     CastStreamHandler.Mode.HLS
@@ -92,6 +121,8 @@ class CastLauncher(
         captureSource: CaptureSource = CaptureSource.LIVE_SCREEN,
         onTransientCooldown: ((reason: String, detail: String) -> Unit)? = null,
         onTizenTokenReceived: ((token: String) -> Unit)? = null,
+        onWebOsClientKeyReceived: ((key: String) -> Unit)? = null,
+        onBrowserUrlReady: ((url: String, title: String) -> Unit)? = null,
         onStartOutcome: ((ok: Boolean, detail: String) -> Unit)? = null
     ): Boolean {
         val effectiveVec = vec ?: SinkVector(
@@ -107,6 +138,8 @@ class CastLauncher(
             captureFallback = capture,
             onTransientCooldown = onTransientCooldown,
             onTizenTokenReceived = onTizenTokenReceived,
+            onWebOsClientKeyReceived = onWebOsClientKeyReceived,
+            onBrowserUrlReady = onBrowserUrlReady,
             onStartOutcome = onStartOutcome
         )
     }
@@ -121,8 +154,13 @@ class CastLauncher(
         captureHub: ScreenCaptureHub? = null
     ): Boolean = when (mode) {
         CastStreamHandler.Mode.AIRPLAY -> startAirPlay(host, capture, captureHub = captureHub)
-        CastStreamHandler.Mode.BROWSER_MSE -> {
-            handler.emit(ProbeLevel.INFO, "BROWSER_MSE", "Use ConduitCube on Probe home to launch Tizen Browser MSE")
+        CastStreamHandler.Mode.GOOGLE_CAST,
+        CastStreamHandler.Mode.BROWSER_MSE,
+        CastStreamHandler.Mode.WEBOS,
+        CastStreamHandler.Mode.VIDAA,
+        CastStreamHandler.Mode.ROKU,
+        CastStreamHandler.Mode.UNIVERSAL_BROWSER -> {
+            handler.emit(ProbeLevel.INFO, mode.name, "Use ConduitCube on Probe home to launch ${mode.label}")
             false
         }
         CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS, dlnaControlUrl)
@@ -437,6 +475,286 @@ class CastLauncher(
                 onStartOutcome?.invoke(false, "Browser MSE start error: ${t.message}")
             }
         }, "browser-mse-launcher").apply { isDaemon = true; start() }
+        return true
+    }
+
+    private fun startGoogleCastPipeline(
+        ir: CastPipelineIR,
+        captureHub: ScreenCaptureHub?,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)?
+    ): Boolean {
+        val host = ir.link.targetHost
+        if (!validateTargetHost(host, "CAST_V2")) return false
+        val ticket = handler.beginStart(CastStreamHandler.Mode.GOOGLE_CAST, "Google Cast v2 start") ?: return false
+        val castClient = GoogleCastClient(onProbeLog)
+        Thread({
+            var serverGen = -1L
+            try {
+                Thread.sleep(200)
+                if (!ticket.stillValid) return@Thread
+                val isDirect = ir.pack.container == PackContainer.DIRECT_FRAME_WS
+                val prepared = if (isDirect) {
+                    streamServer.prepareBrowserMseServer(ir, captureHub)
+                } else {
+                    streamServer.prepareMediaPullServer(ir, captureHub)
+                }
+                if (prepared == null) {
+                    val msg = "Could not start local LAN server for Google Cast v2"
+                    handler.abandon(ticket, msg)
+                    onStartOutcome?.invoke(false, msg)
+                    return@Thread
+                }
+                val (streamUrl, gen) = prepared
+                serverGen = gen
+                val session = GoogleCastSession(
+                    server = streamServer,
+                    castClient = castClient,
+                    serverGen = gen
+                )
+                if (!handler.activate(ticket, session)) {
+                    streamServer.stopServerIfGen(gen)
+                    return@Thread
+                }
+                val outcome = if (isDirect) {
+                    val appId = ir.talk.castAppId.ifBlank { CastV2Protocol.APP_DASHCAST }
+                    handler.emit(ProbeLevel.STEP, "CAST_V2", "Launching Cast Web Receiver ($appId) -> $streamUrl")
+                    castClient.launchWebUrl(
+                        host = host,
+                        targetUrl = streamUrl,
+                        appId = appId,
+                        isStillValid = { !session.wasKilled() }
+                    )
+                } else {
+                    handler.emit(ProbeLevel.STEP, "CAST_V2", "Launching Default Media Receiver (CC1AD845) -> $streamUrl")
+                    castClient.launchDefaultMedia(
+                        host = host,
+                        streamUrl = streamUrl,
+                        contentType = ir.pack.mimeType,
+                        isHlsTs = ir.pack.container == PackContainer.HLS_LIVE,
+                        isStillValid = { !session.wasKilled() }
+                    )
+                }
+                if (session.wasKilled()) {
+                    castClient.disconnect(stopApp = true)
+                    return@Thread
+                }
+                onMasterLog("CAST_V2", outcome.detail)
+                if (outcome.ok) {
+                    handler.emit(ProbeLevel.OK, "CAST_V2", outcome.detail)
+                    onStartOutcome?.invoke(true, outcome.detail)
+                } else {
+                    handler.emit(ProbeLevel.FAIL, "CAST_V2", outcome.detail)
+                    onStartOutcome?.invoke(false, outcome.detail)
+                    handler.stopMode(CastStreamHandler.Mode.GOOGLE_CAST, "Cast v2 launch failed: ${outcome.detail}")
+                }
+            } catch (t: Throwable) {
+                castClient.disconnect(stopApp = false)
+                if (serverGen >= 0L) streamServer.stopServerIfGen(serverGen)
+                handler.abandon(ticket, "Google Cast v2 error: ${t.message}")
+                onStartOutcome?.invoke(false, "Google Cast v2 error: ${t.message}")
+            }
+        }, "google-cast-launcher").apply { isDaemon = true; start() }
+        return true
+    }
+
+    private fun startWebOsPipeline(
+        ir: CastPipelineIR,
+        captureHub: ScreenCaptureHub?,
+        onWebOsClientKeyReceived: ((key: String) -> Unit)?,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)?
+    ): Boolean {
+        val host = ir.link.targetHost
+        if (!validateTargetHost(host, "WEBOS")) return false
+        val ticket = handler.beginStart(CastStreamHandler.Mode.WEBOS, "LG webOS SSAP start") ?: return false
+        Thread({
+            try {
+                Thread.sleep(200)
+                if (!ticket.stillValid) return@Thread
+                val prepared = streamServer.prepareBrowserMseServer(ir, captureHub)
+                if (prepared == null) {
+                    val msg = "Could not start local HTTP/WS server for LG webOS"
+                    handler.abandon(ticket, msg)
+                    onStartOutcome?.invoke(false, msg)
+                    return@Thread
+                }
+                val (castUrl, serverGen) = prepared
+                val session = WebOsSession(
+                    server = streamServer,
+                    targetHost = host,
+                    preferTls = ir.talk.webOsPreferTls,
+                    initialKey = ir.talk.webOsClientKey,
+                    serverGen = serverGen,
+                    onProbeLog = onProbeLog
+                )
+                if (!handler.activate(ticket, session)) {
+                    streamServer.stopServerIfGen(serverGen)
+                    return@Thread
+                }
+                handler.emit(ProbeLevel.INFO, "WEBOS", "LG webOS mirror page ready at $castUrl")
+                val res = LgWebOsLauncher.launchBrowser(
+                    host = host,
+                    castUrl = castUrl,
+                    savedClientKey = ir.talk.webOsClientKey,
+                    preferTls = ir.talk.webOsPreferTls,
+                    isStillValid = { !session.wasKilled() },
+                    onClientKeyReceived = { key ->
+                        session.updateClientKey(key)
+                        onWebOsClientKeyReceived?.invoke(key)
+                    },
+                    onLog = onProbeLog
+                )
+                if (session.wasKilled()) return@Thread
+                onMasterLog("WEBOS", res.detail)
+                if (res.ok) {
+                    session.markLaunched(res.usedTls)
+                    handler.emit(ProbeLevel.OK, "WEBOS", res.detail)
+                    onStartOutcome?.invoke(true, res.detail)
+                } else {
+                    handler.emit(ProbeLevel.WARN, "WEBOS", "${res.detail} (server stays up at $castUrl)")
+                    onStartOutcome?.invoke(false, res.detail)
+                }
+            } catch (t: Throwable) {
+                handler.abandon(ticket, "LG webOS start error: ${t.message}")
+                onStartOutcome?.invoke(false, "LG webOS start error: ${t.message}")
+            }
+        }, "webos-launcher").apply { isDaemon = true; start() }
+        return true
+    }
+
+    private fun startVidaaPipeline(
+        ir: CastPipelineIR,
+        captureHub: ScreenCaptureHub?,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)?
+    ): Boolean {
+        val host = ir.link.targetHost
+        if (!validateTargetHost(host, "VIDAA")) return false
+        val ticket = handler.beginStart(CastStreamHandler.Mode.VIDAA, "Hisense VIDAA MQTT start") ?: return false
+        Thread({
+            try {
+                Thread.sleep(200)
+                if (!ticket.stillValid) return@Thread
+                val prepared = streamServer.prepareBrowserMseServer(ir, captureHub)
+                if (prepared == null) {
+                    val msg = "Could not start local HTTP/WS server for Hisense VIDAA"
+                    handler.abandon(ticket, msg)
+                    onStartOutcome?.invoke(false, msg)
+                    return@Thread
+                }
+                val (castUrl, serverGen) = prepared
+                val session = VidaaSession(
+                    server = streamServer,
+                    targetHost = host,
+                    serverGen = serverGen,
+                    onProbeLog = onProbeLog
+                )
+                if (!handler.activate(ticket, session)) {
+                    streamServer.stopServerIfGen(serverGen)
+                    return@Thread
+                }
+                val res = HisenseVidaaLauncher.launchBrowser(host, castUrl, onLog = onProbeLog)
+                if (session.wasKilled()) return@Thread
+                onMasterLog("VIDAA", res.detail)
+                if (res.ok) {
+                    session.markLaunched()
+                    handler.emit(ProbeLevel.OK, "VIDAA", res.detail)
+                    onStartOutcome?.invoke(true, res.detail)
+                } else {
+                    handler.emit(ProbeLevel.WARN, "VIDAA", "${res.detail} (server stays up at $castUrl)")
+                    onStartOutcome?.invoke(false, res.detail)
+                }
+            } catch (t: Throwable) {
+                handler.abandon(ticket, "Hisense VIDAA start error: ${t.message}")
+                onStartOutcome?.invoke(false, "Hisense VIDAA start error: ${t.message}")
+            }
+        }, "vidaa-launcher").apply { isDaemon = true; start() }
+        return true
+    }
+
+    private fun startRokuPipeline(
+        ir: CastPipelineIR,
+        captureHub: ScreenCaptureHub?,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)?
+    ): Boolean {
+        val host = ir.link.targetHost
+        if (!validateTargetHost(host, "ROKU_ECP")) return false
+        val ticket = handler.beginStart(CastStreamHandler.Mode.ROKU, "Roku ECP start") ?: return false
+        Thread({
+            try {
+                Thread.sleep(200)
+                if (!ticket.stillValid) return@Thread
+                val prepared = streamServer.prepareMediaPullServer(ir, captureHub)
+                if (prepared == null) {
+                    val msg = "Could not start local HLS server for Roku ECP"
+                    handler.abandon(ticket, msg)
+                    onStartOutcome?.invoke(false, msg)
+                    return@Thread
+                }
+                val (streamUrl, serverGen) = prepared
+                val session = RokuSession(
+                    server = streamServer,
+                    targetHost = host,
+                    serverGen = serverGen,
+                    onProbeLog = onProbeLog
+                )
+                if (!handler.activate(ticket, session)) {
+                    streamServer.stopServerIfGen(serverGen)
+                    return@Thread
+                }
+                val chList = ir.talk.rokuChannelId.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
+                val res = RokuEcpLauncher.launchStream(host, streamUrl, preferredChannelIds = chList, onLog = onProbeLog)
+                if (session.wasKilled()) return@Thread
+                onMasterLog("ROKU_ECP", res.detail)
+                if (res.ok) {
+                    session.markLaunched()
+                    handler.emit(ProbeLevel.OK, "ROKU_ECP", res.detail)
+                    onStartOutcome?.invoke(true, res.detail)
+                } else {
+                    handler.emit(ProbeLevel.FAIL, "ROKU_ECP", res.detail)
+                    onStartOutcome?.invoke(false, res.detail)
+                    handler.stopMode(CastStreamHandler.Mode.ROKU, "Roku ECP launch failed")
+                }
+            } catch (t: Throwable) {
+                handler.abandon(ticket, "Roku ECP start error: ${t.message}")
+                onStartOutcome?.invoke(false, "Roku ECP start error: ${t.message}")
+            }
+        }, "roku-ecp-launcher").apply { isDaemon = true; start() }
+        return true
+    }
+
+    private fun startUniversalBrowserPipeline(
+        ir: CastPipelineIR,
+        captureHub: ScreenCaptureHub?,
+        onBrowserUrlReady: ((url: String, title: String) -> Unit)?,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)?
+    ): Boolean {
+        val ticket = handler.beginStart(CastStreamHandler.Mode.UNIVERSAL_BROWSER, "Universal Browser QR start") ?: return false
+        Thread({
+            try {
+                Thread.sleep(150)
+                if (!ticket.stillValid) return@Thread
+                val prepared = streamServer.prepareBrowserMseServer(ir, captureHub)
+                if (prepared == null) {
+                    val msg = "Could not start local EntropicDirect server (check Wi-Fi connection)"
+                    handler.abandon(ticket, msg)
+                    onStartOutcome?.invoke(false, msg)
+                    return@Thread
+                }
+                val (castUrl, serverGen) = prepared
+                val session = UniversalBrowserSession(streamServer, serverGen)
+                if (!handler.activate(ticket, session)) {
+                    streamServer.stopServerIfGen(serverGen)
+                    return@Thread
+                }
+                val msg = "Open $castUrl on any TV, Fire Stick Silk, or PC browser (MJPEG fallback: ${castUrl.substringBeforeLast('/')}/live.mjpeg)"
+                handler.emit(ProbeLevel.OK, "UNIVERSAL_QR", msg)
+                onMasterLog("UNIVERSAL_QR", msg)
+                onBrowserUrlReady?.invoke(castUrl, "Universal EntropicDirect Mirror")
+                onStartOutcome?.invoke(true, msg)
+            } catch (t: Throwable) {
+                handler.abandon(ticket, "Universal Browser start error: ${t.message}")
+                onStartOutcome?.invoke(false, "Universal Browser start error: ${t.message}")
+            }
+        }, "universal-qr-launcher").apply { isDaemon = true; start() }
         return true
     }
 
@@ -901,6 +1219,190 @@ private class BrowserMseSession(
                 runCatching { SamsungTizenLauncher.closeBrowser(targetHost, useTls8002, tok, onProbeLog) }
             }, "tizen-abort").apply { isDaemon = true; start() }
         }
+    }
+
+    override fun isAlive(): Boolean = !killed.get() && server.isRunning()
+}
+
+private class GoogleCastSession(
+    private val server: TestStreamServer,
+    private val castClient: GoogleCastClient,
+    private val serverGen: Long
+) : CastStreamHandler.ManagedStream {
+    override val mode = CastStreamHandler.Mode.GOOGLE_CAST
+    private val killed = AtomicBoolean(false)
+    private val abortSent = AtomicBoolean(false)
+
+    fun wasKilled(): Boolean = killed.get()
+
+    override fun stop() {
+        if (!killed.compareAndSet(false, true)) return
+        val doDisconnect = abortSent.compareAndSet(false, true)
+        Thread({
+            if (doDisconnect) {
+                runCatching { castClient.disconnect(stopApp = true) }
+            }
+            server.stopServerIfGen(serverGen)
+        }, "cast-v2-graceful-stop").apply { isDaemon = true; start() }
+    }
+
+    override fun sendAbortToReceiver(reason: String) {
+        if (abortSent.compareAndSet(false, true)) {
+            Thread({
+                runCatching { castClient.disconnect(stopApp = true) }
+            }, "cast-v2-abort").apply { isDaemon = true; start() }
+        }
+    }
+
+    override fun isAlive(): Boolean = !killed.get() && (server.isRunning() || castClient.isConnected())
+}
+
+private class WebOsSession(
+    private val server: TestStreamServer,
+    private val targetHost: String,
+    initialPreferTls: Boolean,
+    initialKey: String,
+    private val serverGen: Long,
+    private val onProbeLog: (ProbeLogEntry) -> Unit
+) : CastStreamHandler.ManagedStream {
+    override val mode = CastStreamHandler.Mode.WEBOS
+    private val killed = AtomicBoolean(false)
+    private val abortSent = AtomicBoolean(false)
+    private val launched = AtomicBoolean(false)
+    @Volatile private var activeKey: String = initialKey
+    @Volatile private var usedTls: Boolean = initialPreferTls
+
+    constructor(
+        server: TestStreamServer,
+        targetHost: String,
+        preferTls: Boolean,
+        initialKey: String,
+        serverGen: Long,
+        onProbeLog: (ProbeLogEntry) -> Unit,
+        @Suppress("UNUSED_PARAMETER") unused: Unit = Unit
+    ) : this(server, targetHost, preferTls, initialKey, serverGen, onProbeLog)
+
+    fun wasKilled(): Boolean = killed.get()
+
+    fun updateClientKey(key: String) {
+        if (key.isNotBlank()) activeKey = key
+    }
+
+    fun markLaunched(tls: Boolean) {
+        usedTls = tls
+        launched.set(true)
+    }
+
+    override fun stop() {
+        if (!killed.compareAndSet(false, true)) return
+        val shouldClose = launched.get() && abortSent.compareAndSet(false, true)
+        val key = activeKey
+        val tls = usedTls
+        Thread({
+            if (shouldClose) {
+                runCatching { LgWebOsLauncher.closeBrowser(targetHost, key, tls, onProbeLog) }
+            }
+            server.stopServerIfGen(serverGen)
+        }, "webos-graceful-stop").apply { isDaemon = true; start() }
+    }
+
+    override fun sendAbortToReceiver(reason: String) {
+        if (launched.get() && abortSent.compareAndSet(false, true)) {
+            val key = activeKey
+            val tls = usedTls
+            Thread({
+                runCatching { LgWebOsLauncher.closeBrowser(targetHost, key, tls, onProbeLog) }
+            }, "webos-abort").apply { isDaemon = true; start() }
+        }
+    }
+
+    override fun isAlive(): Boolean = !killed.get() && server.isRunning()
+}
+
+private class VidaaSession(
+    private val server: TestStreamServer,
+    private val targetHost: String,
+    private val serverGen: Long,
+    private val onProbeLog: (ProbeLogEntry) -> Unit
+) : CastStreamHandler.ManagedStream {
+    override val mode = CastStreamHandler.Mode.VIDAA
+    private val killed = AtomicBoolean(false)
+    private val abortSent = AtomicBoolean(false)
+    private val launched = AtomicBoolean(false)
+
+    fun wasKilled(): Boolean = killed.get()
+    fun markLaunched() { launched.set(true) }
+
+    override fun stop() {
+        if (!killed.compareAndSet(false, true)) return
+        val shouldExit = launched.get() && abortSent.compareAndSet(false, true)
+        Thread({
+            if (shouldExit) {
+                runCatching { HisenseVidaaLauncher.closeBrowser(targetHost, onLog = onProbeLog) }
+            }
+            server.stopServerIfGen(serverGen)
+        }, "vidaa-graceful-stop").apply { isDaemon = true; start() }
+    }
+
+    override fun sendAbortToReceiver(reason: String) {
+        if (launched.get() && abortSent.compareAndSet(false, true)) {
+            Thread({
+                runCatching { HisenseVidaaLauncher.closeBrowser(targetHost, onLog = onProbeLog) }
+            }, "vidaa-abort").apply { isDaemon = true; start() }
+        }
+    }
+
+    override fun isAlive(): Boolean = !killed.get() && server.isRunning()
+}
+
+private class RokuSession(
+    private val server: TestStreamServer,
+    private val targetHost: String,
+    private val serverGen: Long,
+    private val onProbeLog: (ProbeLogEntry) -> Unit
+) : CastStreamHandler.ManagedStream {
+    override val mode = CastStreamHandler.Mode.ROKU
+    private val killed = AtomicBoolean(false)
+    private val abortSent = AtomicBoolean(false)
+    private val launched = AtomicBoolean(false)
+
+    fun wasKilled(): Boolean = killed.get()
+    fun markLaunched() { launched.set(true) }
+
+    override fun stop() {
+        if (!killed.compareAndSet(false, true)) return
+        val shouldExit = launched.get() && abortSent.compareAndSet(false, true)
+        Thread({
+            if (shouldExit) {
+                runCatching { RokuEcpLauncher.sendHomeExit(targetHost, onLog = onProbeLog) }
+            }
+            server.stopServerIfGen(serverGen)
+        }, "roku-graceful-stop").apply { isDaemon = true; start() }
+    }
+
+    override fun sendAbortToReceiver(reason: String) {
+        if (launched.get() && abortSent.compareAndSet(false, true)) {
+            Thread({
+                runCatching { RokuEcpLauncher.sendHomeExit(targetHost, onLog = onProbeLog) }
+            }, "roku-abort").apply { isDaemon = true; start() }
+        }
+    }
+
+    override fun isAlive(): Boolean = !killed.get() && server.isRunning()
+}
+
+private class UniversalBrowserSession(
+    private val server: TestStreamServer,
+    private val serverGen: Long
+) : CastStreamHandler.ManagedStream {
+    override val mode = CastStreamHandler.Mode.UNIVERSAL_BROWSER
+    private val killed = AtomicBoolean(false)
+
+    override fun stop() {
+        if (!killed.compareAndSet(false, true)) return
+        Thread({
+            server.stopServerIfGen(serverGen)
+        }, "universal-qr-stop").apply { isDaemon = true; start() }
     }
 
     override fun isAlive(): Boolean = !killed.get() && server.isRunning()

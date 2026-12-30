@@ -73,12 +73,14 @@ object DirectFrameWsRunner {
         val wakeCond = wakeLock.newCondition()
         var imageAvailable = false
 
-        val pacing = DirectFrameProtocol.PacingController(initialQuality = 76)
+        val pacing = DirectFrameProtocol.PacingController(initialQuality = 82)
+        val clientSupportsWebp = AtomicBoolean(false)
         val bufferedOut = BufferedOutputStream(out, 32 * 1024)
 
         var txBytesTotal = 0L
         var txFullFrames = 0L
         var txTileFrames = 0L
+        var txSettleFrames = 0L
         var skippedStaticFrames = 0L
         var acksReceived = 0L
 
@@ -103,7 +105,7 @@ object DirectFrameWsRunner {
             txBytesTotal += bytes.size
         }
 
-        // RX thread: handles browser Paint-ACKs (instant wakeup!), Ping/Pong, Close, and WebRTC capability telemetry
+        // RX thread: handles browser Paint-ACKs (instant wakeup!), Ping/Pong, Close, and WebP/WebRTC capability telemetry
         val rxThread = Thread({
             try {
                 while (!stopped.get() && isServerRunning() && !sock.isClosed) {
@@ -120,8 +122,11 @@ object DirectFrameWsRunner {
                             break
                         }
                         WebSocketServerUtil.OPCODE_TEXT -> {
-                            val msg = String(frame.payload, Charsets.UTF_8).take(260)
+                            val msg = String(frame.payload, Charsets.UTF_8).take(280)
                             SessionTimeline.rx("WS_DIRECT_CLIENT", msg, connId)
+                            if (msg.contains("\"webp\":true")) {
+                                clientSupportsWebp.set(true)
+                            }
                             if (msg.contains("\"webrtc\"") || msg.startsWith("first_paint:")) {
                                 onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "ENTROPIC_DIRECT", msg))
                             }
@@ -148,8 +153,8 @@ object DirectFrameWsRunner {
         var readerHandler: Handler? = null
         var imageReader: ImageReader? = null
         var attachedToHub = false
-        var capW = 960
-        var capH = 544
+        var capW = 1488
+        var capH = 840
         var workBitmap: Bitmap? = null
         var paddedBitmap: Bitmap? = null
         var paddedW = 0
@@ -243,19 +248,25 @@ object DirectFrameWsRunner {
             return dst
         }
 
+        fun compressBitmap(bmp: Bitmap, quality: Int, useWebp: Boolean, baos: ByteArrayOutputStream) {
+            baos.reset()
+            val fmt = if (useWebp) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.JPEG
+            bmp.compress(fmt, quality, baos)
+        }
+
         try {
             val useRealScreen = if (wantScreen && captureHub != null) {
                 val (cw, ch) = captureHub.capturedContentSize()
-                val (w, h) = DirectFrameProtocol.computeCaptureSize(cw, ch)
+                val (w, h) = DirectFrameProtocol.computeHighResCaptureSize(cw, ch)
                 openLiveReader(w, h)
             } else {
-                capW = 1112
-                capH = 624
+                capW = 1280
+                capH = 720
                 allocatePixelBuffers(capW, capH)
                 false
             }
 
-            sendTextFrame("""{"type":"meta","w":$capW,"h":$capH,"mode":"direct"}""")
+            sendTextFrame("""{"type":"meta","w":$capW,"h":$capH,"mode":"direct_v2"}""")
             SessionTimeline.state(
                 "WS_DIRECT_START",
                 "src=${if (useRealScreen) "screen" else "pattern"} dim=${capW}x${capH} targetFps=$targetFps remote=$remote",
@@ -266,14 +277,16 @@ object DirectFrameWsRunner {
                     System.currentTimeMillis(),
                     ProbeLevel.OK,
                     "ENTROPIC_DIRECT",
-                    "EntropicDirect zero-buffer mirror connected ($remote) — ${capW}x${capH} (${if (useRealScreen) "live screen" else "test pattern"})"
+                    "EntropicDirect v2 mirror connected ($remote) — ${capW}x${capH} HD (${if (useRealScreen) "live screen" else "test pattern"})"
                 )
             )
 
             val renderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            val jpegBaos = ByteArrayOutputStream(64 * 1024)
+            val encBaos = ByteArrayOutputStream(96 * 1024)
             var patternSeq = 0L
             var hasSentFirstFull = false
+            var settleNeeded = false
+            var lastMotionMs = 0L
             var lastSendMs = 0L
             var lastFullFrameMs = 0L
             var lastKeepaliveMs = SystemClock.elapsedRealtime()
@@ -297,13 +310,14 @@ object DirectFrameWsRunner {
                             lastObservedContentW = cw
                             lastObservedContentH = ch
                             pendingResizeAtMs = 0L
-                            val (nw, nh) = DirectFrameProtocol.computeCaptureSize(cw, ch)
+                            val (nw, nh) = DirectFrameProtocol.computeHighResCaptureSize(cw, ch)
                             if (nw != capW || nh != capH) {
                                 if (openLiveReader(nw, nh)) {
                                     hasSentFirstFull = false
+                                    settleNeeded = false
                                     pacing.reset()
-                                    sendTextFrame("""{"type":"meta","w":$capW,"h":$capH,"mode":"direct"}""")
-                                    SessionTimeline.state("WS_DIRECT_RESIZE", "Adapted capture to ${capW}x${capH} (content=${cw}x${ch})", connId)
+                                    sendTextFrame("""{"type":"meta","w":$capW,"h":$capH,"mode":"direct_v2"}""")
+                                    SessionTimeline.state("WS_DIRECT_RESIZE", "Adapted HD capture to ${capW}x${capH} (content=${cw}x${ch})", connId)
                                 }
                             }
                         }
@@ -312,7 +326,43 @@ object DirectFrameWsRunner {
                     }
                 }
 
-                // Wait cleanly until we have Paint-ACK budget and a fresh frame (or initial frame)
+                // Dual-phase crisp settle: 140 ms after motion pauses, push a sharp q=94 full frame
+                val dueForCrispSettle = hasSentFirstFull &&
+                    settleNeeded &&
+                    !imageAvailable &&
+                    (nowMs - lastMotionMs >= DirectFrameProtocol.PacingController.SETTLE_IDLE_MS) &&
+                    pacing.canSendNow(nowMs)
+
+                if (dueForCrispSettle) {
+                    val bmp = workBitmap
+                    if (bmp != null) {
+                        val useWebp = clientSupportsWebp.get()
+                        compressBitmap(bmp, DirectFrameProtocol.PacingController.SETTLE_QUALITY, useWebp, encBaos)
+                        val payloadBytes = encBaos.toByteArray()
+                        val sendNow = SystemClock.elapsedRealtime()
+                        val frameId = pacing.allocateAndMarkSent(sendNow)
+                        val frameType = if (useWebp) DirectFrameProtocol.TYPE_FULL_WEBP else DirectFrameProtocol.TYPE_FULL_JPEG
+                        val pkt = DirectFrameProtocol.buildFramePacket(
+                            type = frameType,
+                            frameId = frameId,
+                            x = 0,
+                            y = 0,
+                            w = capW,
+                            h = capH,
+                            jpegBytes = payloadBytes
+                        )
+                        sendBinaryFrame(pkt)
+                        settleNeeded = false
+                        lastSendMs = sendNow
+                        lastFullFrameMs = sendNow
+                        lastKeepaliveMs = sendNow
+                        txSettleFrames++
+                        txFullFrames++
+                        continue
+                    }
+                }
+
+                // Wait cleanly until we have Paint-ACK budget and a fresh frame (or settle timer due)
                 val waitBudgetMs = if (useRealScreen) 25L else minFrameIntervalMs
                 if (!pacing.canSendNow(nowMs) || (nowMs - lastSendMs < minFrameIntervalMs) || (useRealScreen && !imageAvailable && hasSentFirstFull)) {
                     wakeLock.withLock {
@@ -377,21 +427,26 @@ object DirectFrameWsRunner {
                     dirty
                 }
 
-                jpegBaos.reset()
+                val useWebp = clientSupportsWebp.get()
                 val quality = pacing.quality
                 if (rect.isFullFrame) {
-                    bmp.compress(Bitmap.CompressFormat.JPEG, quality, jpegBaos)
+                    compressBitmap(bmp, quality, useWebp, encBaos)
                 } else {
                     val tileBmp = Bitmap.createBitmap(bmp, rect.x, rect.y, rect.w, rect.h)
                     try {
-                        tileBmp.compress(Bitmap.CompressFormat.JPEG, quality, jpegBaos)
+                        compressBitmap(tileBmp, quality, useWebp, encBaos)
                     } finally {
                         tileBmp.recycle()
                     }
                 }
-                val jpegBytes = jpegBaos.toByteArray()
+                val encodedBytes = encBaos.toByteArray()
                 val frameId = pacing.allocateAndMarkSent(sendNow)
-                val frameType = if (rect.isFullFrame) DirectFrameProtocol.TYPE_FULL_JPEG else DirectFrameProtocol.TYPE_TILE_JPEG
+                val frameType = when {
+                    rect.isFullFrame && useWebp -> DirectFrameProtocol.TYPE_FULL_WEBP
+                    rect.isFullFrame -> DirectFrameProtocol.TYPE_FULL_JPEG
+                    useWebp -> DirectFrameProtocol.TYPE_TILE_WEBP
+                    else -> DirectFrameProtocol.TYPE_TILE_JPEG
+                }
                 val pkt = DirectFrameProtocol.buildFramePacket(
                     type = frameType,
                     frameId = frameId,
@@ -399,7 +454,7 @@ object DirectFrameWsRunner {
                     y = rect.y,
                     w = rect.w,
                     h = rect.h,
-                    jpegBytes = jpegBytes
+                    jpegBytes = encodedBytes
                 )
                 sendBinaryFrame(pkt)
 
@@ -407,7 +462,9 @@ object DirectFrameWsRunner {
                 prevPixels = curr
                 currPixels = prev
                 lastSendMs = sendNow
+                lastMotionMs = sendNow
                 lastKeepaliveMs = sendNow
+                settleNeeded = quality < DirectFrameProtocol.PacingController.SETTLE_QUALITY
                 if (rect.isFullFrame) {
                     hasSentFirstFull = true
                     lastFullFrameMs = sendNow
@@ -423,9 +480,9 @@ object DirectFrameWsRunner {
                     val mbps = ((txBytesTotal - lastBytesStat) * 8.0) / (statDt * 1000.0)
                     SessionTimeline.tx(
                         "WS_DIRECT_STAT",
-                        "fps=${"%.1f".format(Locale.US, fps)} full=$txFullFrames tiles=$txTileFrames skip=$skippedStaticFrames " +
-                            "acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} tvDecMs=${pacing.lastTvDecodeMs} " +
-                            "q=${pacing.quality} inFlight=${pacing.currentInFlight()}/${pacing.maxInFlight} " +
+                        "fps=${"%.1f".format(Locale.US, fps)} full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames skip=$skippedStaticFrames " +
+                            "codec=${if (clientSupportsWebp.get()) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} " +
+                            "tvDecMs=${pacing.lastTvDecodeMs} q=${pacing.quality} inFlight=${pacing.currentInFlight()}/${pacing.maxInFlight} " +
                             "mbps=${"%.2f".format(Locale.US, mbps)} dim=${capW}x${capH}",
                         connId
                     )
@@ -452,7 +509,7 @@ object DirectFrameWsRunner {
             val totalSent = txFullFrames + txTileFrames
             SessionTimeline.state(
                 "WS_DIRECT_CLOSE",
-                "remote=$remote frames=$totalSent (full=$txFullFrames tiles=$txTileFrames) acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} bytes=$txBytesTotal",
+                "remote=$remote frames=$totalSent (full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames) codec=${if (clientSupportsWebp.get()) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} bytes=$txBytesTotal",
                 connId
             )
             onLog(
@@ -460,9 +517,154 @@ object DirectFrameWsRunner {
                     System.currentTimeMillis(),
                     ProbeLevel.INFO,
                     "ENTROPIC_DIRECT",
-                    "EntropicDirect closed ($remote, frames=$totalSent, rtt=${"%.0f".format(Locale.US, pacing.smoothedRttMs)}ms)"
+                    "EntropicDirect v2 closed ($remote, frames=$totalSent, settle=$txSettleFrames, rtt=${"%.0f".format(Locale.US, pacing.smoothedRttMs)}ms)"
                 )
             )
+        }
+    }
+
+    /**
+     * Zero-codec HTTP multipart/x-mixed-replace MJPEG stream (/live.mjpeg) for legacy TV browsers,
+     * Kodi, VLC, or fallback players that cannot open WebSockets or H.264 MSE.
+     */
+    fun serveMjpeg(
+        sock: Socket,
+        out: OutputStream,
+        isHeadOnly: Boolean,
+        remote: String,
+        connId: Int,
+        isServerRunning: () -> Boolean,
+        drawPattern: (Canvas, Int, Int, Long, Paint) -> Unit,
+        onLog: (ProbeLogEntry) -> Unit,
+        captureHub: ScreenCaptureHub? = null
+    ) {
+        val boundary = "entropicframe"
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: multipart/x-mixed-replace; boundary=$boundary\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
+            "Pragma: no-cache\r\n" +
+            "Connection: close\r\n\r\n"
+        out.write(header.toByteArray(Charsets.US_ASCII))
+        out.flush()
+        if (isHeadOnly) return
+
+        runCatching {
+            sock.soTimeout = 0
+            sock.tcpNoDelay = true
+        }
+
+        val wantScreen = captureHub?.isActive() == true
+        var readerThread: HandlerThread? = null
+        var imageReader: ImageReader? = null
+        var attachedToHub = false
+        val wakeLock = ReentrantLock()
+        val wakeCond = wakeLock.newCondition()
+        var imageAvailable = false
+        val revoked = AtomicBoolean(false)
+        var capW = 960
+        var capH = 544
+        var workBitmap: Bitmap? = null
+        var paddedBitmap: Bitmap? = null
+        var paddedW = 0
+
+        try {
+            val useRealScreen = if (wantScreen && captureHub != null) {
+                val (cw, ch) = captureHub.capturedContentSize()
+                val (w, h) = DirectFrameProtocol.computeCaptureSize(cw, ch)
+                capW = w; capH = h
+                workBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val ht = HandlerThread("mjpeg-img-c$connId").apply { isDaemon = true; start() }
+                readerThread = ht
+                val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                r.setOnImageAvailableListener({
+                    wakeLock.withLock { imageAvailable = true; wakeCond.signalAll() }
+                }, Handler(ht.looper))
+                val ok = captureHub.attachOutputSurface(r.surface, w, h, 20, steadyPacing = false, connId = connId, preferDirectSurface = true) {
+                    revoked.set(true)
+                    wakeLock.withLock { wakeCond.signalAll() }
+                }
+                if (ok) {
+                    imageReader = r
+                    attachedToHub = true
+                    true
+                } else {
+                    runCatching { r.close() }
+                    false
+                }
+            } else {
+                workBitmap = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888)
+                false
+            }
+
+            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "MJPEG", "Serving /live.mjpeg (${capW}x${capH}) to $remote"))
+            val bufferedOut = BufferedOutputStream(out, 32 * 1024)
+            val baos = ByteArrayOutputStream(64 * 1024)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            var seq = 0L
+            var hasFrame = false
+
+            while (isServerRunning() && !sock.isClosed && !revoked.get()) {
+                val bmp = if (useRealScreen) {
+                    if (!imageAvailable && hasFrame) {
+                        wakeLock.withLock { runCatching { wakeCond.await(50L, TimeUnit.MILLISECONDS) } }
+                        if (!imageAvailable) continue
+                    }
+                    wakeLock.withLock { imageAvailable = false }
+                    val img = runCatching { imageReader?.acquireLatestImage() }.getOrNull() ?: continue
+                    try {
+                        val plane = img.planes.firstOrNull()
+                        val buf = plane?.buffer
+                        val dst = workBitmap
+                        if (plane != null && buf != null && dst != null) {
+                            val ps = plane.pixelStride.coerceAtLeast(4)
+                            val pad = (plane.rowStride - ps * capW).coerceAtLeast(0)
+                            buf.rewind()
+                            if (pad == 0) {
+                                dst.copyPixelsFromBuffer(buf)
+                            } else {
+                                val fw = capW + pad / ps
+                                if (paddedBitmap == null || paddedW != fw) {
+                                    paddedBitmap?.recycle()
+                                    paddedBitmap = Bitmap.createBitmap(fw, capH, Bitmap.Config.ARGB_8888)
+                                    paddedW = fw
+                                }
+                                paddedBitmap?.let { pb ->
+                                    pb.copyPixelsFromBuffer(buf)
+                                    Canvas(dst).drawBitmap(pb, 0f, 0f, null)
+                                }
+                            }
+                            dst
+                        } else null
+                    } finally {
+                        runCatching { img.close() }
+                    }
+                } else {
+                    runCatching { Thread.sleep(50L) }
+                    seq++
+                    workBitmap?.also { drawPattern(Canvas(it), capW, capH, seq, paint) }
+                } ?: continue
+
+                baos.reset()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                val bytes = baos.toByteArray()
+                val partHdr = "--$boundary\r\nContent-Type: image/jpeg\r\nContent-Length: ${bytes.size}\r\n\r\n"
+                bufferedOut.write(partHdr.toByteArray(Charsets.US_ASCII))
+                bufferedOut.write(bytes)
+                bufferedOut.write("\r\n".toByteArray(Charsets.US_ASCII))
+                bufferedOut.flush()
+                hasFrame = true
+            }
+        } catch (_: Throwable) {
+            // Client closed MJPEG stream
+        } finally {
+            if (attachedToHub) {
+                runCatching { imageReader?.surface?.let { captureHub?.detachOutputSurface(it, connId) } }
+            }
+            runCatching { imageReader?.close() }
+            runCatching { readerThread?.quitSafely() }
+            workBitmap?.recycle()
+            paddedBitmap?.recycle()
         }
     }
 }

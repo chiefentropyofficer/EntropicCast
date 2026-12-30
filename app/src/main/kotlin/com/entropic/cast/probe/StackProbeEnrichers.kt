@@ -341,6 +341,39 @@ object StackProbeEnrichers {
         }.getOrDefault("")
     }
 
+    /** Unauthenticated Google Cast device metadata query (GET http://<ip>:8008/setup/eureka_info). */
+    fun probeCastEurekaName(host: String, onLog: (ProbeLogEntry) -> Unit): String {
+        var conn: HttpURLConnection? = null
+        return try {
+            val c = (URL("http://$host:8008/setup/eureka_info").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 1200
+                readTimeout = 1500
+                requestMethod = "GET"
+            }
+            conn = c
+            if (c.responseCode !in 200..299) return ""
+            val body = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().take(8192) }
+            val root = JSONObject(body)
+            val name = root.optString("name", "").trim()
+            val buildVer = root.optString("cast_build_revision", "").trim()
+            if (name.isNotBlank()) {
+                onLog(
+                    ProbeLogEntry(
+                        System.currentTimeMillis(),
+                        ProbeLevel.OK,
+                        "CAST_EUREKA",
+                        "Cast receiver: $name${if (buildVer.isNotBlank()) " ($buildVer)" else ""}"
+                    )
+                )
+            }
+            name
+        } catch (_: Throwable) {
+            ""
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
     /** Classifies the underlying daemon stack strictly from measured wire facts (zero brand hardcoding). */
     fun classifyArchetype(snap: SinkProbeSnapshot): String {
         val srv = snap.ssdpServerHeader.lowercase(Locale.ROOT)
@@ -348,6 +381,7 @@ object StackProbeEnrichers {
         val hasClassicAp = 7000 in snap.openPorts && 7100 in snap.openPorts && !snap.airPlayRequiresFairPlay
         val hasDlna = snap.upnpServices.any { it.contains("AVTransport", true) } || 60099 in snap.openPorts
         return when {
+            snap.hostUnreachable -> "Host unreachable (TCP timeout / Miracast P2P)"
             hasClassicAp && ("microstack" in srv || "220.68" in apSrv) -> "ActionsMicro / Classic AirPlay + Legacy DLNA"
             hasClassicAp -> "Classic AirPlay (7000+7100)" + if (hasDlna) " + DLNA" else ""
             snap.tizenOs.isNotBlank() || (8001 in snap.openPorts && 9197 in snap.openPorts) ->
@@ -355,16 +389,18 @@ object StackProbeEnrichers {
             snap.castTls8009Open && (6466 in snap.openPorts || 6467 in snap.openPorts || snap.androidTvCertCn.isNotBlank()) ->
                 "AndroidTV / Google Cast (8009 + RemoteV2)"
             snap.castTls8009Open -> "Google Cast Receiver (8009)" + if (hasDlna) " + DLNA" else ""
+            snap.webOsDetected || 3000 in snap.openPorts || 3001 in snap.openPorts ->
+                "LG webOS SSAP" + if (snap.msMice7250Open) " + MS-MICE" else if (hasDlna) " + DLNA" else ""
+            snap.vidaaDetected || 36669 in snap.openPorts ->
+                "Hisense VIDAA (:36669)" + if (hasDlna) " + DLNA" else ""
             snap.rokuModel.isNotBlank() || 8060 in snap.openPorts -> "Roku ECP (:8060)"
-            3000 in snap.openPorts || 3001 in snap.openPorts ->
-                "webOS SSAP" + if (snap.msMice7250Open) " + MS-MICE" else if (hasDlna) " + DLNA" else ""
             snap.msMice7250Open -> "MS-MICE Wireless Display (:7250)"
             "cling" in srv && snap.airPlayPort > 0 ->
                 "Android Cling DLNA + AirTunes (${snap.airPlayPort})"
             hasDlna && snap.airPlayPort > 0 -> "DLNA Renderer + AirPlay (:${snap.airPlayPort})"
             hasDlna -> "UPnP / DLNA MediaRenderer"
             snap.airPlayRequiresFairPlay -> "Paired/FairPlay AirPlay Only"
-            snap.openPorts.isEmpty() -> "No open casting daemons"
+            snap.openPorts.isEmpty() -> "No open casting daemons (Universal Browser QR ready)"
             else -> "Unknown stack (ports=${snap.openPorts.take(6).joinToString(",")})"
         }
     }

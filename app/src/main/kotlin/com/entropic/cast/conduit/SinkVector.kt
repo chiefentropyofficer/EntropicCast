@@ -37,12 +37,22 @@ enum class CastCapToken {
     TRUST_DLNA_OPEN,
     TRUST_TIZEN_REMOTE,
     TRUST_CAST_OPEN,
+    TRUST_WEBOS_REMOTE,
+    TRUST_VIDAA_REMOTE,
+    TRUST_ROKU_ECP,
+    TRUST_UNIVERSAL_BROWSER,
     TRUST_BLOCKED_DRM,
     RTSP_7000_READY,
     CLASSIC_7100_OPEN,
     AIRPLAY_DYNAMIC_READY,
     UPNP_AVTRANSPORT_READY,
     TIZEN_BROWSER_READY,
+    CAST_V2_DASHCAST_READY,
+    CAST_V2_MEDIA_READY,
+    LG_WEBOS_READY,
+    HISENSE_VIDAA_READY,
+    ROKU_ECP_READY,
+    UNIVERSAL_BROWSER_READY,
     ENC_VBR_READY,
     ENC_CBR_READY,
     ENC_HLS_CBR_READY,
@@ -53,11 +63,14 @@ enum class CastCapToken {
     PACK_AVCC_READY,
     PACK_FMP4_MSE_READY,
     PACK_DIRECT_FRAME_READY,
+    PACK_MJPEG_READY,
+    PACK_RTSP_H264_READY,
     PACK_TS_SIZED_READY,
     PACK_TS_LIVE_READY,
     PACK_HLS_READY,
     SEND_LIVE_MIRROR,
     SEND_WS_LOW_LAT,
+    SEND_RTSP_RTP,
     SEND_HTTP_PULL,
     SEND_HTTP_LIVE,
     SUSTAIN_ACTIVE
@@ -105,10 +118,14 @@ data class SinkProbeSnapshot(
     val tizenOs: String = "",
     val tizenModel: String = "",
     val tizenTokenAuth: Boolean = false,
+    val webOsDetected: Boolean = false,
+    val vidaaDetected: Boolean = false,
     val rokuModel: String = "",
+    val rokuMediaChannels: List<String> = emptyList(),
     val androidTvCertCn: String = "",
     val msMice7250Open: Boolean = false,
     val proxyIntercepted: Boolean = false,
+    val hostUnreachable: Boolean = false,
     val stackArchetype: String = "",
     val probedAtMs: Long = System.currentTimeMillis()
 )
@@ -192,10 +209,14 @@ data class SinkVector(
     val tizenOs: String = "",
     val tizenModel: String = "",
     val tizenTokenAuth: Boolean = false,
+    val webOsDetected: Boolean = false,
+    val vidaaDetected: Boolean = false,
     val rokuModel: String = "",
+    val rokuMediaChannels: List<String> = emptyList(),
     val androidTvCertCn: String = "",
     val msMice7250Open: Boolean = false,
     val rtsp7000HardRefused: Boolean = false,
+    val hostUnreachable: Boolean = false,
     // Local encoder facts
     val hasHwAvcEncoder: Boolean = true,
     val encoderName: String = "",
@@ -241,12 +262,32 @@ data class SinkVector(
         get() = tizenOs.contains("Tizen", ignoreCase = true) ||
             (8001 in openPorts && 8002 in openPorts)
 
+    /** Google Cast v2 (:8009 TLS + Protobuf) covering Chromecast, Mi TV Stick/Box, Shield, Android TV, Google TV. */
+    val hasGoogleCast: Boolean
+        get() = castTls8009Open || 8009 in openPorts
+
+    /** LG webOS Smart TVs exposing SSAP remote WebSocket (:3001 WSS / :3000 WS). */
+    val hasWebOsSsap: Boolean
+        get() = webOsDetected || 3000 in openPorts || 3001 in openPorts
+
+    /** Hisense VIDAA Smart TVs exposing local MQTT RemoteNow service (:36669). */
+    val hasHisenseVidaa: Boolean
+        get() = vidaaDetected || 36669 in openPorts
+
+    /** Roku TVs and streaming players exposing External Control Protocol (:8060). */
+    val hasRokuEcp: Boolean
+        get() = 8060 in openPorts || rokuModel.isNotBlank()
+
     val drmWallDetected: Boolean
         get() = !proxyIntercepted &&
             (!hasAirPlayPorts || airPlayRequiresFairPlay) &&
             !hasDynamicAirPlayPort &&
+            !hasGoogleCast &&
             !hasDlnaPort &&
             !hasTizenRemote &&
+            !hasWebOsSsap &&
+            !hasHisenseVidaa &&
+            !hasRokuEcp &&
             airPlayRequiresFairPlay
 
     fun compactSummary(): String = buildString {
@@ -258,11 +299,15 @@ data class SinkVector(
         if (airPlayPort > 0) append(" apPort=$airPlayPort")
         append(" upnpAvt=$hasUpnpAvTransport")
         if (dlnaSinkMimes.isNotEmpty()) append(" mimes=${dlnaSinkMimes.size}")
-        if (castTls8009Open) append(" cast8009=true")
+        if (hasGoogleCast) append(" cast8009=true")
         if (msMice7250Open) append(" mice7250=true")
         if (tizenOs.isNotBlank()) append(" tizen=$tizenOs")
         if (hasTizenRemote) append(" tizenRemote=true")
+        if (hasWebOsSsap) append(" webos=true")
+        if (hasHisenseVidaa) append(" vidaa=true")
+        if (hasRokuEcp) append(" roku=true")
         if (airPlayRequiresFairPlay) append(" fairplay=true")
+        if (hostUnreachable) append(" unreachable=true")
         if (proxyIntercepted) append(" vpnIntercept=true")
         append(" enc=${encoderName.ifBlank { "none" }}")
         append(" band=${frequencyMhz}MHz")
@@ -307,10 +352,14 @@ data class SinkVector(
         put("tizen_os", tizenOs)
         put("tizen_model", tizenModel)
         put("tizen_token_auth", tizenTokenAuth)
+        put("webos_detected", webOsDetected)
+        put("vidaa_detected", vidaaDetected)
         put("roku_model", rokuModel)
+        put("roku_media_channels", JSONArray(rokuMediaChannels))
         put("atv_cert_cn", androidTvCertCn)
         put("ms_mice_7250_open", msMice7250Open)
         put("rtsp_7000_hard_refused", rtsp7000HardRefused)
+        put("host_unreachable", hostUnreachable)
         put("has_hw_avc_encoder", hasHwAvcEncoder)
         put("encoder_name", encoderName)
         put("encoder_max_w", encoderMaxWidth)
@@ -375,10 +424,14 @@ data class SinkVector(
                 tizenOs = o.optString("tizen_os", ""),
                 tizenModel = o.optString("tizen_model", ""),
                 tizenTokenAuth = o.optBoolean("tizen_token_auth", false),
+                webOsDetected = o.optBoolean("webos_detected", false),
+                vidaaDetected = o.optBoolean("vidaa_detected", false),
                 rokuModel = o.optString("roku_model", ""),
+                rokuMediaChannels = strList("roku_media_channels"),
                 androidTvCertCn = o.optString("atv_cert_cn", ""),
                 msMice7250Open = o.optBoolean("ms_mice_7250_open", false),
                 rtsp7000HardRefused = o.optBoolean("rtsp_7000_hard_refused", false),
+                hostUnreachable = o.optBoolean("host_unreachable", false),
                 hasHwAvcEncoder = o.optBoolean("has_hw_avc_encoder", true),
                 encoderName = o.optString("encoder_name", ""),
                 encoderMaxWidth = o.optInt("encoder_max_w", 1280),

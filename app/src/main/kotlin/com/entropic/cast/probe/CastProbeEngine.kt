@@ -158,33 +158,51 @@ class CastProbeEngine(
                     var airPlayFacts = AirPlayProbeFacts()
                     var port7100DirectXmlOk = false
                     var proxyIntercepted = false
+                    var hostUnreachable = false
                     var dlnaSinkMimes = emptyList<String>()
                     var tizenInfo = TizenInfo()
+                    var castFriendlyName = ""
                     var rokuModel = ""
+                    var rokuMediaChannels = emptyList<String>()
                     var androidTvCertCn = ""
 
                     if (host.isNotBlank()) {
                         log(ProbeLevel.STEP, "SCAN", "Sweeping ${sweepList.size} daemon ports on $host ...")
-                        val futures: List<Pair<Int, Future<Boolean>>> = sweepList.map { p ->
-                            p to executor.submit<Boolean> { isTcpOpen(host, p, SWEEP_TIMEOUT_MS, wifiNet) }
+                        val futures: List<Pair<Int, Future<ConnectOutcome>>> = sweepList.map { p ->
+                            p to executor.submit<ConnectOutcome> { probeTcpConnect(host, p, SWEEP_TIMEOUT_MS, wifiNet) }
                         }
+                        var refusedCount = 0
+                        var timeoutCount = 0
                         for ((p, f) in futures) {
                             if (probeGen.get() != myGen) {
                                 futures.forEach { it.second.cancel(true) }
                                 return@submit
                             }
-                            val open = runCatching { f.get() }.getOrDefault(false)
+                            val outcome: ConnectOutcome = runCatching { f.get() }.getOrNull() ?: ConnectOutcome.TIMEOUT
                             if (probeGen.get() != myGen) {
                                 futures.forEach { it.second.cancel(true) }
                                 return@submit
                             }
-                            if (open) {
-                                openPorts += p
-                                log(ProbeLevel.OK, "$p", "TCP OPEN on $host:$p")
+                            when (outcome) {
+                                ConnectOutcome.OPEN -> {
+                                    openPorts += p
+                                    log(ProbeLevel.OK, "$p", "TCP OPEN on $host:$p")
+                                }
+                                ConnectOutcome.REFUSED -> refusedCount++
+                                ConnectOutcome.TIMEOUT -> timeoutCount++
                             }
                         }
                         if (openPorts.isEmpty()) {
-                            log(ProbeLevel.WARN, "SCAN", "No TCP ports open from sweep list on $host")
+                            if (refusedCount == 0 && timeoutCount >= sweepList.size && targetLocs.isEmpty() && targetMdnsLines.isEmpty()) {
+                                hostUnreachable = true
+                                log(
+                                    ProbeLevel.WARN,
+                                    "SCAN",
+                                    "Host $host UNREACHABLE on WLAN ($timeoutCount/${sweepList.size} TCP timeouts — TV may be off or in Wi-Fi Direct / Miracast mode)"
+                                )
+                            } else {
+                                log(ProbeLevel.WARN, "SCAN", "No TCP ports open from sweep list on $host (refused=$refusedCount, timeout=$timeoutCount)")
+                            }
                         } else {
                             log(ProbeLevel.INFO, "SCAN", "Open ports on $host: ${openPorts.joinToString(", ")}")
                             for (p in openPorts) {
@@ -244,8 +262,15 @@ class CastProbeEngine(
                                 if (8001 in openPorts && portResults[8001]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
                                     tizenInfo = StackProbeEnrichers.probeSamsungTizen(host, onLog)
                                 }
+                                if (8008 in openPorts && portResults[8008]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
+                                    castFriendlyName = StackProbeEnrichers.probeCastEurekaName(host, onLog)
+                                }
                                 if (8060 in openPorts && portResults[8060]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
                                     rokuModel = StackProbeEnrichers.probeRokuEcp(host, onLog)
+                                    rokuMediaChannels = com.entropic.cast.stream.RokuEcpLauncher.queryMediaChannels(host)
+                                    if (rokuMediaChannels.isNotEmpty()) {
+                                        log(ProbeLevel.OK, "ROKU_ECP", "Installed Roku cast channels: ${rokuMediaChannels.joinToString(",")}")
+                                    }
                                 }
                                 if (6467 in openPorts && probeGen.get() == myGen) {
                                     androidTvCertCn = StackProbeEnrichers.probeAndroidTvCertCn(host, onLog)
@@ -269,6 +294,12 @@ class CastProbeEngine(
                         airPlayFacts.rtspResponded &&
                         !airPlayFacts.sawAuthWall
                     val effectiveAirPlayFairPlay = if (classicClearAirPlay) false else airPlayFacts.requiresFairPlay
+                    val webOsDetected = (3000 in verifiedOpenPorts || 3001 in verifiedOpenPorts) ||
+                        targetSsdp.any { it.st.contains("webos", true) || it.server.contains("webOS", true) } ||
+                        upnpMeta.manufacturer.contains("LG", ignoreCase = true) && (3000 in openPorts || 3001 in openPorts)
+                    val vidaaDetected = (36669 in verifiedOpenPorts) ||
+                        ssdpServerHeader.contains("VIDAA", ignoreCase = true) ||
+                        upnpMeta.manufacturer.contains("Hisense", ignoreCase = true) && 36669 in openPorts
 
                     val preSnap = SinkProbeSnapshot(
                         targetHost = host,
@@ -279,7 +310,10 @@ class CastProbeEngine(
                         mdnsReplies = targetMdnsLines,
                         mdnsTxt = mergedMdnsTxt,
                         upnpUdn = upnpMeta.udn,
-                        upnpFriendlyName = upnpMeta.friendlyName.ifBlank { tizenInfo.modelName },
+                        upnpFriendlyName = upnpMeta.friendlyName
+                            .ifBlank { castFriendlyName }
+                            .ifBlank { mergedMdnsTxt["fn"].orEmpty() }
+                            .ifBlank { tizenInfo.modelName },
                         upnpModelName = upnpMeta.modelName.ifBlank { tizenInfo.model.ifBlank { rokuModel } },
                         upnpManufacturer = upnpMeta.manufacturer,
                         upnpServices = upnpMeta.services,
@@ -302,10 +336,14 @@ class CastProbeEngine(
                         tizenOs = tizenInfo.os,
                         tizenModel = tizenInfo.modelName.ifBlank { tizenInfo.model },
                         tizenTokenAuth = tizenInfo.tokenAuthSupport,
+                        webOsDetected = webOsDetected,
+                        vidaaDetected = vidaaDetected,
                         rokuModel = rokuModel,
+                        rokuMediaChannels = rokuMediaChannels,
                         androidTvCertCn = androidTvCertCn,
                         msMice7250Open = 7250 in verifiedOpenPorts,
-                        proxyIntercepted = proxyIntercepted
+                        proxyIntercepted = proxyIntercepted,
+                        hostUnreachable = hostUnreachable
                     )
                     val archetype = if (proxyIntercepted) {
                         "Blocked by local VPN / firewall proxy"
@@ -427,14 +465,22 @@ class CastProbeEngine(
         executor.shutdownNow()
     }
 
-    private fun isTcpOpen(host: String, port: Int, timeoutMs: Int, wifiNet: Network? = null): Boolean =
-        runCatching {
+    private enum class ConnectOutcome { OPEN, REFUSED, TIMEOUT }
+
+    private fun probeTcpConnect(host: String, port: Int, timeoutMs: Int, wifiNet: Network? = null): ConnectOutcome =
+        try {
             Socket().use { s ->
                 runCatching { wifiNet?.bindSocket(s) }
                 s.connect(InetSocketAddress(host, port), timeoutMs)
-                true
+                ConnectOutcome.OPEN
             }
-        }.getOrDefault(false)
+        } catch (_: SocketTimeoutException) {
+            ConnectOutcome.TIMEOUT
+        } catch (_: java.net.ConnectException) {
+            ConnectOutcome.REFUSED
+        } catch (_: Throwable) {
+            ConnectOutcome.TIMEOUT
+        }
 
     private fun probeHttpRaw(host: String, port: Int, path: String, wifiNet: Network? = null): PortProbeResult {
         val t0 = System.nanoTime()
@@ -516,12 +562,19 @@ class CastProbeEngine(
         private const val SWEEP_TIMEOUT_MS = 650
         private val SERVICE_TYPE_RX = Regex("<(?:[A-Za-z0-9_.-]+:)?serviceType[^>]*>([^<]+)</(?:[A-Za-z0-9_.-]+:)?serviceType>", RegexOption.IGNORE_CASE)
         private val SERVICE_BLOCK_RX = Regex("<(?:[A-Za-z0-9_.-]+:)?service\\b[^>]*>([\\s\\S]*?)</(?:[A-Za-z0-9_.-]+:)?service>", RegexOption.IGNORE_CASE)
-        private val TLS_OR_BINARY_PORTS = setOf(443, 1926, 3001, 6466, 6467, 7250, 7345, 8002, 8009, 36669, 55000)
+        private val TLS_OR_BINARY_PORTS = setOf(
+            443, 1926, 2067, 3001, 5555, 6466, 6467, 7250, 7345,
+            7382, 7385, 7386, 7387, 7388, 7389, 7390, 7395, 7400,
+            8002, 8009, 8121, 25123, 29736, 36669, 36670, 38400,
+            39458, 49200, 49300, 52020, 52030, 55000, 56789
+        )
         private val SWEEP_PORTS = listOf(
-            80, 443, 554, 1900, 1925, 1926, 3000, 3001, 3689, 5000,
-            6466, 6467, 7000, 7100, 7236, 7250, 7345, 7678,
-            8000, 8001, 8002, 8008, 8009, 8060, 8080, 8090,
-            9000, 9080, 9197, 36669, 42030, 49152, 49153, 50000, 55000, 60099
+            80, 443, 554, 1900, 1925, 1926, 2067, 3000, 3001, 3689, 5000, 5555,
+            6466, 6467, 7000, 7100, 7236, 7250, 7345,
+            7382, 7385, 7386, 7387, 7388, 7389, 7390, 7395, 7400, 7678,
+            8000, 8001, 8002, 8008, 8009, 8060, 8080, 8090, 8121,
+            9000, 9080, 9197, 25123, 29736, 36669, 36670, 38400, 39458,
+            42030, 49152, 49153, 49200, 49300, 50000, 52020, 52030, 55000, 56789, 60099
         )
 
         /**

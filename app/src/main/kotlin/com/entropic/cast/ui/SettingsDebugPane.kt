@@ -35,6 +35,7 @@ internal class SettingsDebugPane(
 ) {
     interface Callbacks {
         fun onOpenOsWifiSettings()
+        fun onOpenSystemCastSettings()
         fun onProbeManualIp(host: String)
         fun onScanLanReceivers()
         fun onPickLanReceiver(rx: LanReceiver)
@@ -50,6 +51,7 @@ internal class SettingsDebugPane(
         fun onWorkbenchSealCurrent()
         fun onWorkbenchRollback()
         fun onWorkbenchResetChamber()
+        fun onSaveCustomCastAppId(appId: String)
         fun onTvMarkerLog(entry: ProbeLogEntry)
         fun onTvMarkerRecorded(stateName: String, kb: String)
         fun onOpenLocationSettings()
@@ -254,14 +256,14 @@ internal class SettingsDebugPane(
         }
         addView(osWifiSummaryText)
 
-        addView(
-            makeBtn("Switch Wi-Fi in OS Settings", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.SIGNAL) {
+        addView(makeRow(
+            makeBtn("Switch Wi-Fi (OS)", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.SIGNAL) {
                 callbacks.onOpenOsWifiSettings()
             },
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = context.dp(12) }
-        )
+            makeBtn("Wireless Display (OS)", DatumTokens.PLATE, DatumTokens.CAUTION, DatumTokens.RULE_ACTIVE) {
+                callbacks.onOpenSystemCastSettings()
+            }
+        ))
 
         addView(makeSubLabel("Manual target IP override"))
         val ipRow = LinearLayout(context).apply {
@@ -445,8 +447,37 @@ internal class SettingsDebugPane(
             makeBtn("Reset chamber & self-heals", DatumTokens.PLATE, DatumTokens.STOP, DatumTokens.STOP) {
                 callbacks.onWorkbenchResetChamber()
             },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = context.dp(10)
+            }
         )
+
+        addView(makeSubLabel("Google Cast Web Receiver App ID (optional, default 84912283)"))
+        val castAppRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val castAppInput = EditText(context).apply {
+            hint = "84912283 (DashCast)"
+            setHintTextColor(DatumTokens.INK_MUTED)
+            setTextColor(DatumTokens.INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            setSingleLine(true)
+            background = DatumDrawables.recessedWell(context)
+            setPadding(context.dp(10), context.dp(8), context.dp(10), context.dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = context.dp(8)
+            }
+        }
+        castAppRow.addView(castAppInput)
+        castAppRow.addView(makeBtn("Set App ID", DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.RULE_ACTIVE) {
+            callbacks.onSaveCustomCastAppId(castAppInput.text.toString().trim())
+        })
+        addView(castAppRow)
     }
 
     private fun buildDiagnosticsContent(): LinearLayout = LinearLayout(context).apply {

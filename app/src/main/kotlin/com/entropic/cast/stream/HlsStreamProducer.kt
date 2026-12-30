@@ -105,6 +105,7 @@ class HlsStreamProducer(
         if (cur < minStart) {
             val header = "HTTP/1.1 503 Service Unavailable\r\n" +
                 "Content-Type: application/vnd.apple.mpegurl\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
                 "Content-Length: 0\r\n" +
                 "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
                 "Retry-After: 1\r\n" +
@@ -132,6 +133,8 @@ class HlsStreamProducer(
         val bytes = playlist.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 200 OK\r\n" +
             "Content-Type: application/vnd.apple.mpegurl\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
             "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
             "Pragma: no-cache\r\n" +
@@ -148,7 +151,7 @@ class HlsStreamProducer(
         val match = SEGMENT_RX.find(path)
         val num = match?.groupValues?.get(1)?.toIntOrNull()
         if (num == null) {
-            val header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            val header = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
             SessionTimeline.tx("HTTP_RESP", "seg=invalid path=$path headers=[$header]", connId)
             out.write(header.toByteArray(Charsets.US_ASCII))
             out.flush()
@@ -161,7 +164,7 @@ class HlsStreamProducer(
             bytes = hlsSegments[num]
         }
         if (bytes == null) {
-            val header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            val header = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
             SessionTimeline.tx("HTTP_RESP", "seg=$num headers=[$header]", connId)
             out.write(header.toByteArray(Charsets.US_ASCII))
             out.flush()
@@ -170,6 +173,8 @@ class HlsStreamProducer(
         }
         val header = "HTTP/1.1 200 OK\r\n" +
             "Content-Type: video/mp2t\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
             "Cache-Control: public, max-age=10\r\n" +
             "Connection: close\r\n\r\n"
