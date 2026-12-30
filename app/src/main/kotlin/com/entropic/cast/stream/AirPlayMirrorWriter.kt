@@ -17,7 +17,8 @@ internal class AirPlayMirrorWriter(
     private val connId: Int,
     private val stopFlag: AtomicBoolean,
     private val onWriteError: (Throwable) -> Unit,
-    private val maxPendingVideo: Int = MAX_PENDING_VIDEO
+    private val maxPendingVideo: Int = MAX_PENDING_VIDEO,
+    private val payloadCipher: ((ByteArray, Int, Int) -> Unit)? = null
 ) {
     private val queueCap: Int = maxPendingVideo.coerceIn(1, 6)
 
@@ -168,6 +169,16 @@ internal class AirPlayMirrorWriter(
             }
 
             try {
+                if (payloadCipher != null &&
+                    frame.type == AirPlayPacketFramer.PAYLOAD_TYPE_VIDEO &&
+                    frame.len > AirPlayPacketFramer.HEADER_SIZE
+                ) {
+                    payloadCipher.invoke(
+                        frame.buf,
+                        AirPlayPacketFramer.HEADER_SIZE,
+                        frame.len - AirPlayPacketFramer.HEADER_SIZE
+                    )
+                }
                 val wStart = SystemClock.elapsedRealtime()
                 out.write(frame.buf, 0, frame.len)
                 out.flush()

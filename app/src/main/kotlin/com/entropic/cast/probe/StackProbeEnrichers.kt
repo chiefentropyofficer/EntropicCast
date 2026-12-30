@@ -120,21 +120,40 @@ object StackProbeEnrichers {
             onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "AIRPLAY:$port", "RTSP OPTIONS -> ${firstLine.take(96)}"))
         }
 
-        val rtspInfo = fetchRawSingleShot(
-            host, port,
-            "GET /info RTSP/1.0\r\nCSeq: 2\r\nUser-Agent: AirPlay/320.20\r\nConnection: close\r\n\r\n"
+        val rtspInfoBytes = fetchRawBinarySingleShot(
+            host,
+            port,
+            buildRtspGetInfoRequest()
         )
-        if (rtspInfo.isNotBlank()) {
-            val firstLine = rtspInfo.lineSequence().firstOrNull().orEmpty()
-            if (firstLine.startsWith("RTSP/", ignoreCase = true)) rtspResponded = true
+        if (rtspInfoBytes != null && rtspInfoBytes.isNotEmpty()) {
+            val splitIdx = findHttpHeaderBodySplit(rtspInfoBytes)
+            val headText = String(rtspInfoBytes, 0, if (splitIdx > 0) splitIdx else minOf(rtspInfoBytes.size, 1024), Charsets.ISO_8859_1)
+            val firstLine = headText.lineSequence().firstOrNull().orEmpty()
+            if (firstLine.startsWith("RTSP/", ignoreCase = true) || firstLine.startsWith("HTTP/", ignoreCase = true)) {
+                rtspResponded = true
+            }
             if (serverHeader.isBlank()) {
-                HEADER_SERVER_RX.find(rtspInfo)?.groupValues?.get(1)?.trim()?.let { serverHeader = it }
+                HEADER_SERVER_RX.find(headText)?.groupValues?.get(1)?.trim()?.let { serverHeader = it }
             }
             if (firstLine.contains("403") || firstLine.contains("470")) {
                 sawAuthWall = true
                 requiresFairPlay = true
             }
-            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "AIRPLAY:$port", "RTSP GET /info -> ${firstLine.take(96)} (${rtspInfo.length}B)"))
+            var parsedDetail = ""
+            if (splitIdx in 1 until rtspInfoBytes.size) {
+                val body = rtspInfoBytes.copyOfRange(splitIdx, rtspInfoBytes.size)
+                val dict = com.entropic.cast.stream.BinaryPlist.parse(body) as? com.entropic.cast.stream.BinaryPlist.Value.Dict
+                if (dict != null) {
+                    val m = dict.getString("model").orEmpty()
+                    val sv = dict.getString("sourceVersion").orEmpty()
+                    val vv = dict.getInt("vv") ?: 0
+                    val feat = dict.getLong("features")
+                    if (feat != null && featuresHex.isBlank()) featuresHex = "0x${java.lang.Long.toHexString(feat)}"
+                    if (vv >= 2 || dict.getBytes("pk") != null) hapPairable = true
+                    parsedDetail = " model=${m.ifBlank { "?" }} srcVer=${sv.ifBlank { "?" }} vv=$vv"
+                }
+            }
+            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "AIRPLAY:$port", "RTSP GET /info -> ${firstLine.take(72)} (${rtspInfoBytes.size}B$parsedDetail)"))
         }
 
         val streamXml = fetchRawSingleShot(
@@ -372,4 +391,57 @@ object StackProbeEnrichers {
             if (total > 0) String(buf, 0, total) else ""
         }
     }.getOrDefault("")
+
+    private fun buildRtspGetInfoRequest(): ByteArray {
+        val body = com.entropic.cast.stream.BinaryPlist.build(
+            com.entropic.cast.stream.BinaryPlist.dict(
+                "qualifier" to com.entropic.cast.stream.BinaryPlist.Value.Arr(
+                    listOf(com.entropic.cast.stream.BinaryPlist.Value.Str("txtAirPlay"))
+                )
+            )
+        )
+        val head = ("GET /info RTSP/1.0\r\n" +
+            "CSeq: 2\r\n" +
+            "User-Agent: AirPlay/320.20\r\n" +
+            "Content-Type: application/x-apple-binary-plist\r\n" +
+            "Content-Length: ${body.size}\r\n" +
+            "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
+        return ByteArray(head.size + body.size).also {
+            System.arraycopy(head, 0, it, 0, head.size)
+            System.arraycopy(body, 0, it, head.size, body.size)
+        }
+    }
+
+    private fun fetchRawBinarySingleShot(host: String, port: Int, request: ByteArray): ByteArray? = runCatching {
+        Socket().use { sock ->
+            sock.connect(InetSocketAddress(host, port), 1200)
+            sock.soTimeout = 1000
+            sock.getOutputStream().write(request)
+            sock.getOutputStream().flush()
+            val inp = sock.getInputStream()
+            val out = java.io.ByteArrayOutputStream(2048)
+            val buf = ByteArray(1024)
+            while (out.size() < 16_384) {
+                val n = try {
+                    inp.read(buf)
+                } catch (_: SocketTimeoutException) {
+                    break
+                }
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
+        }
+    }.getOrNull()
+
+    private fun findHttpHeaderBodySplit(bytes: ByteArray): Int {
+        for (i in 0 until bytes.size - 3) {
+            if (bytes[i] == 0x0D.toByte() && bytes[i + 1] == 0x0A.toByte() &&
+                bytes[i + 2] == 0x0D.toByte() && bytes[i + 3] == 0x0A.toByte()
+            ) {
+                return i + 4
+            }
+        }
+        return -1
+    }
 }

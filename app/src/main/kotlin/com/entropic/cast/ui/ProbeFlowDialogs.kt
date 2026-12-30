@@ -490,12 +490,23 @@ object ProbeFlowDialogs {
         })
 
         if (launch.ir.talk.protocol == com.entropic.cast.conduit.TalkProtocol.TIZEN_BROWSER_MSE) {
+            val isDirect = launch.ir.pack.container == com.entropic.cast.conduit.PackContainer.DIRECT_FRAME_WS
             card.addView(TextView(context).apply {
-                text = if (launch.ir.talk.tizenAuthToken.isBlank()) {
-                    "First time: press 'Allow' on your Samsung TV remote to open Browser Mirror."
-                } else {
-                    "Opening Samsung TV Browser for ~200 ms 1080p MSE mirroring..."
+                text = when {
+                    launch.ir.talk.tizenAuthToken.isBlank() ->
+                        "First time: press 'Allow' on your Samsung TV remote to open Browser Mirror."
+                    isDirect ->
+                        "Opening Samsung TV Browser for ~50-120 ms zero-buffer EntropicDirect mirroring..."
+                    else ->
+                        "Opening Samsung TV Browser for 1080p MSE mirroring..."
                 }
+                setTextColor(DatumTokens.CAUTION)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(0, 0, 0, context.dp(8))
+            })
+        } else if (launch.ir.talk.protocol == com.entropic.cast.conduit.TalkProtocol.AIRPLAY_DYNAMIC) {
+            card.addView(TextView(context).apply {
+                text = "Negotiating open-crypto AirPlay on :${launch.ir.talk.rtspPort} (Curve25519 / HAP)..."
                 setTextColor(DatumTokens.CAUTION)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setPadding(0, 0, 0, context.dp(8))

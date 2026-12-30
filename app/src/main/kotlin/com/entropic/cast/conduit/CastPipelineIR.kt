@@ -10,9 +10,9 @@ enum class RangePolicy { REJECT_NONZERO_416, IGNORE_RETURN_200_LIVE }
 
 enum class DidlMode { WITH_PN_SIZED, LIVE_NO_PN, EMPTY_METADATA }
 
-enum class TalkProtocol { AIRPLAY_CLASSIC, UPNP_AVTRANSPORT, TIZEN_BROWSER_MSE }
+enum class TalkProtocol { AIRPLAY_CLASSIC, AIRPLAY_DYNAMIC, UPNP_AVTRANSPORT, TIZEN_BROWSER_MSE }
 
-enum class PackContainer { AIRPLAY_128_AVCC, MPEG_TS_SIZED_1H, MPEG_TS_LIVE_ENDLESS, HLS_LIVE, FMP4_WS_MSE }
+enum class PackContainer { AIRPLAY_128_AVCC, MPEG_TS_SIZED_1H, MPEG_TS_LIVE_ENDLESS, HLS_LIVE, FMP4_WS_MSE, DIRECT_FRAME_WS }
 
 data class LinkPlan(
     val recipeId: String,
@@ -40,7 +40,9 @@ data class TalkPlan(
     val rtspMaxAttempts: Int,
     val rtspCooldownMs: Long,
     val tizenTokenAuth: Boolean = false,
-    val tizenAuthToken: String = ""
+    val tizenAuthToken: String = "",
+    val airPlayPreferHap: Boolean = false,
+    val airPlayEncryptVideo: Boolean = false
 )
 
 data class VideoPlan(
@@ -109,7 +111,8 @@ data class CastPipelineIR(
     fun slotSummaryLines(): List<String> {
         val talkInfo = when (talk.protocol) {
             TalkProtocol.AIRPLAY_CLASSIC -> "rtsp=${talk.rtspPort}->${talk.mirrorPort}"
-            TalkProtocol.TIZEN_BROWSER_MSE -> "tizenWs=${if (talk.tizenTokenAuth) "8002/TLS" else "8001/WS"} paired=${talk.tizenAuthToken.isNotBlank()}"
+            TalkProtocol.AIRPLAY_DYNAMIC -> "dynRtsp=${talk.rtspPort}->dataPort hap=${talk.airPlayPreferHap} encVid=${talk.airPlayEncryptVideo}"
+            TalkProtocol.TIZEN_BROWSER_MSE -> "tizenWs=${if (talk.tizenTokenAuth) "8002/TLS" else "8001/WS"} path=${pack.streamPath} paired=${talk.tizenAuthToken.isNotBlank()}"
             TalkProtocol.UPNP_AVTRANSPORT -> "stopFirst=${talk.stopBeforeSetUri} url=${talk.avTransportControlUrl.ifBlank { ":60099" }}"
         }
         val profLabel = when (video.avcProfile) {
@@ -173,11 +176,17 @@ object CastPipelineIrCompiler {
             openLawful = trustR?.id != "TRUST_REFUSE_DRM_WALL"
         )
 
-        val isAirPlay = adapter.laneKey() == "airplay"
-        val isTizenMse = adapter.laneKey() == "tizen_mse"
+        val lane = adapter.laneKey()
+        val isAirPlayClassic = lane == "airplay"
+        val isAirPlayDynamic = lane == "airplay_dynamic"
+        val isAirPlay = isAirPlayClassic || isAirPlayDynamic
+        val isTizenDirect = lane == "tizen_direct"
+        val isTizenMse = lane == "tizen_mse"
+        val isTizenBrowser = isTizenDirect || isTizenMse
         val talkProtocol = when {
-            isAirPlay -> TalkProtocol.AIRPLAY_CLASSIC
-            isTizenMse -> TalkProtocol.TIZEN_BROWSER_MSE
+            isAirPlayClassic -> TalkProtocol.AIRPLAY_CLASSIC
+            isAirPlayDynamic -> TalkProtocol.AIRPLAY_DYNAMIC
+            isTizenBrowser -> TalkProtocol.TIZEN_BROWSER_MSE
             else -> TalkProtocol.UPNP_AVTRANSPORT
         }
         val resolvedAvt = glovebox.avTransportControlUrl.ifBlank {
@@ -192,11 +201,13 @@ object CastPipelineIrCompiler {
             else -> 300L
         }
         val useTizenTls = vec.tizenTokenAuth || (8002 in vec.openPorts)
+        val preferHap = talkR?.params?.get("preferHap") == "true" || trustR?.params?.get("preferHap") == "true"
+        val encryptVid = packR?.params?.get("encryptVideo") == "true"
         val talkPlan = TalkPlan(
             recipeId = talkR?.id ?: "TALK_UNKNOWN",
             protocol = talkProtocol,
             rtspPort = talkR?.params?.get("rtspPort")?.toIntOrNull() ?: vec.effectiveAirPlayRtspPort,
-            mirrorPort = talkR?.params?.get("mirrorPort")?.toIntOrNull() ?: 7100,
+            mirrorPort = talkR?.params?.get("mirrorPort")?.toIntOrNull() ?: if (isAirPlayDynamic) 0 else 7100,
             avTransportControlUrl = resolvedAvt,
             connectionManagerControlUrl = resolvedCm,
             avTransportEventSubUrl = resolvedEv,
@@ -205,7 +216,9 @@ object CastPipelineIrCompiler {
             rtspMaxAttempts = glovebox.rtspMaxAttempts,
             rtspCooldownMs = glovebox.rtspCooldownMs,
             tizenTokenAuth = useTizenTls,
-            tizenAuthToken = glovebox.tizenAuthToken
+            tizenAuthToken = glovebox.tizenAuthToken,
+            airPlayPreferHap = preferHap,
+            airPlayEncryptVideo = encryptVid
         )
 
         val baseProfile = videoR?.videoProfile ?: run {
@@ -236,7 +249,7 @@ object CastPipelineIrCompiler {
                 bitrateBps = bps,
                 iFrameIntervalSec = iSec,
                 bitrateMode = if (cbr) MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR else MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                repeatPreviousFrameAfterUs = if (isAirPlay) 100_000L else 33_333L,
+                repeatPreviousFrameAfterUs = if (isAirPlay) 100_000L else 250_000L,
                 avcProfile = prof,
                 avcLevel = lvl
             )
@@ -275,6 +288,7 @@ object CastPipelineIrCompiler {
 
         val container = when {
             isAirPlay -> PackContainer.AIRPLAY_128_AVCC
+            isTizenDirect -> PackContainer.DIRECT_FRAME_WS
             isTizenMse -> PackContainer.FMP4_WS_MSE
             packR?.muxProfile?.modeKey == MuxProfile.MPEG_TS_LIVE.modeKey -> PackContainer.MPEG_TS_LIVE_ENDLESS
             packR?.muxProfile != null -> PackContainer.MPEG_TS_SIZED_1H
@@ -291,10 +305,14 @@ object CastPipelineIrCompiler {
             else -> baseMux?.mimeType ?: "video/mp2t"
         }
         val effectiveMime = glovebox.dlnaMimeOverride.takeIf {
-            it.isNotBlank() && container != PackContainer.HLS_LIVE && container != PackContainer.FMP4_WS_MSE
+            it.isNotBlank() &&
+                container != PackContainer.HLS_LIVE &&
+                container != PackContainer.FMP4_WS_MSE &&
+                container != PackContainer.DIRECT_FRAME_WS
         } ?: when (container) {
             PackContainer.HLS_LIVE -> "application/vnd.apple.mpegurl"
             PackContainer.FMP4_WS_MSE -> "video/mp4"
+            PackContainer.DIRECT_FRAME_WS -> "image/jpeg"
             PackContainer.MPEG_TS_SIZED_1H -> baseMux?.mimeType ?: "video/mp2t"
             else -> probedTsMime
         }
@@ -320,12 +338,17 @@ object CastPipelineIrCompiler {
             ?: packR?.params?.get("hlsStartSegs")?.toIntOrNull() ?: 2
         val defaultHlsWin = if (hlsSegSec >= 2) 6 else 3
         val hlsWindowSize = (packR?.params?.get("hlsWindowSize")?.toIntOrNull() ?: defaultHlsWin).coerceIn(3, 8)
+        val defaultStreamPath = when {
+            isTizenDirect -> "/direct"
+            isTizenMse -> "/cast"
+            else -> "/live.m3u8"
+        }
         val packPlan = PackPlan(
             recipeId = packR?.id ?: "PACK_UNKNOWN",
             container = container,
             useQ3232Timestamps = packR?.useQ3232Timestamps ?: false,
             muxProfile = effectiveMux,
-            streamPath = effectiveMux?.streamPath ?: packR?.params?.get("path") ?: if (isTizenMse) "/cast" else "/live.m3u8",
+            streamPath = effectiveMux?.streamPath ?: packR?.params?.get("path") ?: defaultStreamPath,
             didlMode = didlMode,
             mimeType = effectiveMime,
             hlsSegmentSec = hlsSegSec.coerceIn(1, 4),
@@ -359,9 +382,9 @@ object CastPipelineIrCompiler {
         val canonical = listOf(
             linkPlan.recipeId, linkPlan.maxBitrateCeilingBps,
             trustPlan.recipeId,
-            talkPlan.recipeId, talkPlan.rtspPort, talkPlan.mirrorPort, talkPlan.avTransportControlUrl, talkPlan.stopBeforeSetUri, talkPlan.rtspMaxAttempts, talkPlan.rtspCooldownMs, talkPlan.tizenTokenAuth,
+            talkPlan.recipeId, talkPlan.rtspPort, talkPlan.mirrorPort, talkPlan.avTransportControlUrl, talkPlan.stopBeforeSetUri, talkPlan.rtspMaxAttempts, talkPlan.rtspCooldownMs, talkPlan.tizenTokenAuth, talkPlan.airPlayPreferHap, talkPlan.airPlayEncryptVideo,
             videoPlan.recipeId, videoPlan.width, videoPlan.height, videoPlan.bitrateBps, videoPlan.avcProfile, videoPlan.captureSource.name,
-            packPlan.recipeId, packPlan.container.name, packPlan.useQ3232Timestamps, packPlan.didlMode.name, packPlan.mimeType, packPlan.hlsSegmentSec, packPlan.hlsStartSegments, packPlan.hlsWindowSize,
+            packPlan.recipeId, packPlan.container.name, packPlan.streamPath, packPlan.useQ3232Timestamps, packPlan.didlMode.name, packPlan.mimeType, packPlan.hlsSegmentSec, packPlan.hlsStartSegments, packPlan.hlsWindowSize,
             sendPlan.recipeId, sendPlan.rangePolicy.name, sendPlan.httpPort,
             sustainPlan.recipeId, sustainPlan.useGenaSubscribe, sustainPlan.mirrorLatencyMs
         ).joinToString("|")

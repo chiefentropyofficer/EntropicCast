@@ -58,6 +58,12 @@ class CastLauncher(
                 onTransientCooldown = onTransientCooldown,
                 onStartOutcome = onStartOutcome
             )
+            TalkProtocol.AIRPLAY_DYNAMIC -> startAirPlayDynamic(
+                ir = ir,
+                capture = if (ir.video.captureSource == CaptureSource.LIVE_SCREEN) captureFallback else null,
+                captureHub = if (ir.video.captureSource == CaptureSource.LIVE_SCREEN) captureHub else null,
+                onStartOutcome = onStartOutcome
+            )
             TalkProtocol.TIZEN_BROWSER_MSE -> startBrowserMsePipeline(
                 ir = ir,
                 captureHub = captureHub,
@@ -276,6 +282,96 @@ class CastLauncher(
                 onStartOutcome?.invoke(false, "AirPlay start error: ${t.message}")
             }
         }, "airplay-launcher").apply { isDaemon = true; start() }
+        return true
+    }
+
+    private fun startAirPlayDynamic(
+        ir: CastPipelineIR,
+        capture: ScreenCapturePermission?,
+        captureHub: ScreenCaptureHub?,
+        onStartOutcome: ((ok: Boolean, detail: String) -> Unit)?
+    ): Boolean {
+        val host = ir.link.targetHost
+        if (!validateTargetHost(host, "AIRPLAY_DYN")) return false
+        val ticket = handler.beginStart(CastStreamHandler.Mode.AIRPLAY, "Dynamic AirPlay open-crypto start") ?: return false
+        val dynClient = AirPlayDynamicClient(onProbeLog)
+        Thread({
+            var mirrorNtp: AirPlayTimingResponder? = null
+            var mirrorLink: ClassicMirrorClient.MirrorLink? = null
+            try {
+                Thread.sleep(250)
+                if (!ticket.stillValid) return@Thread
+                val bootClock = { SystemClock.elapsedRealtimeNanos() }
+                val mn = AirPlayTimingResponder(
+                    timingPort = AirPlayPorts.MIRROR_TIMING,
+                    controlPort = null,
+                    clock = bootClock,
+                    onLog = onProbeLog
+                )
+                mirrorNtp = mn
+                if (!mn.start()) {
+                    handler.abandon(ticket, "mirror NTP port ${AirPlayPorts.MIRROR_TIMING} unavailable")
+                    onStartOutcome?.invoke(false, "mirror NTP port unavailable")
+                    return@Thread
+                }
+
+                val localIp = streamServer.getLocalIpAddressForTarget(host)
+                val sessionRef = java.util.concurrent.atomic.AtomicReference<DynamicAirPlaySession?>(null)
+                val res = dynClient.connectAndNegotiate(
+                    host = host,
+                    rtspPort = ir.talk.rtspPort,
+                    localIp = localIp,
+                    preferHapTransient = ir.talk.airPlayPreferHap,
+                    encryptVideo = ir.talk.airPlayEncryptVideo,
+                    latencyMs = ir.sustain.mirrorLatencyMs,
+                    onDataClosed = { reason -> sessionRef.get()?.onTransportLost(reason) }
+                )
+                onMasterLog("AIRPLAY_DYN", res.summary)
+                if (!res.success || res.mirrorLink == null) {
+                    mn.stop()
+                    dynClient.disconnect()
+                    handler.abandon(ticket, res.summary)
+                    onStartOutcome?.invoke(false, res.summary)
+                    return@Thread
+                }
+                mirrorLink = res.mirrorLink
+                if (!ticket.stillValid) {
+                    runCatching { mirrorLink.socket.close() }
+                    mn.stop()
+                    dynClient.disconnect()
+                    return@Thread
+                }
+                val session = DynamicAirPlaySession(
+                    handler = handler,
+                    dynClient = dynClient,
+                    udp = udpStreamer,
+                    mirrorNtp = mn,
+                    mirror = res.mirrorLink,
+                    dataPort = res.dataPort,
+                    payloadCipher = res.payloadCipher,
+                    useQ3232 = ir.pack.useQ3232Timestamps,
+                    videoProfile = ir.video.airPlayProfile,
+                    heartbeatMs = ir.sustain.heartbeatMs,
+                    keepAliveMs = ir.sustain.rtspKeepAliveMs,
+                    queueDepth = ir.send.queueDepth
+                )
+                sessionRef.set(session)
+                if (!handler.activate(ticket, session)) {
+                    runCatching { mirrorLink.socket.close() }
+                    mn.stop()
+                    dynClient.disconnect()
+                    return@Thread
+                }
+                session.start(host, capture, captureHub)
+                onStartOutcome?.invoke(true, res.summary)
+            } catch (t: Throwable) {
+                runCatching { mirrorLink?.socket?.close() }
+                mirrorNtp?.stop()
+                if (ticket.stillValid) dynClient.disconnect()
+                handler.abandon(ticket, "Dynamic AirPlay start error: ${t.message}")
+                onStartOutcome?.invoke(false, "Dynamic AirPlay start error: ${t.message}")
+            }
+        }, "airplay-dyn-launcher").apply { isDaemon = true; start() }
         return true
     }
 
@@ -565,6 +661,149 @@ private class AirPlaySession(
     }
 
     override fun isAlive() = !killed.get() && (udp.isRunning() || rtsp.isConnected())
+}
+
+private class DynamicAirPlaySession(
+    private val handler: CastStreamHandler,
+    private val dynClient: AirPlayDynamicClient,
+    private val udp: AirPlayUdpStreamer,
+    private val mirrorNtp: AirPlayTimingResponder,
+    private val mirror: ClassicMirrorClient.MirrorLink,
+    private val dataPort: Int,
+    private val payloadCipher: ((ByteArray, Int, Int) -> Unit)?,
+    private val useQ3232: Boolean = false,
+    private val videoProfile: AirPlayVideoProfile = AirPlayVideoProfile.DEFAULT_1080P,
+    private val heartbeatMs: Long = 1_000L,
+    private val keepAliveMs: Long = 2_000L,
+    private val queueDepth: Int = 2
+) : CastStreamHandler.ManagedStream {
+    override val mode = CastStreamHandler.Mode.AIRPLAY
+    private val sessionLock = Any()
+    private val killed = AtomicBoolean(false)
+    private var udpStarted = false
+    private val mirrorClosed = AtomicBoolean(false)
+    private val abortSent = AtomicBoolean(false)
+    @Volatile private var lastStopReason: String = "session_ended"
+    @Volatile private var watchdogThread: Thread? = null
+
+    private fun closeMirrorOnly() {
+        if (mirrorClosed.compareAndSet(false, true)) {
+            runCatching { mirror.socket.close() }
+        }
+    }
+
+    private fun closeMirrorOnce() {
+        closeMirrorOnly()
+        sendAbortOnce(lastStopReason)
+    }
+
+    private fun sendAbortOnce(reason: String) {
+        if (abortSent.compareAndSet(false, true)) {
+            handler.emit(ProbeLevel.INFO, "ABORT", "Fail-safe abort -> dynamic AirPlay receiver (reason=$reason)")
+            dynClient.disconnect()
+            mirrorNtp.stop()
+        }
+    }
+
+    fun onTransportLost(reason: String) {
+        if (killed.get()) return
+        lastStopReason = reason
+        handler.emit(ProbeLevel.FAIL, "AIRPLAY_DYN", "Transport ended: $reason - stopping session")
+        handler.stopMode(mode, reason)
+    }
+
+    fun start(host: String, capture: ScreenCapturePermission?, captureHub: ScreenCaptureHub?) {
+        val shouldStart = synchronized(sessionLock) {
+            if (killed.get() || udpStarted) {
+                false
+            } else {
+                udpStarted = true
+                udp.startStreaming(
+                    host = host,
+                    port = dataPort,
+                    mirror = mirror,
+                    capture = capture,
+                    useQ3232Override = useQ3232,
+                    videoProfileOverride = videoProfile,
+                    onCloseTransport = ::closeMirrorOnly,
+                    onStopped = { reason ->
+                        lastStopReason = reason
+                        closeMirrorOnce()
+                        if (!killed.get()) {
+                            handler.emit(ProbeLevel.INFO, "AIRPLAY_DYN", "Dynamic AirPlay video stopped ($reason)")
+                            handler.stopMode(mode, "video stopped: $reason")
+                        }
+                    },
+                    captureHub = captureHub,
+                    heartbeatMs = heartbeatMs,
+                    queueDepth = queueDepth,
+                    payloadCipher = payloadCipher
+                )
+                true
+            }
+        }
+        if (!shouldStart) {
+            if (killed.get()) closeMirrorOnce()
+            return
+        }
+        val sleepKa = keepAliveMs.coerceIn(1_000L, 10_000L)
+        val wt = Thread({
+            while (udp.isRunning() && dynClient.isConnected() && !killed.get()) {
+                try {
+                    Thread.sleep(sleepKa)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (killed.get()) return@Thread
+                if (!udp.isRunning()) {
+                    handler.stopMode(mode, "Dynamic AirPlay video exited")
+                    return@Thread
+                }
+                if (dynClient.isConnected() && !dynClient.sendKeepAlive()) {
+                    if (!killed.get()) {
+                        handler.emit(ProbeLevel.FAIL, "AIRPLAY_DYN", "Control link lost - Dynamic AirPlay stopped")
+                        handler.stopMode(mode, "Dynamic AirPlay control link lost")
+                    }
+                    return@Thread
+                }
+            }
+            if (!killed.get()) {
+                handler.stopMode(mode, "Dynamic AirPlay session ended")
+            }
+        }, "airplay-dyn-watchdog").apply { isDaemon = true }
+        val startWatchdog = synchronized(sessionLock) {
+            if (killed.get()) false else {
+                watchdogThread = wt
+                true
+            }
+        }
+        if (startWatchdog) wt.start()
+    }
+
+    override fun stop() {
+        val shouldCloseNow: Boolean
+        val wt: Thread?
+        synchronized(sessionLock) {
+            killed.set(true)
+            wt = watchdogThread
+            watchdogThread = null
+            udp.stopStreaming()
+            shouldCloseNow = !udpStarted
+        }
+        wt?.interrupt()
+        if (shouldCloseNow) {
+            closeMirrorOnce()
+        }
+    }
+
+    override fun sendAbortToReceiver(reason: String) {
+        lastStopReason = reason
+        if (mirrorClosed.get()) {
+            sendAbortOnce(reason)
+        }
+    }
+
+    override fun isAlive() = !killed.get() && (udp.isRunning() || dynClient.isConnected())
 }
 
 private class DlnaSession(

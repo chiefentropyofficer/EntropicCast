@@ -212,7 +212,7 @@ class TestStreamServer(
     fun sendDlnaStop(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) =
         dlna.sendDlnaStop(targetHost, targetPort, controlUrlOverride)
 
-    /** Starts the local HTTP/WS server for Browser MSE mirroring and returns `(castUrl, serverGen)` or null on error. */
+    /** Starts the local HTTP/WS server for Browser mirroring (/direct or /cast) and returns `(url, serverGen)`. */
     fun prepareBrowserMseServer(ir: CastPipelineIR, captureHub: ScreenCaptureHub?): Pair<String, Long>? {
         val phoneIp = getLocalIpAddressForTarget(ir.link.targetHost)
         if (phoneIp.isBlank()) return null
@@ -225,7 +225,8 @@ class TestStreamServer(
         if (!running.get()) return null
         activePipelineIr = ir
         activeCaptureHub = captureHub
-        val url = "http://$phoneIp:$localPort/cast"
+        val path = ir.pack.streamPath.takeIf { it == "/direct" || it == "/cast" } ?: "/cast"
+        val url = "http://$phoneIp:$localPort$path"
         return url to serverGen.get()
     }
 
@@ -310,6 +311,43 @@ class TestStreamServer(
                 val ir = activePipelineIr
                 val capHub = activeCaptureHub
                 when {
+                    path == "/direct" -> serveBrowserDirectPage(out, isHead)
+                    path == "/ws/direct" -> {
+                        if (!isWsUpgrade || wsKey.isBlank()) {
+                            out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                            return
+                        }
+                        if (!acquireTsEncoderSlot(sock, "$remote:$srcPort", path, connId)) {
+                            out.write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                            return
+                        }
+                        activeTsSocket = sock
+                        activeClientSockets.add(sock)
+                        try {
+                            DirectFrameWsRunner.serve(
+                                sock = sock,
+                                input = input,
+                                out = out,
+                                secWebSocketKey = wsKey,
+                                remote = "$remote:$srcPort",
+                                connId = connId,
+                                isServerRunning = { running.get() },
+                                drawPattern = { c, w, h, seq, p -> hls.drawLiveTestPattern(c, w, h, seq, p) },
+                                onLog = onLog,
+                                videoPlan = ir?.video,
+                                captureHub = capHub
+                            )
+                        } finally {
+                            activeClientSockets.remove(sock)
+                            tsHandoffLock.withLock {
+                                if (activeTsSocket === sock) activeTsSocket = null
+                                tsEncoderBusy.set(false)
+                                tsHandoffCond.signalAll()
+                            }
+                        }
+                    }
                     path == "/cast" -> serveBrowserMsePage(out, isHead)
                     path == "/ws/cast" -> {
                         if (!isWsUpgrade || wsKey.isBlank()) {
@@ -446,6 +484,19 @@ class TestStreamServer(
         return false
     }
 
+    private fun serveBrowserDirectPage(out: OutputStream, isHeadOnly: Boolean) {
+        val bytes = BROWSER_DIRECT_HTML.toByteArray(Charsets.UTF_8)
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/html; charset=utf-8\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
+            "Connection: close\r\n\r\n"
+        out.write(header.toByteArray(Charsets.US_ASCII))
+        if (!isHeadOnly) out.write(bytes)
+        out.flush()
+        log(ProbeLevel.OK, "ENTROPIC_DIRECT", "Served /direct zero-buffer receiver page (${bytes.size}B)")
+    }
+
     private fun serveBrowserMsePage(out: OutputStream, isHeadOnly: Boolean) {
         val bytes = BROWSER_MSE_HTML.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 200 OK\r\n" +
@@ -486,7 +537,7 @@ class TestStreamServer(
     }
 
     private fun serveIndexPage(out: OutputStream, isHeadOnly: Boolean) {
-        val html = "<html><body><h2>EntropicCast Stream Server</h2><p><a href='/cast'>Low-Lat Browser Mirror</a> · <a href='/live.m3u8'>HLS Playlist</a> · <a href='/live.ts'>Live TS</a></p></body></html>"
+        val html = "<html><body><h2>EntropicCast Stream Server</h2><p><a href='/direct'>EntropicDirect Zero-Buffer Mirror</a> · <a href='/cast'>Low-Lat MSE Mirror</a> · <a href='/live.m3u8'>HLS Playlist</a> · <a href='/live.ts'>Live TS</a></p></body></html>"
         val bytes = html.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
@@ -551,6 +602,157 @@ class TestStreamServer(
     companion object {
         private val WHITESPACE_RX = Regex("\\s+")
         private val RANGE_START_RX = Regex("bytes\\s*=\\s*(\\d+)\\s*-", RegexOption.IGNORE_CASE)
+
+        // Pure ES5 zero-buffer Canvas Paint-ACK receiver for EntropicDirect (Chrome 56 / Tizen 4.0+ & all TV browsers).
+        // Never touches <video> or MSE, completely eliminating Tizen's 1.74 s multimedia pre-roll buffer.
+        private val BROWSER_DIRECT_HTML = """
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>EntropicDirect Mirror</title>
+<style>
+html,body{margin:0;padding:0;width:100vw;height:100vh;overflow:hidden;background:#000;color:#eceae4;font-family:monospace;}
+#wrap{position:fixed;left:0;top:0;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center;background:#000;}
+canvas{display:block;background:#000;image-rendering:auto;}
+#st{position:fixed;left:18px;top:18px;padding:8px 12px;background:rgba(17,18,20,0.88);border:1px solid #e05a2b;font-size:16px;z-index:9;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="16" height="16"></canvas></div>
+<div id="st">EntropicDirect: connecting...</div>
+<script>
+(function(){
+  var c=document.getElementById('c');
+  var ctx=c.getContext('2d');
+  var st=document.getElementById('st');
+  var ws=null,decoding=false,pendingFull=null,pendingTiles=[],firstPainted=false;
+  var ackBuf=new Uint8Array(4);
+  ackBuf[0]=0x41;
+  function setSt(t,hide){st.textContent=t;st.style.display=hide?'none':'block';}
+  function sendText(s){try{if(ws&&ws.readyState===1)ws.send(s);}catch(e){}}
+  function sendAck(fid,decMs){
+    try{
+      if(!ws||ws.readyState!==1)return;
+      ackBuf[1]=(fid>>8)&255;
+      ackBuf[2]=fid&255;
+      ackBuf[3]=decMs<0?0:(decMs>255?255:decMs);
+      ws.send(ackBuf.buffer);
+    }catch(e){}
+  }
+  function fitCanvas(w,h){
+    if(w<=0||h<=0)return;
+    if(c.width!==w||c.height!==h){c.width=w;c.height=h;}
+    var vw=window.innerWidth||1920,vh=window.innerHeight||1080;
+    var sc=Math.min(vw/w,vh/h);
+    c.style.width=Math.round(w*sc)+'px';
+    c.style.height=Math.round(h*sc)+'px';
+  }
+  window.addEventListener('resize',function(){fitCanvas(c.width,c.height);});
+  function decodeJob(job){
+    decoding=true;
+    var t0=Date.now();
+    var blob=new Blob([job.jpeg],{type:'image/jpeg'});
+    var url=URL.createObjectURL(blob);
+    var img=new Image();
+    img.onload=function(){
+      var decMs=Date.now()-t0;
+      var paint=function(){
+        if(job.type===1&&(c.width!==job.w||c.height!==job.h)){fitCanvas(job.w,job.h);}
+        ctx.drawImage(img,job.x,job.y,job.w,job.h);
+        URL.revokeObjectURL(url);
+        sendAck(job.fid,decMs);
+        if(!firstPainted){
+          firstPainted=true;
+          setSt('',true);
+          sendText('first_paint:'+job.w+'x'+job.h+' decMs='+decMs);
+        }
+        decoding=false;
+        drainNext();
+      };
+      if(window.requestAnimationFrame){window.requestAnimationFrame(paint);}else{paint();}
+    };
+    img.onerror=function(){
+      URL.revokeObjectURL(url);
+      sendAck(job.fid,255);
+      decoding=false;
+      drainNext();
+    };
+    img.src=url;
+  }
+  function drainNext(){
+    if(decoding)return;
+    if(pendingFull){
+      var f=pendingFull;
+      pendingFull=null;
+      pendingTiles=[];
+      decodeJob(f);
+      return;
+    }
+    if(pendingTiles.length>0){
+      decodeJob(pendingTiles.shift());
+    }
+  }
+  function connect(){
+    decoding=false;pendingFull=null;pendingTiles=[];firstPainted=false;
+    var proto=(location.protocol==='https:')?'wss://':'ws://';
+    ws=new WebSocket(proto+location.host+'/ws/direct');
+    ws.binaryType='arraybuffer';
+    ws.onopen=function(){
+      setSt('EntropicDirect: zero-buffer ready',false);
+      var hasRtc=!!(window.RTCPeerConnection||window.webkitRTCPeerConnection||window.mozRTCPeerConnection);
+      var hasBmp=(typeof window.createImageBitmap==='function');
+      sendText(JSON.stringify({
+        type:'hello',
+        ua:(navigator.userAgent||'').slice(0,96),
+        vw:window.innerWidth||0,
+        vh:window.innerHeight||0,
+        webrtc:hasRtc,
+        bitmap:hasBmp
+      }));
+    };
+    ws.onmessage=function(ev){
+      if(typeof ev.data==='string'){
+        try{
+          var m=JSON.parse(ev.data);
+          if(m.type==='meta'&&m.w&&m.h){fitCanvas(m.w,m.h);}
+        }catch(e){}
+        return;
+      }
+      var buf=ev.data;
+      if(!buf||buf.byteLength<13)return;
+      var dv=new DataView(buf);
+      if(dv.getUint8(0)!==0x45)return;
+      var job={
+        type:dv.getUint8(1),
+        fid:dv.getUint16(2,false),
+        x:dv.getUint16(4,false),
+        y:dv.getUint16(6,false),
+        w:dv.getUint16(8,false),
+        h:dv.getUint16(10,false),
+        jpeg:new Uint8Array(buf,12)
+      };
+      if(!decoding){
+        decodeJob(job);
+      }else if(job.type===1){
+        if(pendingFull){sendAck(pendingFull.fid,0);}
+        while(pendingTiles.length>0){sendAck(pendingTiles.shift().fid,0);}
+        pendingFull=job;
+      }else{
+        if(pendingTiles.length>=2){sendAck(pendingTiles.shift().fid,0);}
+        pendingTiles.push(job);
+      }
+    };
+    ws.onclose=function(){setSt('EntropicDirect: stream stopped',false);setTimeout(connect,2000);};
+    ws.onerror=function(){setSt('EntropicDirect: reconnecting...',false);};
+  }
+  connect();
+})();
+</script>
+</body>
+</html>
+""".trimIndent()
 
         // Pure ES5 HTML5 MSE player compatible with Tizen 4.0 (Chromium M56+) and modern TV browsers.
         private val BROWSER_MSE_HTML = """
@@ -656,7 +858,11 @@ video{position:fixed;left:0;top:0;width:100vw;height:100vh;object-fit:contain;ba
     var proto=(location.protocol==='https:')?'wss://':'ws://';
     ws=new WebSocket(proto+location.host+'/ws/cast');
     ws.binaryType='arraybuffer';
-    ws.onopen=function(){setSt('EntropicCast: stream ready...',false);sendInfo('ws_open:'+navigator.userAgent.slice(0,80));};
+    ws.onopen=function(){
+      setSt('EntropicCast: stream ready...',false);
+      var hasRtc=!!(window.RTCPeerConnection||window.webkitRTCPeerConnection);
+      sendInfo('ws_open:webrtc='+hasRtc+' ua='+navigator.userAgent.slice(0,72));
+    };
     ws.onmessage=function(ev){
       if(typeof ev.data==='string'){
         try{

@@ -274,7 +274,7 @@ class HlsStreamProducer(
                                 videoPlan?.avcLevel?.let { setInteger(MediaFormat.KEY_LEVEL, it) }
                             }
                             if (wantScreen) {
-                                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, videoPlan?.repeatPreviousFrameAfterUs ?: 33_333L)
+                                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, maxOf(videoPlan?.repeatPreviousFrameAfterUs ?: 250_000L, 250_000L))
                                 setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                             }
                         }

@@ -39,10 +39,15 @@ class ScreenCaptureHub(private val context: Context) {
     private var activeWidth: Int = 1280
     private var activeHeight: Int = 720
     private var activeDpi: Int = 320
+    @Volatile private var contentWidth: Int = context.resources.displayMetrics.widthPixels.coerceAtLeast(320)
+    @Volatile private var contentHeight: Int = context.resources.displayMetrics.heightPixels.coerceAtLeast(320)
 
     fun isActive(): Boolean = synchronized(lock) {
         projection != null && virtualDisplay != null
     }
+
+    /** Latest screen content dimensions (updated live on phone portrait/landscape rotation). */
+    fun capturedContentSize(): Pair<Int, Int> = contentWidth to contentHeight
 
     fun setGlobalRevokeListener(listener: (() -> Unit)?) {
         globalRevokeListener = listener
@@ -66,6 +71,11 @@ class ScreenCaptureHub(private val context: Context) {
             return false
         }
         return try {
+            val dm = context.resources.displayMetrics
+            if (dm.widthPixels >= 320 && dm.heightPixels >= 320) {
+                contentWidth = dm.widthPixels
+                contentHeight = dm.heightPixels
+            }
             val mp = mgr.getMediaProjection(permission.resultCode, permission.data)
             if (mp == null) {
                 SessionTimeline.err("CAPTURE_HUB", "getMediaProjection() returned null", connId = connId)
@@ -87,6 +97,10 @@ class ScreenCaptureHub(private val context: Context) {
                 }
 
                 override fun onCapturedContentResize(newWidth: Int, newHeight: Int) {
+                    if (newWidth >= 240 && newHeight >= 240) {
+                        contentWidth = newWidth
+                        contentHeight = newHeight
+                    }
                     SessionTimeline.state("CAPTURE_RESIZE", "content=${newWidth}x${newHeight}", connId)
                 }
 
@@ -168,9 +182,10 @@ class ScreenCaptureHub(private val context: Context) {
         fps: Int = 30,
         steadyPacing: Boolean = true,
         connId: Int = 0,
+        preferDirectSurface: Boolean = false,
         onRevoked: (() -> Unit)? = null
     ): Boolean {
-        val w = width.coerceAtLeast(320)
+        val w = width.coerceAtLeast(240)
         val h = height.coerceAtLeast(240)
         val vd: VirtualDisplay
         val pacer: EglSurfacePacer?
@@ -181,13 +196,18 @@ class ScreenCaptureHub(private val context: Context) {
             pacer = eglPacer
             dpi = activeDpi.coerceAtLeast(160)
             // Ensure VirtualDisplay feeds the pacer's OES surface if we previously fell back to direct
-            if (pacer != null && currentUsedDirectFallback) {
+            if (!preferDirectSurface && pacer != null && currentUsedDirectFallback) {
                 pacer.inputSurface?.takeIf { it.isValid }?.let { runCatching { vd.surface = it } }
                 currentUsedDirectFallback = false
             }
         }
 
-        if (pacer != null) {
+        if (preferDirectSurface && pacer != null) {
+            // Park EGL pacer on pbuffer before routing VirtualDisplay directly to targetSurface (e.g. ImageReader)
+            pacer.detachOutput(null)
+        }
+
+        if (!preferDirectSurface && pacer != null) {
             // Attach to pacer FIRST so SurfaceTexture.setDefaultBufferSize(w, h) takes effect before vd.resize()
             val attached = pacer.attachOutput(
                 surface = targetSurface,
@@ -222,7 +242,7 @@ class ScreenCaptureHub(private val context: Context) {
             SessionTimeline.state("CAPTURE_ATTACH", "GPU pacer attach failed; falling back to direct VirtualDisplay surface", connId)
         }
 
-        // Direct VirtualDisplay fallback (no EGL)
+        // Direct VirtualDisplay attach (requested by ImageReader or fallback when EGL is unavailable)
         return synchronized(lock) {
             val liveVd = virtualDisplay ?: return@synchronized false
             if (projection == null) return@synchronized false
@@ -236,7 +256,11 @@ class ScreenCaptureHub(private val context: Context) {
                 currentSurface = targetSurface
                 currentUsedDirectFallback = true
                 currentRevokeListener = onRevoked
-                SessionTimeline.state("CAPTURE_ATTACH", "VirtualDisplay direct -> encoder surface ${w}x${h}", connId)
+                SessionTimeline.state(
+                    "CAPTURE_ATTACH",
+                    "VirtualDisplay direct -> ${if (preferDirectSurface) "direct-frame" else "encoder"} surface ${w}x${h}",
+                    connId
+                )
                 true
             }.onFailure { t ->
                 SessionTimeline.err("CAPTURE_ATTACH", "Failed swapping VirtualDisplay surface", t, connId)

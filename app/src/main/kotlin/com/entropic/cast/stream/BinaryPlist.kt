@@ -21,13 +21,28 @@ import java.io.ByteArrayOutputStream
  */
 object BinaryPlist {
 
-    /** Property list node: string, integer, array or dict. Structural equality is
+    /** Property list node: string, integer, real, bool, data, array or dict. Structural equality is
      *  what the object-dedup map keys on, so these must be data classes. */
     sealed class Value {
         data class Str(val text: String) : Value()
         data class Num(val value: Long) : Value()
+        data class Real(val value: Double) : Value()
+        data class Bool(val flag: Boolean) : Value()
+        data class Data(val bytes: ByteArray) : Value() {
+            override fun equals(other: Any?): Boolean = other is Data && bytes.contentEquals(other.bytes)
+            override fun hashCode(): Int = bytes.contentHashCode()
+        }
         data class Arr(val items: List<Value>) : Value()
-        data class Dict(val entries: List<Pair<String, Value>>) : Value()
+        data class Dict(val entries: List<Pair<String, Value>>) : Value() {
+            operator fun get(key: String): Value? = entries.firstOrNull { it.first == key }?.second
+            fun getString(key: String): String? = (this[key] as? Str)?.text
+            fun getLong(key: String): Long? = (this[key] as? Num)?.value
+            fun getInt(key: String): Int? = getLong(key)?.toInt()
+            fun getBool(key: String): Boolean? = (this[key] as? Bool)?.flag
+            fun getBytes(key: String): ByteArray? = (this[key] as? Data)?.bytes
+            fun getArray(key: String): List<Value>? = (this[key] as? Arr)?.items
+            fun getDict(key: String): Dict? = this[key] as? Dict
+        }
     }
 
     fun dict(vararg entries: Pair<String, Value>): Value.Dict = Value.Dict(entries.toList())
@@ -53,7 +68,7 @@ object BinaryPlist {
                         intern(value)
                     }
                 }
-                is Value.Str, is Value.Num -> {}
+                is Value.Str, is Value.Num, is Value.Real, is Value.Bool, is Value.Data -> {}
             }
             return id
         }
@@ -95,6 +110,130 @@ object BinaryPlist {
         return out.toByteArray()
     }
 
+    /** Safely decodes a bplist00 byte array (returns null on invalid/corrupted input). */
+    fun parse(bytes: ByteArray): Value? {
+        if (bytes.size < 40) return null
+        val magic = String(bytes, 0, 8, Charsets.US_ASCII)
+        if (!magic.startsWith("bplist0")) return null
+
+        val trailerOff = bytes.size - 32
+        val offsetSize = bytes[trailerOff + 6].toInt() and 0xFF
+        val refSize = bytes[trailerOff + 7].toInt() and 0xFF
+        val numObjects = readBeLong(bytes, trailerOff + 8, 8)
+        val topObject = readBeLong(bytes, trailerOff + 16, 8)
+        val offsetTableOffset = readBeLong(bytes, trailerOff + 24, 8)
+
+        if (offsetSize !in listOf(1, 2, 4, 8) || refSize !in listOf(1, 2, 4)) return null
+        if (numObjects <= 0L || numObjects > 10_000L) return null
+        if (topObject < 0L || topObject >= numObjects) return null
+        if (offsetTableOffset < 8L || offsetTableOffset + numObjects * offsetSize > trailerOff.toLong()) return null
+
+        val offsets = IntArray(numObjects.toInt())
+        val baseOff = offsetTableOffset.toInt()
+        for (i in offsets.indices) {
+            val v = readBeLong(bytes, baseOff + i * offsetSize, offsetSize)
+            if (v < 8L || v >= offsetTableOffset) return null
+            offsets[i] = v.toInt()
+        }
+
+        fun decodeAt(objIdx: Int, depth: Int): Value? {
+            if (depth > 32 || objIdx !in offsets.indices) return null
+            var pos = offsets[objIdx]
+            if (pos >= offsetTableOffset.toInt()) return null
+            val marker = bytes[pos++].toInt() and 0xFF
+            val hi = marker ushr 4
+            val lo = marker and 0x0F
+
+            fun readCount(): Int {
+                if (lo < 0x0F) return lo
+                if (pos >= offsetTableOffset.toInt()) return -1
+                val lenMarker = bytes[pos++].toInt() and 0xFF
+                if ((lenMarker ushr 4) != 0x1) return -1
+                val nBytes = 1 shl (lenMarker and 0x0F)
+                if (nBytes > 8 || pos + nBytes > offsetTableOffset.toInt()) return -1
+                val v = readBeLong(bytes, pos, nBytes)
+                pos += nBytes
+                return if (v in 0L..Int.MAX_VALUE.toLong()) v.toInt() else -1
+            }
+
+            return when (hi) {
+                0x0 -> when (lo) {
+                    0x8 -> Value.Bool(false)
+                    0x9 -> Value.Bool(true)
+                    else -> Value.Num(0L)
+                }
+                0x1 -> {
+                    val nBytes = 1 shl lo
+                    if (nBytes > 16 || pos + nBytes > offsetTableOffset.toInt()) return null
+                    val v = if (nBytes == 16) readBeLong(bytes, pos + 8, 8) else readBeLong(bytes, pos, nBytes)
+                    Value.Num(v)
+                }
+                0x2 -> {
+                    val nBytes = 1 shl lo
+                    if (pos + nBytes > offsetTableOffset.toInt()) return null
+                    when (nBytes) {
+                        4 -> Value.Real(java.lang.Float.intBitsToFloat(readBeLong(bytes, pos, 4).toInt()).toDouble())
+                        8 -> Value.Real(java.lang.Double.longBitsToDouble(readBeLong(bytes, pos, 8)))
+                        else -> null
+                    }
+                }
+                0x3 -> { // Date (8-byte float64)
+                    if (pos + 8 > offsetTableOffset.toInt()) return null
+                    Value.Real(java.lang.Double.longBitsToDouble(readBeLong(bytes, pos, 8)))
+                }
+                0x4 -> {
+                    val count = readCount()
+                    if (count < 0 || pos + count > offsetTableOffset.toInt()) return null
+                    Value.Data(bytes.copyOfRange(pos, pos + count))
+                }
+                0x5 -> {
+                    val count = readCount()
+                    if (count < 0 || pos + count > offsetTableOffset.toInt()) return null
+                    Value.Str(String(bytes, pos, count, Charsets.US_ASCII))
+                }
+                0x6 -> {
+                    val count = readCount()
+                    val byteLen = count * 2
+                    if (count < 0 || pos + byteLen > offsetTableOffset.toInt()) return null
+                    Value.Str(String(bytes, pos, byteLen, Charsets.UTF_16BE))
+                }
+                0x8 -> { // UID
+                    val nBytes = lo + 1
+                    if (nBytes > 8 || pos + nBytes > offsetTableOffset.toInt()) return null
+                    Value.Num(readBeLong(bytes, pos, nBytes))
+                }
+                0xA -> {
+                    val count = readCount()
+                    if (count < 0 || pos + count * refSize > offsetTableOffset.toInt()) return null
+                    val items = ArrayList<Value>(count)
+                    for (i in 0 until count) {
+                        val ref = readBeLong(bytes, pos + i * refSize, refSize).toInt()
+                        val item = decodeAt(ref, depth + 1) ?: return null
+                        items += item
+                    }
+                    Value.Arr(items)
+                }
+                0xD -> {
+                    val count = readCount()
+                    if (count < 0 || pos + count * 2 * refSize > offsetTableOffset.toInt()) return null
+                    val entries = ArrayList<Pair<String, Value>>(count)
+                    val valBase = pos + count * refSize
+                    for (i in 0 until count) {
+                        val kRef = readBeLong(bytes, pos + i * refSize, refSize).toInt()
+                        val vRef = readBeLong(bytes, valBase + i * refSize, refSize).toInt()
+                        val kVal = decodeAt(kRef, depth + 1) as? Value.Str ?: return null
+                        val vVal = decodeAt(vRef, depth + 1) ?: return null
+                        entries += kVal.text to vVal
+                    }
+                    Value.Dict(entries)
+                }
+                else -> null
+            }
+        }
+
+        return decodeAt(topObject.toInt(), 0)
+    }
+
     // ------------------------------------------------------------ encoding
 
     private fun encode(v: Value, ids: HashMap<Value, Int>, refSize: Int): ByteArray {
@@ -102,6 +241,15 @@ object BinaryPlist {
         when (v) {
             is Value.Str -> encodeStr(v.text, out)
             is Value.Num -> encodeNum(v.value, out)
+            is Value.Real -> {
+                out.write(0x23)
+                writeBe64(out, java.lang.Double.doubleToRawLongBits(v.value))
+            }
+            is Value.Bool -> out.write(if (v.flag) 0x09 else 0x08)
+            is Value.Data -> {
+                putCount(out, 0x40, v.bytes.size)
+                out.write(v.bytes)
+            }
             is Value.Arr -> {
                 putCount(out, 0xA0, v.items.size)
                 v.items.forEach { putRef(out, ids.getValue(it), refSize) }
@@ -177,5 +325,13 @@ object BinaryPlist {
 
     private fun writeBe64(out: ByteArrayOutputStream, v: Long) {
         for (s in 56 downTo 0 step 8) out.write((v shr s).toInt() and 0xFF)
+    }
+
+    private fun readBeLong(bytes: ByteArray, offset: Int, len: Int): Long {
+        var r = 0L
+        for (i in 0 until len) {
+            r = (r shl 8) or (bytes[offset + i].toLong() and 0xFFL)
+        }
+        return r
     }
 }

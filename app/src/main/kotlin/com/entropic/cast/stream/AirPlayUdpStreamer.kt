@@ -59,6 +59,7 @@ class AirPlayUdpStreamer(
         val profile: AirPlayVideoProfile,
         val heartbeatMs: Long,
         val queueDepth: Int,
+        val payloadCipher: ((ByteArray, Int, Int) -> Unit)?,
         val onCloseTransport: (() -> Unit)?,
         val onStopped: ((reason: String) -> Unit)?,
         val stopFlag: AtomicBoolean = AtomicBoolean(false),
@@ -85,7 +86,8 @@ class AirPlayUdpStreamer(
         onStopped: ((reason: String) -> Unit)? = null,
         captureHub: ScreenCaptureHub? = null,
         heartbeatMs: Long = 1000L,
-        queueDepth: Int = 2
+        queueDepth: Int = 2,
+        payloadCipher: ((ByteArray, Int, Int) -> Unit)? = null
     ) {
         val run: StreamRun
         synchronized(startLock) {
@@ -105,6 +107,7 @@ class AirPlayUdpStreamer(
                 profile = videoProfileOverride ?: videoProfile,
                 heartbeatMs = heartbeatMs.coerceIn(500L, 5000L),
                 queueDepth = queueDepth.coerceIn(1, 6),
+                payloadCipher = payloadCipher,
                 onCloseTransport = onCloseTransport,
                 onStopped = onStopped
             )
@@ -242,7 +245,8 @@ class AirPlayUdpStreamer(
                         SessionTimeline.err("AIRPLAY_STREAM", "Streaming write error ($host:$port)", t, connId)
                         log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Streaming write error ($host:$port): ${t.message}")
                     },
-                    maxPendingVideo = run.queueDepth
+                    maxPendingVideo = run.queueDepth,
+                    payloadCipher = run.payloadCipher
                 )
                 writer = w
                 w.start()

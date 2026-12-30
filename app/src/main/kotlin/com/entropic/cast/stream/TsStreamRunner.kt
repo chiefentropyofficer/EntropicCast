@@ -159,7 +159,7 @@ object TsStreamRunner {
                         }
                     }
                     if (wantScreen) {
-                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, videoPlan?.repeatPreviousFrameAfterUs ?: 33_333L)
+                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, maxOf(videoPlan?.repeatPreviousFrameAfterUs ?: 250_000L, 250_000L))
                         setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                     }
                 }
@@ -208,12 +208,13 @@ object TsStreamRunner {
             val bufferInfo = MediaCodec.BufferInfo()
             val renderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
             val t0 = SystemClock.elapsedRealtime()
-            var audioStartMs = if (profile.declareLength) t0 else -1L
+            var audioStartMs = if (profile.declareLength && !useRealScreen) t0 else -1L
             var frameIndex = 0L
             var audioIndex = 0L
             var firstPtsUs = -1L
             var lastPatMs = t0
             var sawFirstIdr = false
+            var cachedCodecConfig: ByteArray? = null
             var buffersLogged = 0
             var buffersSinceStat = 0
             var lastStatMs = t0
@@ -279,10 +280,13 @@ object TsStreamRunner {
                                 }
                                 buffersSinceStat++
 
-                                if (isConfig && profile.filterCodecConfig) {
-                                    SessionTimeline.state("ENC_CFG", "Skipped BUFFER_FLAG_CODEC_CONFIG (${bufferInfo.size}B) for ${profile.id}", connId)
-                                } else if (!profile.declareLength && !sawFirstIdr && !isKey && !isConfig) {
-                                    // Live endless TS starts strictly on first IDR so TV decoders lock cleanly
+                                if (isConfig && (profile.filterCodecConfig || useRealScreen)) {
+                                    outBuf.position(bufferInfo.offset)
+                                    outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                    cachedCodecConfig = ByteArray(bufferInfo.size).also { outBuf.get(it) }
+                                    SessionTimeline.state("ENC_CFG", "Cached BUFFER_FLAG_CODEC_CONFIG (${bufferInfo.size}B) for ${profile.id}", connId)
+                                } else if ((!profile.declareLength || useRealScreen) && !sawFirstIdr && !isKey && !isConfig) {
+                                    // Live streams start strictly on first IDR so TV/dongle decoders lock cleanly
                                 } else {
                                     if (isKey) {
                                         sawFirstIdr = true
@@ -290,8 +294,15 @@ object TsStreamRunner {
                                     }
                                     outBuf.position(bufferInfo.offset)
                                     outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                    val nalData = ByteArray(bufferInfo.size)
+                                    var nalData = ByteArray(bufferInfo.size)
                                     outBuf.get(nalData)
+                                    val csd = cachedCodecConfig
+                                    if (isKey && csd != null && !hasSpsNal(nalData)) {
+                                        nalData = ByteArray(csd.size + nalData.size).also {
+                                            System.arraycopy(csd, 0, it, 0, csd.size)
+                                            System.arraycopy(nalData, 0, it, csd.size, nalData.size)
+                                        }
+                                    }
                                     val explicitPts: Long? = if (useRealScreen && !isConfig) {
                                         if (firstPtsUs < 0L) firstPtsUs = bufferInfo.presentationTimeUs
                                         val relUs = (bufferInfo.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
@@ -432,5 +443,26 @@ object TsStreamRunner {
             maxBlockedMs = 0L
             return v
         }
+    }
+
+    private fun hasSpsNal(data: ByteArray): Boolean {
+        var i = 0
+        while (i < data.size - 4) {
+            if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
+                val hdrIdx = when {
+                    data[i + 2] == 1.toByte() -> i + 3
+                    data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() -> i + 4
+                    else -> -1
+                }
+                if (hdrIdx in data.indices) {
+                    val nalType = data[hdrIdx].toInt() and 0x1F
+                    if (nalType == 7) return true
+                    i = hdrIdx + 1
+                    continue
+                }
+            }
+            i++
+        }
+        return false
     }
 }

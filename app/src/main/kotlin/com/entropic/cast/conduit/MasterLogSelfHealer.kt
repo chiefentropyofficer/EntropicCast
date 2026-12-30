@@ -191,18 +191,21 @@ object LogCausalAnalyzer {
                         if (maxTcpBytes < 1_048_576L) earlyClientFin = true
                     }
                 }
-                "AIRPLAY_7100_RX", "AIRPLAY_CODEC", "AIRPLAY_STREAM" -> {
+                "AIRPLAY_7100_RX", "AIRPLAY_DYN_RX", "AIRPLAY_CODEC", "AIRPLAY_STREAM" -> {
                     sawAirPlayWriteOrRx = true
                     if (e.dir == SessionTimeline.Dir.ERR && ("mediacodec" in dl || "encoder" in dl)) {
                         sawEncoderErr = true
                     }
                 }
-                "CONDUIT_TRANSIENT", "RTSP", "AIRMIRROR" -> {
+                "AIRPLAY_DRM_GATE" -> {
+                    sawFairPlay = true
+                }
+                "CONDUIT_TRANSIENT", "RTSP", "AIRMIRROR", "AIRPLAY_DYN" -> {
                     if ("econnrefused" in dl || "connection refused" in dl || "cooldown" in dl) {
                         sawRtspRefused = true
                     }
                 }
-                "HLS", "MPEG_TS", "CAPTURE", "WS_MSE" -> {
+                "HLS", "MPEG_TS", "CAPTURE", "WS_MSE", "WS_DIRECT" -> {
                     if (e.dir == SessionTimeline.Dir.ERR) {
                         sawEncoderErr = true
                     }
@@ -249,7 +252,7 @@ object LogCausalAnalyzer {
         ) {
             symptoms += WireSymptom.SLOW_OR_STALLED_STREAM
         }
-        if (ir.talk.protocol == TalkProtocol.AIRPLAY_CLASSIC) {
+        if (ir.talk.protocol == TalkProtocol.AIRPLAY_CLASSIC || ir.talk.protocol == TalkProtocol.AIRPLAY_DYNAMIC) {
             if (sawRtspRefused) symptoms += WireSymptom.RTSP_ECONNREFUSED_COOLDOWN
             if (sawAirPlayWriteOrRx || feedback == VisualFeedback.BLACK_SCREEN || feedback == VisualFeedback.LOADING) {
                 symptoms += WireSymptom.AIRPLAY_7100_NO_PICTURE

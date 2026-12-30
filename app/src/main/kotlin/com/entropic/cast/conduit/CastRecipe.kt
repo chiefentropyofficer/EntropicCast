@@ -1,6 +1,7 @@
 package com.entropic.cast.conduit
 
 import com.entropic.cast.conduit.packs.AirPlayClassicPack
+import com.entropic.cast.conduit.packs.AirPlayDynamicPack
 import com.entropic.cast.conduit.packs.BrowserMsePack
 import com.entropic.cast.conduit.packs.DlnaFloorPack
 import com.entropic.cast.conduit.packs.UniversalLinkPack
@@ -42,6 +43,7 @@ object CastRecipeRegistry {
     private val packs: List<ReceiverPack> = listOf(
         UniversalLinkPack,
         AirPlayClassicPack,
+        AirPlayDynamicPack,
         BrowserMsePack,
         DlnaFloorPack
     )
@@ -157,6 +159,9 @@ data class CompiledCastAdapter(
         val talkId = recipes[CastSlot.TALK]?.id.orEmpty()
         return when {
             laneKey() == "airplay" -> "airplay_classic"
+            laneKey() == "airplay_dynamic" && packId == "PACK_AIRPLAY_DYN_AES_CTR" -> "airplay_dynamic_aes"
+            laneKey() == "airplay_dynamic" -> "airplay_dynamic_clear"
+            laneKey() == "tizen_direct" -> "tizen_direct"
             laneKey() == "tizen_mse" -> "tizen_browser_mse"
             packId == "PACK_MPEGTS_LIVE_ENDLESS" -> "dlna_ts_live"
             packId == "PACK_MPEGTS_SIZED_1H" -> "dlna_ts_sized"
@@ -174,6 +179,9 @@ data class CompiledCastAdapter(
                 val ts = compiledParams["tsMode"]?.takeIf { it != "bootUs" }?.let { " ($it)" }.orEmpty()
                 "AirPlay Mirror · $vid$ts"
             }
+            "airplay_dynamic_clear" -> "AirPlay Dynamic · Open Pairing (et=0)"
+            "airplay_dynamic_aes" -> "AirPlay Dynamic · Open-Crypto (AES-CTR)"
+            "tizen_direct" -> "EntropicDirect Zero-Buffer Mirror"
             "tizen_browser_mse" -> "Tizen Browser Mirror (Low-Lat MSE)"
             "dlna_ts_live" -> "DLNA Live MPEG-TS (Endless)"
             "dlna_ts_sized" -> "DLNA Sized MPEG-TS (Legacy 1h)"

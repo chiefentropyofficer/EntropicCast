@@ -33,12 +33,14 @@ enum class CastCapToken {
     LINK_MANUAL,
     TRUST_OPEN,
     TRUST_AIRPLAY_CLEAR,
+    TRUST_AIRPLAY_OPEN_CRYPTO,
     TRUST_DLNA_OPEN,
     TRUST_TIZEN_REMOTE,
     TRUST_CAST_OPEN,
     TRUST_BLOCKED_DRM,
     RTSP_7000_READY,
     CLASSIC_7100_OPEN,
+    AIRPLAY_DYNAMIC_READY,
     UPNP_AVTRANSPORT_READY,
     TIZEN_BROWSER_READY,
     ENC_VBR_READY,
@@ -50,6 +52,7 @@ enum class CastCapToken {
     ENC_BASELINE,
     PACK_AVCC_READY,
     PACK_FMP4_MSE_READY,
+    PACK_DIRECT_FRAME_READY,
     PACK_TS_SIZED_READY,
     PACK_TS_LIVE_READY,
     PACK_HLS_READY,
@@ -207,6 +210,13 @@ data class SinkVector(
         get() = (7000 in openPorts && 7100 in openPorts) ||
             (airPlayPort > 0 && airPlayRtspResponded && !airPlayRequiresFairPlay && 7100 in openPorts)
 
+    /** Dynamic-port AirPlay receiver (mDNS port e.g. 40955, UxPlay, Kindlink, HAP) without static port 7100. */
+    val hasDynamicAirPlayPort: Boolean
+        get() = airPlayPort > 0 &&
+            !(7000 in openPorts && 7100 in openPorts) &&
+            (airPlayPort in openPorts || airPlayRtspResponded) &&
+            (airPlayHapPairable || airPlayRtspResponded || !airPlayRequiresFairPlay)
+
     val effectiveAirPlayRtspPort: Int
         get() = when {
             7000 in openPorts -> 7000
@@ -226,7 +236,7 @@ data class SinkVector(
     val prefersEndlessLiveTs: Boolean
         get() = hasDlnaPort && !hasLegacyMicroStack
 
-    /** Samsung Tizen TVs exposing remote control REST (:8001) + WSS (:8002) can launch org.tizen.browser for low-latency MSE mirroring. */
+    /** Samsung Tizen TVs exposing remote control REST (:8001) + WSS (:8002) can launch org.tizen.browser for low-latency mirroring. */
     val hasTizenRemote: Boolean
         get() = tizenOs.contains("Tizen", ignoreCase = true) ||
             (8001 in openPorts && 8002 in openPorts)
@@ -234,6 +244,7 @@ data class SinkVector(
     val drmWallDetected: Boolean
         get() = !proxyIntercepted &&
             (!hasAirPlayPorts || airPlayRequiresFairPlay) &&
+            !hasDynamicAirPlayPort &&
             !hasDlnaPort &&
             !hasTizenRemote &&
             airPlayRequiresFairPlay
@@ -243,6 +254,7 @@ data class SinkVector(
         if (stackArchetype.isNotBlank()) append(" stack=[$stackArchetype]")
         append(" ports=$openPorts")
         append(" airplayClear=${hasAirPlayPorts && !airPlayRequiresFairPlay}")
+        if (hasDynamicAirPlayPort) append(" airplayDyn=:$airPlayPort")
         if (airPlayPort > 0) append(" apPort=$airPlayPort")
         append(" upnpAvt=$hasUpnpAvTransport")
         if (dlnaSinkMimes.isNotEmpty()) append(" mimes=${dlnaSinkMimes.size}")

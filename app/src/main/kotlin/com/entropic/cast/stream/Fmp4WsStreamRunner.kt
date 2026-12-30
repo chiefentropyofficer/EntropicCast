@@ -212,7 +212,7 @@ object Fmp4WsStreamRunner {
                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                     }
                     if (wantScreen) {
-                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33_333L)
+                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L)
                         setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                     }
                 }
@@ -276,6 +276,8 @@ object Fmp4WsStreamRunner {
             var initSent = false
             var fragSeq = 0
             var emittedFrames = 0L
+            var firstPtsUs = -1L
+            var lastDecodeTicks = -1L
 
             fun trySendInit() {
                 val curSps = sps ?: return
@@ -336,11 +338,28 @@ object Fmp4WsStreamRunner {
                                 val avcc = Fmp4Muxer.annexBToAvccSample(raw)
                                 if (avcc.isNotEmpty()) {
                                     fragSeq++
-                                    val decodeTicks = emittedFrames * frameTicks.toLong()
+                                    val decodeTicks = if (useRealScreen) {
+                                        if (firstPtsUs < 0L) firstPtsUs = bufferInfo.presentationTimeUs
+                                        val relUs = (bufferInfo.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
+                                        val rawTicks = (relUs * Fmp4Muxer.TIMESCALE.toLong()) / 1_000_000L
+                                        if (lastDecodeTicks >= 0L && rawTicks <= lastDecodeTicks) {
+                                            lastDecodeTicks + 1L
+                                        } else {
+                                            rawTicks
+                                        }
+                                    } else {
+                                        emittedFrames * frameTicks.toLong()
+                                    }
+                                    val sampleDur = if (lastDecodeTicks >= 0L && useRealScreen) {
+                                        (decodeTicks - lastDecodeTicks).toInt().coerceIn(frameTicks / 2, frameTicks * 4)
+                                    } else {
+                                        frameTicks
+                                    }
+                                    lastDecodeTicks = decodeTicks
                                     val frag = Fmp4Muxer.buildMediaFragment(
                                         seqNumber = fragSeq,
                                         decodeTimeTicks = decodeTicks,
-                                        sampleDurationTicks = frameTicks,
+                                        sampleDurationTicks = sampleDur,
                                         avccSampleBytes = avcc,
                                         isKeyframe = isKey
                                     )

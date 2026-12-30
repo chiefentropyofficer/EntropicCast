@@ -43,8 +43,8 @@ internal object AirPlayPacketFramer {
         HEADER_SIZE + annexBLen + (annexBLen / 3) + 16
 
     /**
-     * Converts Annex-B bytes in `src[0 until srcLen]` directly into AVCC 4-byte
-     * length-prefixed NALs at `dst[dstOffset..]`, with zero heap allocations.
+     * Converts Annex-B bytes in `src` (0 until `srcLen`) directly into AVCC 4-byte
+     * length-prefixed NALs into `dst` starting at `dstOffset`, with zero heap allocations.
      * Returns payload bytes written, or `-1` if [dst] is too small.
      */
     fun writeLengthPrefixedAnnexB(src: ByteArray, srcLen: Int, dst: ByteArray, dstOffset: Int): Int {

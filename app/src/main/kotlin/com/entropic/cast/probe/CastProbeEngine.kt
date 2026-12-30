@@ -118,14 +118,20 @@ class CastProbeEngine(
                     val mergedMdnsTxt = LinkedHashMap<String, String>()
                     val mdnsPorts = LinkedHashSet<Int>()
                     var discoveredAirPlayPort = 0
+                    var discoveredRaopPort = 0
                     for (r in targetMdnsRecs) {
                         if (r.port > 0) {
                             mdnsPorts += r.port
                             if (r.serviceType == "_airplay._tcp" && discoveredAirPlayPort == 0) {
                                 discoveredAirPlayPort = r.port
+                            } else if (r.serviceType == "_raop._tcp" && discoveredRaopPort == 0) {
+                                discoveredRaopPort = r.port
                             }
                         }
                         mergedMdnsTxt.putAll(r.txt)
+                    }
+                    if (discoveredAirPlayPort == 0 && discoveredRaopPort > 0) {
+                        discoveredAirPlayPort = discoveredRaopPort
                     }
 
                     val sweepList = (SWEEP_PORTS + extraPorts + ssdpPorts + mdnsPorts)

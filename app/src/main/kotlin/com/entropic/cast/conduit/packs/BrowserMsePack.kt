@@ -8,16 +8,20 @@ import com.entropic.cast.conduit.ReceiverPack
 import com.entropic.cast.conduit.SinkVector
 
 /**
- * Zero-install low-latency Browser Mirror pack for Samsung Tizen TVs (Batch 2).
+ * Zero-install low-latency Browser Mirror pack for Samsung Tizen TVs (Branch 2).
  *
- * Launches Tizen's stock `org.tizen.browser` via Samsung's official user-approved LAN remote
- * WebSocket (`:8002` WSS / `:8001` WS) directly to `http://<phone-ip>:8088/cast`, streaming
- * native 1080p High-Profile H.264 single-frame fMP4 fragments over WebSocket into W3C MSE.
- * Bypasses Tizen's hardcoded ~4.4 s DLNA AVPlay buffer floor (~150-350 ms glass-to-glass).
+ * Ranks TWO genuinely distinct browser mirror engines on Tizen TVs:
+ *  1. **#1 EntropicDirect Zero-Buffer Mirror (`/direct` + `/ws/direct`)**:
+ *     Bypasses `<video>` / MSE / AVPlay's 1.74 s buffer completely via aspect-cropped
+ *     ImageReader capture + dirty-rect JPEG push + 1-2 frame Paint-ACK backpressure
+ *     directly into `<canvas>` (~50-120 ms glass-to-glass, plus live WebRTC probe).
+ *  2. **#2 Tizen Browser Mirror (Low-Lat MSE, `/cast` + `/ws/cast`)**:
+ *     Native 1080p High-Profile H.264 fMP4 over WebSocket into W3C MSE with locked
+ *     real-PTS timing as fallback when smooth 1080p video playback is preferred.
  */
 object BrowserMsePack : ReceiverPack {
     override val packId = "tizen_browser_mse"
-    override val label = "Tizen Browser Mirror (Low-Lat MSE)"
+    override val label = "EntropicDirect & Tizen Browser Mirror"
 
     override fun matches(vec: SinkVector): Boolean = vec.hasTizenRemote
 
@@ -29,40 +33,77 @@ object BrowserMsePack : ReceiverPack {
                 packId = packId,
                 title = "Tizen LAN Remote (Allow once)",
                 description = "Samsung TV remote control channel (:8002 WSS / :8001 WS) with cached pairing token.",
-                priority = 96,
+                priority = 98,
                 requires = { v, caps -> CastCapToken.LINK_READY in caps && v.hasTizenRemote },
                 provides = setOf(CastCapToken.TRUST_OPEN, CastCapToken.TRUST_TIZEN_REMOTE),
                 params = mapOf("authMode" to "tizen_remote_allow"),
                 weightPoints = 10,
-                realizationRatio = 0.95
+                realizationRatio = 0.98
             )
         )
 
         CastSlot.TALK -> listOf(
             CastRecipe(
+                id = "TALK_TIZEN_WSS_DIRECT",
+                slot = CastSlot.TALK,
+                packId = packId,
+                title = "Tizen WSS -> EntropicDirect (/direct)",
+                description = "Launches org.tizen.browser straight into zero-buffer Canvas Paint-ACK mirror.",
+                priority = 100,
+                requires = { v, caps -> CastCapToken.TRUST_TIZEN_REMOTE in caps && v.hasTizenRemote },
+                provides = setOf(CastCapToken.TIZEN_BROWSER_READY),
+                params = mapOf("lane" to "tizen_direct"),
+                latencyClass = LatencyClass.REALTIME_MIRROR,
+                weightPoints = 20,
+                realizationRatio = 0.98
+            ),
+            CastRecipe(
                 id = "TALK_TIZEN_WSS_BROWSER",
                 slot = CastSlot.TALK,
                 packId = packId,
-                title = "Tizen WSS -> Browser (/cast)",
-                description = "Launches org.tizen.browser directly to local HTTP/WS fMP4 mirror page.",
-                priority = 96,
+                title = "Tizen WSS -> MSE Browser (/cast)",
+                description = "Launches org.tizen.browser directly to local HTTP/WS fMP4 MSE mirror page.",
+                priority = 92,
                 requires = { v, caps -> CastCapToken.TRUST_TIZEN_REMOTE in caps && v.hasTizenRemote },
                 provides = setOf(CastCapToken.TIZEN_BROWSER_READY),
                 params = mapOf("lane" to "tizen_mse"),
-                latencyClass = LatencyClass.REALTIME_MIRROR,
+                latencyClass = LatencyClass.LOW_LATENCY,
                 weightPoints = 20,
-                realizationRatio = 0.95
+                realizationRatio = 0.90
             )
         )
 
         CastSlot.VIDEO -> listOf(
             CastRecipe(
+                id = "VIDEO_DIRECT_ADAPTIVE_CROPPED",
+                slot = CastSlot.VIDEO,
+                packId = packId,
+                title = "Aspect-Cropped Direct Push (30fps)",
+                description = "Tightly cropped to phone aspect ratio (~700K active px), skips static frames, dirty-rect tiles.",
+                priority = 100,
+                requires = { _, caps -> CastCapToken.TIZEN_BROWSER_READY in caps },
+                provides = setOf(CastCapToken.ENC_VBR_READY, CastCapToken.ENC_1080P),
+                conflictsWith = setOf("TALK_TIZEN_WSS_BROWSER", "PACK_FMP4_WS_MSE"),
+                params = mapOf(
+                    "lane" to "tizen_direct",
+                    "width" to "1112",
+                    "height" to "624",
+                    "fps" to "30",
+                    "bitrateBps" to "8000000",
+                    "iFrameSec" to "2",
+                    "bitrateMode" to "vbr",
+                    "profile" to "high"
+                ),
+                weightPoints = 20,
+                realizationRatio = 1.0
+            ),
+            CastRecipe(
                 id = "VIDEO_MSE_1080P30_8M_HIGH",
                 slot = CastSlot.VIDEO,
                 packId = packId,
-                title = "1080p30 8M High (Low-Lat)",
-                description = "Native 1920x1080@30, 8 Mbps High L4.1, 0 B-frames, QP-capped for razor-sharp UI.",
-                priority = 96,
+                title = "1080p30 8M High (MSE)",
+                description = "Native 1920x1080@30, 8 Mbps High L4.1, 0 B-frames, real-PTS locked.",
+                priority = 92,
                 requires = { v, caps ->
                     CastCapToken.TIZEN_BROWSER_READY in caps &&
                         v.hasHwAvcEncoder &&
@@ -70,6 +111,7 @@ object BrowserMsePack : ReceiverPack {
                         v.encoderMaxHeight >= 1080
                 },
                 provides = setOf(CastCapToken.ENC_VBR_READY, CastCapToken.ENC_1080P),
+                conflictsWith = setOf("TALK_TIZEN_WSS_DIRECT", "PACK_DIRECT_FRAME_WS"),
                 params = mapOf(
                     "lane" to "tizen_mse",
                     "width" to "1920",
@@ -81,17 +123,18 @@ object BrowserMsePack : ReceiverPack {
                     "profile" to "high"
                 ),
                 weightPoints = 20,
-                realizationRatio = 0.98
+                realizationRatio = 0.94
             ),
             CastRecipe(
                 id = "VIDEO_MSE_720P30_5M_HIGH",
                 slot = CastSlot.VIDEO,
                 packId = packId,
-                title = "720p30 5M High (Compat)",
+                title = "720p30 5M High (MSE Compat)",
                 description = "1280x720@30, 5 Mbps High L3.1, 0 B-frames fallback for MSE browser decoders.",
-                priority = 84,
+                priority = 82,
                 requires = { v, caps -> CastCapToken.TIZEN_BROWSER_READY in caps && v.hasHwAvcEncoder },
                 provides = setOf(CastCapToken.ENC_VBR_READY, CastCapToken.ENC_720P),
+                conflictsWith = setOf("TALK_TIZEN_WSS_DIRECT", "PACK_DIRECT_FRAME_WS"),
                 params = mapOf(
                     "lane" to "tizen_mse",
                     "width" to "1280",
@@ -103,41 +146,71 @@ object BrowserMsePack : ReceiverPack {
                     "profile" to "high"
                 ),
                 weightPoints = 20,
-                realizationRatio = 0.90
+                realizationRatio = 0.88
             )
         )
 
         CastSlot.PACK -> listOf(
+            CastRecipe(
+                id = "PACK_DIRECT_FRAME_WS",
+                slot = CastSlot.PACK,
+                packId = packId,
+                title = "Zero-Buffer Canvas Push (Dirty Tiles)",
+                description = "12B binary header + adaptive JPEG full/dirty-tile frames straight to <canvas> (0-frame media buffer).",
+                priority = 100,
+                requires = { _, caps -> CastCapToken.TIZEN_BROWSER_READY in caps && CastCapToken.ENC_VBR_READY in caps },
+                provides = setOf(CastCapToken.PACK_DIRECT_FRAME_READY),
+                conflictsWith = setOf("TALK_TIZEN_WSS_BROWSER", "VIDEO_MSE_1080P30_8M_HIGH", "VIDEO_MSE_720P30_5M_HIGH"),
+                params = mapOf("lane" to "tizen_direct", "path" to "/direct"),
+                latencyClass = LatencyClass.REALTIME_MIRROR,
+                weightPoints = 15,
+                realizationRatio = 1.0
+            ),
             CastRecipe(
                 id = "PACK_FMP4_WS_MSE",
                 slot = CastSlot.PACK,
                 packId = packId,
                 title = "Single-Frame fMP4 (W3C MSE)",
                 description = "Gapless ISO BMFF moof+mdat fragments streamed straight to Chromium SourceBuffer.",
-                priority = 96,
+                priority = 92,
                 requires = { _, caps -> CastCapToken.TIZEN_BROWSER_READY in caps && CastCapToken.ENC_VBR_READY in caps },
                 provides = setOf(CastCapToken.PACK_FMP4_MSE_READY),
+                conflictsWith = setOf("TALK_TIZEN_WSS_DIRECT", "VIDEO_DIRECT_ADAPTIVE_CROPPED"),
                 params = mapOf("lane" to "tizen_mse", "path" to "/cast"),
-                latencyClass = LatencyClass.REALTIME_MIRROR,
+                latencyClass = LatencyClass.LOW_LATENCY,
                 weightPoints = 15,
-                realizationRatio = 0.95
+                realizationRatio = 0.90
             )
         )
 
         CastSlot.SEND -> listOf(
+            CastRecipe(
+                id = "SEND_WS_DIRECT_PAINT_ACK",
+                slot = CastSlot.SEND,
+                packId = packId,
+                title = "WebSocket Push (1-2 Frame Paint-ACK)",
+                description = "rAF Paint-ACK flow control + adaptive quality locks glass-to-glass at ~50-120 ms.",
+                priority = 100,
+                requires = { _, caps -> CastCapToken.PACK_DIRECT_FRAME_READY in caps },
+                provides = setOf(CastCapToken.SEND_WS_LOW_LAT),
+                params = mapOf("queueDepth" to "2"),
+                latencyClass = LatencyClass.REALTIME_MIRROR,
+                weightPoints = 15,
+                realizationRatio = 1.0
+            ),
             CastRecipe(
                 id = "SEND_WS_MSE_LOW_LAT",
                 slot = CastSlot.SEND,
                 packId = packId,
                 title = "WebSocket Push (Drop-to-IDR)",
                 description = "RFC 6455 binary WebSocket with 4-frame live-edge drop-to-IDR queue.",
-                priority = 96,
+                priority = 92,
                 requires = { _, caps -> CastCapToken.PACK_FMP4_MSE_READY in caps },
                 provides = setOf(CastCapToken.SEND_WS_LOW_LAT),
                 params = mapOf("queueDepth" to "4"),
-                latencyClass = LatencyClass.REALTIME_MIRROR,
+                latencyClass = LatencyClass.LOW_LATENCY,
                 weightPoints = 15,
-                realizationRatio = 0.95
+                realizationRatio = 0.90
             )
         )
 
@@ -147,13 +220,13 @@ object BrowserMsePack : ReceiverPack {
                 slot = CastSlot.SUSTAIN,
                 packId = packId,
                 title = "WS Ping/Pong + Clean KEY_EXIT",
-                description = "Live-edge MSE chaser with clean Tizen KEY_EXIT browser teardown on Stop.",
-                priority = 96,
+                description = "Zero-drift browser keepalive with clean Tizen KEY_EXIT browser teardown on Stop.",
+                priority = 98,
                 requires = { _, caps -> CastCapToken.SEND_WS_LOW_LAT in caps },
                 provides = setOf(CastCapToken.SUSTAIN_ACTIVE),
                 params = mapOf("hbMs" to "2000"),
                 weightPoints = 10,
-                realizationRatio = 0.95
+                realizationRatio = 0.98
             )
         )
 
