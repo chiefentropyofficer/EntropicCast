@@ -1,5 +1,6 @@
 package com.entropic.cast.probe
 
+import android.net.Network
 import android.net.wifi.WifiManager
 import com.entropic.cast.conduit.SinkProbeSnapshot
 import com.entropic.cast.model.PortProbeResult
@@ -25,7 +26,7 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Stack Probe v2 (W0/W1 read-only wireless capability extractor):
  *  1. Runs SSDP M-SEARCH (multicast + unicast fallback) and parses full UPnP service URLs + DIAL Application-URL
- *  2. Runs multi-service mDNS (AirPlay, RAOP, Cast, MS-MICE, AndroidTV, Vizio) with SRV/TXT parsing
+ *  2. Runs multi-service mDNS (multicast + QU unicast directly to target:5353) with SRV/TXT parsing
  *  3. Sweeps expanded Smart TV & dongle TCP daemon ports
  *  4. Executes read-only stack enrichers (dynamic-port AirPlay /info + OPTIONS + /stream.xml,
  *     UPnP ConnectionManager GetProtocolInfo, Samsung :8001/api/v2/, Roku :8060, Android TV :6467 TLS CN)
@@ -35,7 +36,8 @@ class CastProbeEngine(
     private val wifiManager: WifiManager,
     private val onLog: (ProbeLogEntry) -> Unit,
     private val onVectorUpdate: (ReceiverVector) -> Unit,
-    private val onSinkSnapshot: ((SinkProbeSnapshot) -> Unit)? = null
+    private val onSinkSnapshot: ((SinkProbeSnapshot) -> Unit)? = null,
+    private val wifiNetworkProvider: () -> Network? = { null }
 ) {
     private val executor = Executors.newFixedThreadPool(10) { r ->
         Thread(r, "cast-probe").apply { isDaemon = true }
@@ -50,7 +52,13 @@ class CastProbeEngine(
 
     fun isProbing(): Boolean = probing.get()
 
-    fun runFullProbe(targetHost: String, extraPorts: Set<Int> = emptySet(), forceRestart: Boolean = false) {
+    fun runFullProbe(
+        targetHost: String,
+        extraPorts: Set<Int> = emptySet(),
+        forceRestart: Boolean = false,
+        knownAirPlayPort: Int = 0,
+        knownMdnsTxt: Map<String, String> = emptyMap()
+    ) {
         val host = targetHost.trim()
         if (probing.getAndSet(true) && !forceRestart) {
             log(ProbeLevel.WARN, "PROBE", "Probe already running.")
@@ -64,15 +72,17 @@ class CastProbeEngine(
         val fut = runCatching {
             executor.submit {
                 try {
+                    val wifiNet = wifiNetworkProvider()
                     log(ProbeLevel.STEP, "PROBE", "=== STACK PROBE v2 START (target=${host.ifBlank { "multicast-only" }}) ===")
                     startWfdListener7236()
                     if (probeGen.get() != myGen) return@submit
 
                     val ssdp = NetworkDiscovery.discoverSsdp(
-                        wifiManager,
+                        wifiManager = wifiManager,
                         timeoutMs = 2400,
                         onLog = onLog,
-                        unicastTargetHost = host
+                        unicastTargetHost = host,
+                        wifiNetwork = wifiNet
                     )
                     val targetSsdp = if (host.isNotBlank()) {
                         ssdp.filter { dev ->
@@ -107,7 +117,13 @@ class CastProbeEngine(
                     }
                     if (probeGen.get() != myGen) return@submit
 
-                    val mdnsRecords = NetworkDiscovery.discoverMdnsServices(wifiManager, timeoutMs = 2000, onLog = onLog)
+                    val mdnsRecords = NetworkDiscovery.discoverMdnsServices(
+                        wifiManager = wifiManager,
+                        timeoutMs = 2000,
+                        onLog = onLog,
+                        wifiNetwork = wifiNet,
+                        unicastTargets = listOfNotNull(host.takeIf { it.isNotBlank() })
+                    )
                     if (probeGen.get() != myGen) return@submit
                     val targetMdnsRecs = if (host.isNotBlank()) {
                         mdnsRecords.filter { it.hostIp.equals(host, ignoreCase = true) }
@@ -115,14 +131,14 @@ class CastProbeEngine(
                         mdnsRecords
                     }
                     val targetMdnsLines = targetMdnsRecs.map { it.rawLine }
-                    val mergedMdnsTxt = LinkedHashMap<String, String>()
+                    val mergedMdnsTxt = LinkedHashMap<String, String>(knownMdnsTxt)
                     val mdnsPorts = LinkedHashSet<Int>()
-                    var discoveredAirPlayPort = 0
+                    var discoveredAirPlayPort = knownAirPlayPort.takeIf { it in 1..65535 } ?: 0
                     var discoveredRaopPort = 0
                     for (r in targetMdnsRecs) {
                         if (r.port > 0) {
                             mdnsPorts += r.port
-                            if (r.serviceType == "_airplay._tcp" && discoveredAirPlayPort == 0) {
+                            if (r.serviceType == "_airplay._tcp") {
                                 discoveredAirPlayPort = r.port
                             } else if (r.serviceType == "_raop._tcp" && discoveredRaopPort == 0) {
                                 discoveredRaopPort = r.port
@@ -134,7 +150,8 @@ class CastProbeEngine(
                         discoveredAirPlayPort = discoveredRaopPort
                     }
 
-                    val sweepList = (SWEEP_PORTS + extraPorts + ssdpPorts + mdnsPorts)
+                    val knownApSet = if (discoveredAirPlayPort in 1..65535) setOf(discoveredAirPlayPort) else emptySet()
+                    val sweepList = (SWEEP_PORTS + extraPorts + ssdpPorts + mdnsPorts + knownApSet)
                         .filter { it in 1..65535 }.distinct().sorted()
                     val openPorts = ArrayList<Int>()
                     val portResults = LinkedHashMap<Int, PortProbeResult>()
@@ -149,7 +166,7 @@ class CastProbeEngine(
                     if (host.isNotBlank()) {
                         log(ProbeLevel.STEP, "SCAN", "Sweeping ${sweepList.size} daemon ports on $host ...")
                         val futures: List<Pair<Int, Future<Boolean>>> = sweepList.map { p ->
-                            p to executor.submit<Boolean> { isTcpOpen(host, p, SWEEP_TIMEOUT_MS) }
+                            p to executor.submit<Boolean> { isTcpOpen(host, p, SWEEP_TIMEOUT_MS, wifiNet) }
                         }
                         for ((p, f) in futures) {
                             if (probeGen.get() != myGen) {
@@ -178,7 +195,7 @@ class CastProbeEngine(
                                     continue
                                 }
                                 val path = if (p == 7000 || p == 7100 || p == discoveredAirPlayPort) "/info" else "/"
-                                portResults[p] = probeHttpRaw(host, p, path)
+                                portResults[p] = probeHttpRaw(host, p, path, wifiNet)
                                 if (probeGen.get() != myGen) return@submit
                             }
                             val probedHttp = portResults.values.filter { it.label == "HTTP" }
@@ -194,9 +211,22 @@ class CastProbeEngine(
                                     "All ${probedHttp.size} HTTP-probed open ports failed on GET (reset=$resetCount, timeout=${deadCount - resetCount}) — local VPN/firewall proxy is intercepting LAN probes"
                                 )
                             } else {
+                                // Auto-detect dynamic AirTunes/AirPlay ports (e.g. Kindlink :40955/:52677) from
+                                // Server headers even when raw multicast mDNS missed the SRV packet.
+                                val bannerAirPlayPort = portResults.entries.firstOrNull { (port, res) ->
+                                    port != 7100 &&
+                                        res.verdict != PortVerdict.CLOSED_OR_REFUSED &&
+                                        (res.summary.contains("AirTunes", ignoreCase = true) ||
+                                            res.summary.contains("AirPlay", ignoreCase = true))
+                                }?.key ?: 0
+                                if (discoveredAirPlayPort == 0 && bannerAirPlayPort > 0) {
+                                    discoveredAirPlayPort = bannerAirPlayPort
+                                    log(ProbeLevel.OK, "AIRPLAY", "Detected dynamic AirPlay/AirTunes daemon on $host:$bannerAirPlayPort from HTTP banner")
+                                }
                                 val apPortToProbe = when {
                                     7000 in openPorts && portResults[7000]?.verdict != PortVerdict.CLOSED_OR_REFUSED -> 7000
                                     discoveredAirPlayPort in openPorts && portResults[discoveredAirPlayPort]?.verdict != PortVerdict.CLOSED_OR_REFUSED -> discoveredAirPlayPort
+                                    bannerAirPlayPort in openPorts -> bannerAirPlayPort
                                     else -> 0
                                 }
                                 if (apPortToProbe > 0 && probeGen.get() == myGen) {
@@ -204,7 +234,7 @@ class CastProbeEngine(
                                     if (probeGen.get() != myGen) return@submit
                                 }
                                 if (7100 in openPorts && portResults[7100]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
-                                    val xml7100 = probeHttpRaw(host, 7100, "/stream.xml")
+                                    val xml7100 = probeHttpRaw(host, 7100, "/stream.xml", wifiNet)
                                     if (probeGen.get() != myGen) return@submit
                                     port7100DirectXmlOk = xml7100.summary.contains("200 OK", ignoreCase = true)
                                 }
@@ -397,18 +427,20 @@ class CastProbeEngine(
         executor.shutdownNow()
     }
 
-    private fun isTcpOpen(host: String, port: Int, timeoutMs: Int): Boolean =
+    private fun isTcpOpen(host: String, port: Int, timeoutMs: Int, wifiNet: Network? = null): Boolean =
         runCatching {
             Socket().use { s ->
+                runCatching { wifiNet?.bindSocket(s) }
                 s.connect(InetSocketAddress(host, port), timeoutMs)
                 true
             }
         }.getOrDefault(false)
 
-    private fun probeHttpRaw(host: String, port: Int, path: String): PortProbeResult {
+    private fun probeHttpRaw(host: String, port: Int, path: String, wifiNet: Network? = null): PortProbeResult {
         val t0 = System.nanoTime()
         return try {
             Socket().use { sock ->
+                runCatching { wifiNet?.bindSocket(sock) }
                 sock.connect(InetSocketAddress(host, port), 1300)
                 sock.soTimeout = 1500
                 val out = OutputStreamWriter(sock.getOutputStream(), Charsets.US_ASCII)

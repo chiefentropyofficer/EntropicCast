@@ -94,14 +94,20 @@ class AirPlayDynamicClient(
         var sock: Socket? = null
         try {
             log(ProbeLevel.STEP, "AIRPLAY_DYN", "Connecting dynamic AirPlay RTSP $targetHost:$rtspPort (hap=$preferHapTransient encVid=$encryptVideo)...")
-            val s = Socket()
-            sock = s
-            s.tcpNoDelay = true
-            s.connect(InetSocketAddress(targetHost, rtspPort), 3_000)
-            s.soTimeout = 3_500
-            val wire = ControlWire(s)
-            controlSocket = s
-            controlWire = wire
+            fun openFreshControl(): Pair<Socket, ControlWire> {
+                runCatching { sock?.close() }
+                val ns = Socket()
+                ns.tcpNoDelay = true
+                ns.connect(InetSocketAddress(targetHost, rtspPort), 3_000)
+                ns.soTimeout = 3_500
+                val nw = ControlWire(ns)
+                sock = ns
+                controlSocket = ns
+                controlWire = nw
+                cseq = 1
+                return ns to nw
+            }
+            var wire = openFreshControl().second
 
             // --- Stage 1: GET /info (bplist) ---
             val infoReqBody = BinaryPlist.build(
@@ -117,15 +123,18 @@ class AirPlayDynamicClient(
                 body = infoReqBody,
                 devHex = devHex
             )
-            var receiverVv = 0
+            var receiverHasHapBit48 = false
+            var receiverSrcMajor = 0
             if (infoResp != null && infoResp.statusCode in 200..299 && infoResp.body.isNotEmpty()) {
                 val parsed = BinaryPlist.parse(infoResp.body) as? BinaryPlist.Value.Dict
                 if (parsed != null) {
                     val receiverModel = parsed.getString("model").orEmpty()
                     val receiverSrcVer = parsed.getString("sourceVersion").orEmpty()
-                    receiverVv = parsed.getInt("vv") ?: 0
+                    val receiverVv = parsed.getInt("vv") ?: 0
                     val feat = parsed.getLong("features") ?: 0L
-                    val summary = "model=${receiverModel.ifBlank { "?" }} srcVer=${receiverSrcVer.ifBlank { "?" }} vv=$receiverVv features=0x${java.lang.Long.toHexString(feat)}"
+                    receiverHasHapBit48 = ((feat ushr 48) and 1L) != 0L
+                    receiverSrcMajor = receiverSrcVer.substringBefore('.').toIntOrNull() ?: 0
+                    val summary = "model=${receiverModel.ifBlank { "?" }} srcVer=${receiverSrcVer.ifBlank { "?" }} vv=$receiverVv features=0x${java.lang.Long.toHexString(feat)} hapBit48=$receiverHasHapBit48"
                     SessionTimeline.rx("AIRPLAY_DYN_INFO", summary, connId)
                     log(ProbeLevel.OK, "AIRPLAY_DYN", "GET /info -> $summary")
                 } else {
@@ -135,12 +144,13 @@ class AirPlayDynamicClient(
                 val st = infoResp?.statusLine ?: "no response"
                 SessionTimeline.rx("AIRPLAY_DYN_INFO", "GET /info -> $st", connId)
                 log(ProbeLevel.INFO, "AIRPLAY_DYN", "GET /info -> $st (continuing)")
+                if (infoResp == null) wire = openFreshControl().second
             }
 
-            // --- Stage 2: Open Pairing (HAP Transient PIN 3939 OR Legacy Ed25519/Curve25519) ---
+            // --- Stage 2: Open Pairing (Legacy Ed25519/Curve25519 for AirTunes 320.x OR HAP Transient PIN 3939 for AirPlay 2) ---
             var sharedSecret: ByteArray? = null
             var pairingMode = "none"
-            val tryHapFirst = preferHapTransient || receiverVv >= 2
+            val tryHapFirst = preferHapTransient || receiverHasHapBit48 || receiverSrcMajor >= 366
 
             if (tryHapFirst) {
                 val hapRes = runHapTransientPairing(wire, devHex, connId)
@@ -150,13 +160,17 @@ class AirPlayDynamicClient(
                     hapRes.hapChannel?.let { wire.upgradeToHap(it) }
                     log(ProbeLevel.OK, "AIRPLAY_DYN", "HAP transient pairing (PIN 3939) succeeded — encrypted RTSP active")
                 } else {
-                    log(ProbeLevel.INFO, "AIRPLAY_DYN", "HAP transient pairing declined (${hapRes.detail}); trying legacy Curve25519 pair-setup")
+                    log(ProbeLevel.INFO, "AIRPLAY_DYN", "HAP transient pairing declined (${hapRes.detail}); reconnecting for legacy Curve25519 pair-setup")
+                    wire = openFreshControl().second
                     val legRes = runLegacyCurvePairing(wire, devHex, connId)
                     if (legRes.ok) {
                         sharedSecret = legRes.sharedSecret
                         pairingMode = "curve25519_ed25519"
+                        log(ProbeLevel.OK, "AIRPLAY_DYN", "Open Curve25519/Ed25519 pair-setup + pair-verify succeeded")
                     } else if (legRes.drmWall) {
                         return@synchronized failDynamic(sock, "Receiver requires Apple FairPlay DRM (${legRes.detail})", drmWall = true)
+                    } else if (legRes.detail.contains("EOF")) {
+                        wire = openFreshControl().second
                     }
                 }
             } else {
@@ -166,7 +180,8 @@ class AirPlayDynamicClient(
                     pairingMode = "curve25519_ed25519"
                     log(ProbeLevel.OK, "AIRPLAY_DYN", "Open Curve25519/Ed25519 pair-setup + pair-verify succeeded")
                 } else if (legRes.tryHapFallback) {
-                    log(ProbeLevel.INFO, "AIRPLAY_DYN", "Legacy pair-setup replied ${legRes.detail}; trying HAP transient PIN 3939")
+                    log(ProbeLevel.INFO, "AIRPLAY_DYN", "Legacy pair-setup replied ${legRes.detail}; reconnecting for HAP transient PIN 3939")
+                    wire = openFreshControl().second
                     val hapRes = runHapTransientPairing(wire, devHex, connId)
                     if (hapRes.ok) {
                         sharedSecret = hapRes.sharedSecret
@@ -175,9 +190,13 @@ class AirPlayDynamicClient(
                         log(ProbeLevel.OK, "AIRPLAY_DYN", "HAP transient pairing (PIN 3939) succeeded")
                     } else if (hapRes.drmWall) {
                         return@synchronized failDynamic(sock, "Receiver requires Apple FairPlay DRM (${hapRes.detail})", drmWall = true)
+                    } else if (hapRes.detail.contains("EOF")) {
+                        wire = openFreshControl().second
                     }
                 } else if (legRes.drmWall) {
                     return@synchronized failDynamic(sock, "Receiver requires Apple FairPlay DRM (${legRes.detail})", drmWall = true)
+                } else if (legRes.detail.contains("EOF")) {
+                    wire = openFreshControl().second
                 }
             }
 
@@ -194,7 +213,7 @@ class AirPlayDynamicClient(
                 add("sourceVersion" to BinaryPlist.Value.Str("320.20"))
                 add("timingPort" to BinaryPlist.Value.Num(AirPlayPorts.MIRROR_TIMING.toLong()))
                 add("timingProtocol" to BinaryPlist.Value.Str("NTP"))
-                if (encryptVideo && sharedSecret != null) {
+                if (encryptVideo && sharedSecret != null && pairingMode == "hap_transient_3939") {
                     add("et" to BinaryPlist.Value.Num(32L))
                 } else {
                     add("et" to BinaryPlist.Value.Num(0L))

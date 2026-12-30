@@ -53,6 +53,43 @@ fun main() {
         profile.targetBytesForElapsedMs(10_000_000L) == len && profile.targetBytesForElapsedMs(1_500L) % 188L == 0L
     )
 
+    // Synthetic tail Range 206 duration probe: Andowl exact offset (1799811044, 188-aligned)
+    val andowlStart = 1_799_811_044L
+    val andowlOut = ByteArrayOutputStream()
+    val andowlWritten = MpegTsMuxer.writeSyntheticTailRange(andowlOut, andowlStart, len - 1L)
+    val andowlBytes = andowlOut.toByteArray()
+    assertCheck(
+        "Andowl tail 206 exact byte count (188,940 B)",
+        andowlWritten == 188_940L && andowlBytes.size == 188_940,
+        "written=$andowlWritten size=${andowlBytes.size}"
+    )
+    assertCheck(
+        "Andowl tail 206 starts with 0x47 null packet and ends with PAT/PMT/Video trailer",
+        andowlBytes[0] == 0x47.toByte() &&
+            andowlBytes[andowlBytes.size - 188 * 3] == 0x47.toByte() &&
+            andowlBytes[andowlBytes.size - 188 * 2] == 0x47.toByte() &&
+            andowlBytes[andowlBytes.size - 188] == 0x47.toByte()
+    )
+
+    // Synthetic tail Range 206 duration probe: TV-KD2 exact offset (1799487840, non-188-aligned: leadPad=32)
+    val jvcStart = 1_799_487_840L
+    val jvcOut = ByteArrayOutputStream()
+    val jvcWritten = MpegTsMuxer.writeSyntheticTailRange(jvcOut, jvcStart, len - 1L)
+    val jvcBytes = jvcOut.toByteArray()
+    val expectedLeadPad = ((188L - (jvcStart % 188L)) % 188L).toInt()
+    assertCheck(
+        "TV-KD2 tail 206 exact byte count (512,144 B) and 32B alignment pad",
+        jvcWritten == 512_144L && jvcBytes.size == 512_144 && expectedLeadPad == 32,
+        "written=$jvcWritten size=${jvcBytes.size} pad=$expectedLeadPad"
+    )
+    assertCheck(
+        "TV-KD2 tail 206 has 0x47 sync byte at exact aligned offset 32 and final 3 trailer packets",
+        jvcBytes[expectedLeadPad] == 0x47.toByte() &&
+            jvcBytes[expectedLeadPad + 188] == 0x47.toByte() &&
+            jvcBytes[jvcBytes.size - 188 * 3] == 0x47.toByte() &&
+            ((jvcBytes[jvcBytes.size - 188 + 1].toInt() and 0x1F) shl 8 or (jvcBytes[jvcBytes.size - 188 + 2].toInt() and 0xFF)) == MpegTsMuxer.PID_VIDEO
+    )
+
     println(if (muxFailures == 0) "MPEG_TS G0: ALL PASS" else "MPEG_TS G0: $muxFailures FAILURE(S)")
     if (muxFailures > 0) kotlin.system.exitProcess(1)
 }

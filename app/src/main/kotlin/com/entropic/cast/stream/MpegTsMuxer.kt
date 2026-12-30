@@ -101,6 +101,94 @@ class MpegTsMuxer(
          */
         fun audioFrameDueMs(t0Ms: Long, frameIndex: Long): Long =
             t0Ms + (frameIndex * AUDIO_SAMPLES_PER_FRAME * 1000L) / AUDIO_RATE_HZ
+
+        /**
+         * Synthesizes a valid, byte-offset-aligned MPEG-TS tail slice for HTTP 206 duration probes
+         * (e.g. Android Stagefright / NuPlayer seeking to EOF-188KB or EOF-512KB on /stream.ts).
+         *
+         * Emits leading 0xFF alignment pad to reach the next 188-byte TS packet boundary, then
+         * PID 0x1FFF null packets, ending with PAT + PMT + a video PES/PCR packet stamped at
+         * [durationSeconds] (default 3600s = 1:00:00) so demuxers compute duration in <10ms
+         * without touching the live hardware encoder.
+         *
+         * Returns the exact number of bytes written (guaranteed == endByte - rangeStart + 1).
+         */
+        fun writeSyntheticTailRange(
+            out: OutputStream,
+            rangeStart: Long,
+            endByteInclusive: Long,
+            durationSeconds: Long = 3600L
+        ): Long {
+            if (rangeStart < 0L || endByteInclusive < rangeStart) return 0L
+            val totalToWrite = endByteInclusive - rangeStart + 1L
+            val leadPad = ((TS_PACKET_SIZE.toLong() - (rangeStart % TS_PACKET_SIZE.toLong())) % TS_PACKET_SIZE.toLong())
+                .coerceAtMost(totalToWrite).toInt()
+            var written = 0L
+            if (leadPad > 0) {
+                val pad = ByteArray(leadPad) { 0xFF.toByte() }
+                out.write(pad)
+                written += leadPad
+            }
+            val remaining = totalToWrite - written
+            val fullPackets = (remaining / TS_PACKET_SIZE.toLong()).toInt()
+            val tailRem = (remaining % TS_PACKET_SIZE.toLong()).toInt()
+
+            val trailerBuf = ByteArrayOutputStream(TS_PACKET_SIZE * 4)
+            val trailerMux = MpegTsMuxer(trailerBuf, profile = MuxProfile.MPEG_TS)
+            trailerMux.writePatAndPmt()
+            val finalPts = durationSeconds * 90_000L + MuxProfile.MPEG_TS.ptsLeadsPcrTicks
+            // Minimal valid H.264 IDR/AUD marker carrying the final PCR & PTS at durationSeconds
+            trailerMux.writeAccessUnit(
+                nalData = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x0C, 0xFF.toByte(), 0x80.toByte()),
+                isKeyframe = true,
+                fps = 30,
+                explicitPtsTick = finalPts
+            )
+            val trailerBytes = trailerBuf.toByteArray()
+            val trailerPkts = trailerBytes.size / TS_PACKET_SIZE
+
+            val nullPkt = ByteArray(TS_PACKET_SIZE) { 0xFF.toByte() }.apply {
+                this[0] = 0x47
+                this[1] = 0x1F
+                this[2] = 0xFF.toByte()
+                this[3] = 0x10
+            }
+            // Batch 32 null packets (6,016 B) per write syscall for fast <5 ms flush
+            val nullChunkPkts = 32
+            val nullChunk = ByteArray(TS_PACKET_SIZE * nullChunkPkts)
+            for (i in 0 until nullChunkPkts) {
+                System.arraycopy(nullPkt, 0, nullChunk, i * TS_PACKET_SIZE, TS_PACKET_SIZE)
+            }
+
+            if (fullPackets >= trailerPkts && trailerPkts > 0) {
+                var nullsLeft = fullPackets - trailerPkts
+                while (nullsLeft >= nullChunkPkts) {
+                    out.write(nullChunk)
+                    written += nullChunk.size
+                    nullsLeft -= nullChunkPkts
+                }
+                while (nullsLeft > 0) {
+                    out.write(nullPkt)
+                    written += TS_PACKET_SIZE
+                    nullsLeft--
+                }
+                out.write(trailerBytes)
+                written += trailerBytes.size
+            } else {
+                var nullsLeft = fullPackets
+                while (nullsLeft > 0) {
+                    out.write(nullPkt)
+                    written += TS_PACKET_SIZE
+                    nullsLeft--
+                }
+            }
+            if (tailRem > 0) {
+                out.write(ByteArray(tailRem) { 0xFF.toByte() })
+                written += tailRem
+            }
+            out.flush()
+            return written
+        }
     }
 
     fun writePatAndPmt() {

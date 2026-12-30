@@ -1,9 +1,11 @@
 package com.entropic.cast.probe
 
 import android.content.Context
+import android.net.Network
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.os.Build
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import java.io.InputStream
@@ -11,6 +13,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -30,24 +33,29 @@ data class LanReceiver(
 
 /**
  * Discovers casting and control receivers on the currently connected WLAN
- * using SSDP M-SEARCH + Android NsdManager + raw mDNS fallback across
- * AirPlay, Google Cast, MS-MICE (_display), Android TV Remote v2, VizioCast,
- * DLNA/UPnP, DIAL, and EntropicSink.
+ * using SSDP M-SEARCH + Wi-Fi-pinned Android NsdManager + raw multicast/QU mDNS
+ * across AirPlay, RAOP, Google Cast, MS-MICE (_display), Android TV Remote v2,
+ * VizioCast, DLNA/UPnP, DIAL, and EntropicSink.
  */
 class LanReceiverScanner(
     private val context: Context,
     private val wifiManager: WifiManager,
+    private val wifiNetworkProvider: () -> Network? = { null },
+    private val knownHostsProvider: () -> List<String> = { emptyList() },
     private val onLog: (ProbeLogEntry) -> Unit
 ) {
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "lan-rx-scan").apply { isDaemon = true }
+    }
+    private val nsdExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "lan-nsd-cb").apply { isDaemon = true }
     }
     private val scanning = AtomicBoolean(false)
     private val scanGen = AtomicLong(0L)
     @Volatile private var activeStopper: Thread? = null
     @Volatile private var activeNsdCleanup: (() -> Unit)? = null
 
-    fun scan(timeoutMs: Long = 3200L, onResult: (List<LanReceiver>, String) -> Unit) {
+    fun scan(timeoutMs: Long = 3500L, onResult: (List<LanReceiver>, String) -> Unit) {
         if (!scanning.compareAndSet(false, true)) {
             onResult(emptyList(), "LAN scan already running")
             return
@@ -57,8 +65,16 @@ class LanReceiverScanner(
             executor.execute {
                 val found = ConcurrentHashMap<String, MutableReceiver>()
                 try {
-                    val nsdDone = runNsdDiscovery(found, timeoutMs, myGen)
-                    val ssdp = NetworkDiscovery.discoverSsdp(wifiManager, timeoutMs = 2200, onLog = onLog)
+                    val wifiNet = wifiNetworkProvider()
+                    val knownHosts = runCatching { knownHostsProvider() }.getOrDefault(emptyList())
+                    val nsdDone = runNsdDiscovery(found, timeoutMs, myGen, wifiNet)
+                    val ssdp = NetworkDiscovery.discoverSsdp(
+                        wifiManager = wifiManager,
+                        timeoutMs = 2000,
+                        onLog = onLog,
+                        wifiNetwork = wifiNet,
+                        unicastTargets = knownHosts
+                    )
                     for (dev in ssdp) {
                         if (scanGen.get() != myGen) return@execute
                         val ip = dev.sourceIp.trim()
@@ -95,8 +111,14 @@ class LanReceiverScanner(
                         }
                         if (entry.detail.isBlank() && dev.server.isNotBlank()) entry.detail = dev.server.take(48)
                     }
-                    // Raw mDNS pass ensures TXT records and ports survive even if NsdManager throttles
-                    val rawMdns = NetworkDiscovery.discoverMdnsServices(wifiManager, timeoutMs = 1500, onLog = onLog)
+                    // Raw mDNS + QU unicast pass catches dynamic AirPlay/Kindlink ports even behind VPN/multicast drops
+                    val rawMdns = NetworkDiscovery.discoverMdnsServices(
+                        wifiManager = wifiManager,
+                        timeoutMs = 1600,
+                        onLog = onLog,
+                        wifiNetwork = wifiNet,
+                        unicastTargets = knownHosts
+                    )
                     for (rec in rawMdns) {
                         if (scanGen.get() != myGen) return@execute
                         val ip = rec.hostIp.trim()
@@ -106,7 +128,7 @@ class LanReceiverScanner(
                         entry.services += label
                         if (rec.port > 0) {
                             entry.ports += rec.port
-                            if (rec.serviceType == "_airplay._tcp" && entry.airPlayPort == 0) {
+                            if ((rec.serviceType == "_airplay._tcp" || rec.serviceType == "_raop._tcp") && entry.airPlayPort == 0) {
                                 entry.airPlayPort = rec.port
                             }
                         }
@@ -148,12 +170,14 @@ class LanReceiverScanner(
         activeStopper?.interrupt()
         activeStopper = null
         executor.shutdownNow()
+        nsdExecutor.shutdownNow()
     }
 
     private fun runNsdDiscovery(
         found: ConcurrentHashMap<String, MutableReceiver>,
         timeoutMs: Long,
-        myGen: Long
+        myGen: Long,
+        wifiNet: Network?
     ): CountDownLatch {
         val done = CountDownLatch(1)
         val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -164,15 +188,53 @@ class LanReceiverScanner(
         val serviceTypes = listOf(
             "_googlecast._tcp." to "Cast",
             "_airplay._tcp." to "AirPlay",
+            "_raop._tcp." to "RAOP",
             "_display._tcp." to "MS-MICE",
             "_androidtvremote2._tcp." to "AndroidTV",
             "_viziocast._tcp." to "Vizio",
             "_entropicsink._tcp." to "EntropicSink"
         )
         val listeners = ArrayList<NsdManager.DiscoveryListener>()
+        val activeInfoCallbacks = CopyOnWriteArrayList<NsdManager.ServiceInfoCallback>()
         val resolveQueue = ArrayDeque<Pair<NsdServiceInfo, String>>()
         val resolveLock = Any()
         var resolveInFlight = false
+
+        fun recordResolved(info: NsdServiceInfo, label: String) {
+            if (scanGen.get() != myGen) return
+            @Suppress("DEPRECATION")
+            val legacyIp = info.host?.hostAddress?.trim().orEmpty()
+            val ipv4 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                info.hostAddresses.firstOrNull { it is java.net.Inet4Address }?.hostAddress?.trim()
+                    ?: info.hostAddresses.firstOrNull()?.hostAddress?.trim()
+                    ?: legacyIp
+            } else {
+                legacyIp
+            }
+            if (ipv4.isEmpty()) return
+            val entry = found.getOrPut(ipv4) { MutableReceiver(ipv4) }
+            entry.services += label
+            if (info.port > 0) {
+                entry.ports += info.port
+                if ((label == "AirPlay" || label == "RAOP") && entry.airPlayPort == 0) {
+                    entry.airPlayPort = info.port
+                }
+            }
+            runCatching {
+                for ((k, rawVal) in info.attributes) {
+                    val v = rawVal?.let { String(it, Charsets.UTF_8) } ?: "true"
+                    entry.txt[k] = v
+                }
+            }
+            val rawSvcName = info.serviceName.orEmpty().trim()
+            val cleanSvcName = rawSvcName.substringAfter('@').ifBlank { rawSvcName }
+            val svcName = entry.txt["fn"]?.takeIf { it.isNotBlank() } ?: cleanSvcName
+            if (svcName.isNotBlank() && (entry.name.isBlank() || label == "Cast" || label == "AndroidTV" || label == "AirPlay")) {
+                entry.name = svcName
+            }
+            if (entry.detail.isBlank()) entry.detail = "${info.serviceType} :${info.port}"
+            log(ProbeLevel.OK, "LAN_SCAN", "$label: ${entry.name.ifBlank { ipv4 }} ($ipv4:${info.port})")
+        }
 
         fun pumpResolveQueue() {
             val next: Pair<NsdServiceInfo, String> = synchronized(resolveLock) {
@@ -192,40 +254,7 @@ class LanReceiverScanner(
 
                     override fun onServiceResolved(info: NsdServiceInfo?) {
                         try {
-                            if (info != null && scanGen.get() == myGen) {
-                                @Suppress("DEPRECATION")
-                                val ip = info.host?.hostAddress?.trim().orEmpty()
-                                val ipv4 = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                                    info.hostAddresses.firstOrNull { it is java.net.Inet4Address }?.hostAddress?.trim()
-                                        ?: info.hostAddresses.firstOrNull()?.hostAddress?.trim()
-                                        ?: ip
-                                } else {
-                                    ip
-                                }
-                                if (ipv4.isNotEmpty()) {
-                                    val entry = found.getOrPut(ipv4) { MutableReceiver(ipv4) }
-                                    entry.services += label
-                                    if (info.port > 0) {
-                                        entry.ports += info.port
-                                        if (label == "AirPlay" && entry.airPlayPort == 0) {
-                                            entry.airPlayPort = info.port
-                                        }
-                                    }
-                                    runCatching {
-                                        for ((k, rawVal) in info.attributes) {
-                                            val v = rawVal?.let { String(it, Charsets.UTF_8) } ?: "true"
-                                            entry.txt[k] = v
-                                        }
-                                    }
-                                    val svcName = entry.txt["fn"]?.takeIf { it.isNotBlank() }
-                                        ?: info.serviceName.orEmpty().trim()
-                                    if (svcName.isNotBlank() && (entry.name.isBlank() || label == "Cast" || label == "AndroidTV")) {
-                                        entry.name = svcName
-                                    }
-                                    if (entry.detail.isBlank()) entry.detail = "${info.serviceType} :${info.port}"
-                                    log(ProbeLevel.OK, "LAN_SCAN", "$label: ${entry.name.ifBlank { ipv4 }} ($ipv4:${info.port})")
-                                }
-                            }
+                            if (info != null) recordResolved(info, label)
                         } finally {
                             synchronized(resolveLock) { resolveInFlight = false }
                             pumpResolveQueue()
@@ -238,6 +267,45 @@ class LanReceiverScanner(
                 synchronized(resolveLock) { resolveInFlight = false }
                 pumpResolveQueue()
             }
+        }
+
+        fun enqueueResolve(serviceInfo: NsdServiceInfo, label: String) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val cbRef = arrayOfNulls<NsdManager.ServiceInfoCallback>(1)
+                val cb = object : NsdManager.ServiceInfoCallback {
+                    override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                        log(ProbeLevel.WARN, "LAN_SCAN", "NSD info cb failed for ${serviceInfo.serviceName} (err=$errorCode)")
+                        cbRef[0]?.let { activeInfoCallbacks.remove(it) }
+                    }
+
+                    override fun onServiceUpdated(info: NsdServiceInfo) {
+                        recordResolved(info, label)
+                        cbRef[0]?.let { self ->
+                            if (activeInfoCallbacks.remove(self)) {
+                                runCatching { nsd.unregisterServiceInfoCallback(self) }
+                            }
+                        }
+                    }
+
+                    override fun onServiceLost() {}
+
+                    override fun onServiceInfoCallbackUnregistered() {
+                        cbRef[0]?.let { activeInfoCallbacks.remove(it) }
+                    }
+                }
+                cbRef[0] = cb
+                activeInfoCallbacks.add(cb)
+                val ok = runCatching {
+                    nsd.registerServiceInfoCallback(serviceInfo, nsdExecutor, cb)
+                    true
+                }.getOrDefault(false)
+                if (ok) return
+                activeInfoCallbacks.remove(cb)
+            }
+            synchronized(resolveLock) {
+                resolveQueue.addLast(serviceInfo to label)
+            }
+            pumpResolveQueue()
         }
 
         for ((type, label) in serviceTypes) {
@@ -253,14 +321,16 @@ class LanReceiverScanner(
                 override fun onServiceLost(serviceInfo: NsdServiceInfo?) {}
                 override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
                     if (serviceInfo == null || scanGen.get() != myGen) return
-                    synchronized(resolveLock) {
-                        resolveQueue.addLast(serviceInfo to label)
-                    }
-                    pumpResolveQueue()
+                    enqueueResolve(serviceInfo, label)
                 }
             }
             val started = runCatching {
-                nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && wifiNet != null) {
+                    // Explicitly pin NSD discovery to wlan0 so an active VPN never hides LAN AirPlay/Kindlink
+                    nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, wifiNet, nsdExecutor, listener)
+                } else {
+                    nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)
+                }
                 true
             }.onFailure { err ->
                 log(ProbeLevel.WARN, "LAN_SCAN", "NSD discoverServices($type) threw: ${err.message}")
@@ -271,6 +341,12 @@ class LanReceiverScanner(
         val cleanup = {
             if (cleaned.compareAndSet(false, true)) {
                 for (l in listeners) runCatching { nsd.stopServiceDiscovery(l) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    for (cb in activeInfoCallbacks) {
+                        runCatching { nsd.unregisterServiceInfoCallback(cb) }
+                    }
+                    activeInfoCallbacks.clear()
+                }
             }
         }
         activeNsdCleanup = cleanup

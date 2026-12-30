@@ -26,7 +26,9 @@ object AirPlayDynamicPack : ReceiverPack {
     override fun recipesForSlot(slot: CastSlot, vec: SinkVector): List<CastRecipe> {
         val etTokens = vec.mdnsTxt["et"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
         val advertisesEt0 = "0" in etTokens || etTokens.isEmpty()
-        val prefersHap = vec.mdnsTxt["vv"] == "2"
+        val featuresRaw = vec.airPlayFeaturesHex.ifBlank { vec.mdnsTxt["features"] ?: vec.mdnsTxt["ft"] ?: "" }
+        val srcVers = vec.mdnsTxt["srcvers"] ?: vec.mdnsTxt["vs"] ?: vec.airPlayServerHeader.substringAfter('/', "")
+        val prefersHap = supportsHapTransient(featuresRaw, srcVers)
 
         return when (slot) {
             CastSlot.TRUST -> listOf(
@@ -182,5 +184,31 @@ object AirPlayDynamicPack : ReceiverPack {
 
             else -> emptyList()
         }
+    }
+
+    /**
+     * Returns true only when the receiver advertises AirPlay 2 HAP Transient Pairing
+     * (feature bit 48 = 0x10000 in upper 32-bit mask) or AirPlay 2 srcvers >= 366.
+     * AirTunes 320.20 receivers (e.g. Kindlink / UxPlay with features=0x527FFFF7,0x1E and vv=2)
+     * use legacy 32-byte Ed25519/Curve25519 pairing, not HAP TLV8.
+     */
+    internal fun supportsHapTransient(featuresHex: String, srcVers: String): Boolean {
+        val clean = featuresHex.trim()
+        if (clean.isNotEmpty()) {
+            val parts = clean.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            val high32 = if (parts.size >= 2) {
+                parseHexLong(parts[1])
+            } else {
+                parseHexLong(parts[0]) ushr 32
+            }
+            if ((high32 and 0x10000L) != 0L) return true
+        }
+        val major = srcVers.trim().substringBefore('.').toIntOrNull() ?: 0
+        return major >= 366
+    }
+
+    private fun parseHexLong(token: String): Long {
+        val stripped = token.removePrefix("0x").removePrefix("0X").trim()
+        return runCatching { java.lang.Long.parseUnsignedLong(stripped, 16) }.getOrDefault(0L)
     }
 }

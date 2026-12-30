@@ -42,6 +42,7 @@ import com.entropic.cast.model.ReceiverVector
 import com.entropic.cast.net.WifiTargetManager
 import com.entropic.cast.probe.AirPlayRtspClient
 import com.entropic.cast.probe.CastProbeEngine
+import com.entropic.cast.probe.KnownLanDisplayStore
 import com.entropic.cast.probe.LanReceiver
 import com.entropic.cast.probe.LanReceiverScanner
 import com.entropic.cast.sink.LoopbackSinkServer
@@ -99,6 +100,7 @@ class MainActivity : Activity() {
     private lateinit var audit: AuditRunner
     private lateinit var conduit: CastConduitCoordinator
     private lateinit var lanScanner: LanReceiverScanner
+    private lateinit var knownDisplays: KnownLanDisplayStore
 
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
@@ -146,6 +148,7 @@ class MainActivity : Activity() {
         SessionTimeline.init(this)
         consoleLog = ConsoleLogController(this, mainHandler, isAlive = { uiAlive() })
         wifiManager = WifiTargetManager(this)
+        knownDisplays = KnownLanDisplayStore(this)
         captureHub = ScreenCaptureHub(this)
         castHandler = CastStreamHandler { entry -> postUi { appendLog(entry) } }
         testStreamServer = TestStreamServer(this) { entry -> postUi { appendLog(entry) } }
@@ -170,13 +173,53 @@ class MainActivity : Activity() {
             onProbeLog = { entry -> postUi { appendLog(entry) } }
         )
         conduit = CastConduitCoordinator(this) { entry -> postUi { appendLog(entry) } }
-        lanScanner = LanReceiverScanner(this, wifiManager.wifiManager) { entry -> postUi { appendLog(entry) } }
+        lanScanner = LanReceiverScanner(
+            context = this,
+            wifiManager = wifiManager.wifiManager,
+            wifiNetworkProvider = { wifiManager.findActiveWifiNetwork() },
+            knownHostsProvider = {
+                val link = wifiManager.inspectActiveWifiLink()
+                if (link.connected && link.phoneIp.isNotBlank()) {
+                    knownDisplays.recentHostsForPhoneIp(
+                        phoneIp = link.phoneIp,
+                        excludeGatewayIp = if (link.hasInternet) link.gatewayIp else ""
+                    )
+                } else {
+                    emptyList()
+                }
+            },
+            onLog = { entry -> postUi { appendLog(entry) } }
+        )
         probeEngine = CastProbeEngine(
             wifiManager = wifiManager.wifiManager,
             onLog = { entry -> postUi { appendLog(entry) } },
             onVectorUpdate = { v -> postUi { updateVectorUi(v) } },
             onSinkSnapshot = { snap ->
                 val link = wifiManager.inspectActiveWifiLink()
+                // Remember genuine receivers (never a plain HTTP-only WLAN router gateway)
+                val isGenuineReceiver = snap.avTransportControlUrl.isNotBlank() ||
+                    snap.airPlayPort > 0 ||
+                    snap.tizenOs.isNotBlank() ||
+                    snap.castTls8009Open ||
+                    snap.msMice7250Open ||
+                    snap.rokuModel.isNotBlank()
+                if (isGenuineReceiver && snap.targetHost.isNotBlank()) {
+                    val svcs = LinkedHashSet<String>().apply {
+                        if (snap.airPlayPort > 0) add("AirPlay")
+                        if (snap.avTransportControlUrl.isNotBlank()) add("DLNA")
+                        if (snap.tizenOs.isNotBlank()) add("Tizen")
+                        if (snap.castTls8009Open) add("Cast")
+                        if (snap.msMice7250Open) add("MS-MICE")
+                        if (snap.rokuModel.isNotBlank()) add("Roku")
+                    }
+                    knownDisplays.rememberHost(
+                        hostIp = snap.targetHost,
+                        name = snap.upnpFriendlyName.ifBlank { snap.tizenModel }.ifBlank { snap.targetHost },
+                        services = svcs,
+                        airPlayPort = snap.airPlayPort,
+                        excludeGatewayIp = if (link.hasInternet) link.gatewayIp else ""
+                    )
+                }
                 val ui = conduit.onProbeSnapshot(snap, link)
                 postUi {
                     probingNow = false
@@ -186,7 +229,8 @@ class MainActivity : Activity() {
                     refreshPrimaryButton()
                     refreshWorkbench()
                 }
-            }
+            },
+            wifiNetworkProvider = { wifiManager.findActiveWifiNetwork() }
         )
         sinkServer = LoopbackSinkServer(this) { entry -> postUi { appendLog(entry) } }
 
@@ -728,6 +772,9 @@ class MainActivity : Activity() {
         lanScanner.scan { found, note ->
             postUi {
                 if (note == "LAN scan already running") return@postUi
+                val link = wifiManager.inspectActiveWifiLink()
+                val excludeGw = if (link.hasInternet) link.gatewayIp else ""
+                for (rx in found) knownDisplays.remember(rx, excludeGatewayIp = excludeGw)
                 lanReceivers = found
                 settingsPane.renderLanReceivers(found)
                 settingsPane.setLanStatus(note)
@@ -736,22 +783,52 @@ class MainActivity : Activity() {
                     lastLanHost = rx.hostIp
                     lastLanPorts = rx.ports
                     settingsPane.setHostText(rx.hostIp)
-                    probeSpecificHost(rx.hostIp, label = "${rx.name} (${rx.hostIp})", extraPorts = rx.ports)
+                    probeSpecificHost(
+                        host = rx.hostIp,
+                        label = "${rx.name} (${rx.hostIp})",
+                        extraPorts = rx.ports,
+                        knownAirPlayPort = rx.airPlayPort,
+                        knownMdnsTxt = rx.txtAttributes
+                    )
                 } else {
                     probingNow = false
                     refreshPrimaryButton()
-                    statusLabel.text = if (found.isNotEmpty()) "${found.size} displays found" else "No LAN display found"
+                    val recents = if (link.connected && link.phoneIp.isNotBlank()) {
+                        knownDisplays.recentForPhoneIp(link.phoneIp, excludeGatewayIp = excludeGw)
+                    } else {
+                        emptyList()
+                    }
+                    // Never pre-fill the WLAN router gateway (e.g. 192.168.0.1) as a display IP!
+                    val rawManual = settingsPane.getHostText()
+                    val safeManual = if (excludeGw.isNotBlank() && rawManual.equals(excludeGw, ignoreCase = true)) {
+                        settingsPane.setHostText("")
+                        ""
+                    } else {
+                        rawManual
+                    }
+                    statusLabel.text = when {
+                        found.isNotEmpty() -> "${found.size} displays found"
+                        recents.isNotEmpty() -> "Pick recent display"
+                        else -> "No LAN display found"
+                    }
                     showTrackedDialog(
                         ProbeFlowDialogs.showDisplayChooserDialog(
                             context = this,
                             receivers = found,
-                            currentManualHost = settingsPane.getHostText(),
+                            recentReceivers = recents,
+                            currentManualHost = safeManual,
                             vpnActive = wifiManager.isVpnActive(),
                             onPickReceiver = { rx ->
                                 lastLanHost = rx.hostIp
                                 lastLanPorts = rx.ports
                                 settingsPane.setHostText(rx.hostIp)
-                                probeSpecificHost(rx.hostIp, label = "${rx.name} (${rx.hostIp})", extraPorts = rx.ports)
+                                probeSpecificHost(
+                                    host = rx.hostIp,
+                                    label = "${rx.name} (${rx.hostIp})",
+                                    extraPorts = rx.ports,
+                                    knownAirPlayPort = rx.airPlayPort,
+                                    knownMdnsTxt = rx.txtAttributes
+                                )
                             },
                             onManualHost = { ip ->
                                 settingsPane.setHostText(ip)
@@ -767,7 +844,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun probeSpecificHost(host: String, label: String, extraPorts: Set<Int>) {
+    private fun probeSpecificHost(
+        host: String,
+        label: String,
+        extraPorts: Set<Int>,
+        knownAirPlayPort: Int = 0,
+        knownMdnsTxt: Map<String, String> = emptyMap()
+    ) {
         val clean = host.trim()
         if (clean.isEmpty() || clean == "0.0.0.0" || clean == "255.255.255.255" || clean.any { it.isWhitespace() }) {
             Toast.makeText(this, "Enter or pick a valid display IP first", Toast.LENGTH_SHORT).show()
@@ -782,7 +865,13 @@ class MainActivity : Activity() {
         refreshPrimaryButton()
         refreshHomeStage()
         statusLabel.text = "Probing $label..."
-        probeEngine.runFullProbe(clean, extraPorts = extraPorts, forceRestart = true)
+        probeEngine.runFullProbe(
+            targetHost = clean,
+            extraPorts = extraPorts,
+            forceRestart = true,
+            knownAirPlayPort = knownAirPlayPort,
+            knownMdnsTxt = knownMdnsTxt
+        )
     }
 
     private fun solveDisplayAdapters() {
@@ -1044,7 +1133,13 @@ class MainActivity : Activity() {
             lastLanHost = rx.hostIp
             lastLanPorts = rx.ports
             settingsPane.setHostText(rx.hostIp)
-            probeSpecificHost(rx.hostIp, label = "${rx.name} (${rx.hostIp})", extraPorts = rx.ports)
+            probeSpecificHost(
+                host = rx.hostIp,
+                label = "${rx.name} (${rx.hostIp})",
+                extraPorts = rx.ports,
+                knownAirPlayPort = rx.airPlayPort,
+                knownMdnsTxt = rx.txtAttributes
+            )
         }
 
         override fun onToggleCaptureSource() {
@@ -1247,6 +1342,9 @@ class MainActivity : Activity() {
         lanScanner.scan { foundLan, lanNote ->
             postUi {
                 if (lanNote != "LAN scan already running") {
+                    val link = wifiManager.inspectActiveWifiLink()
+                    val excludeGw = if (link.hasInternet) link.gatewayIp else ""
+                    for (rx in foundLan) knownDisplays.remember(rx, excludeGatewayIp = excludeGw)
                     lanReceivers = foundLan
                     settingsPane.renderLanReceivers(foundLan)
                 }
@@ -1295,8 +1393,18 @@ class MainActivity : Activity() {
             }
         }
 
-        if (link.connected && !link.hasInternet && link.gatewayIp.isNotBlank() && settingsPane.getHostText().isBlank()) {
-            settingsPane.setHostText(link.gatewayIp)
+        // Only auto-fill gateway IP on true no-internet SoftAP dongles; if WLAN finishes
+        // internet validation 1s later, immediately clear any transient router gateway IP!
+        if (link.connected && link.hasInternet && link.gatewayIp.isNotBlank()) {
+            if (settingsPane.getHostText().equals(link.gatewayIp, ignoreCase = true)) {
+                settingsPane.setHostText("")
+            }
+        } else if (link.connected && !link.hasInternet && link.gatewayIp.isNotBlank() && settingsPane.getHostText().isBlank()) {
+            val hasRememberedWlanDisplays = link.phoneIp.isNotBlank() &&
+                knownDisplays.recentHostsForPhoneIp(link.phoneIp, excludeGatewayIp = link.gatewayIp).isNotEmpty()
+            if (!hasRememberedWlanDisplays) {
+                settingsPane.setHostText(link.gatewayIp)
+            }
         }
 
         // Update Home OS Wi-Fi strip

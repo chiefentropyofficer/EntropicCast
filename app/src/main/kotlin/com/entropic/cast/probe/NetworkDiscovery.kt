@@ -1,5 +1,6 @@
 package com.entropic.cast.probe
 
+import android.net.Network
 import android.net.wifi.WifiManager
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
@@ -14,6 +15,7 @@ import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class MdnsServiceRecord(
     val hostIp: String,
@@ -26,10 +28,12 @@ data class MdnsServiceRecord(
 
 /**
  * Multi-protocol local discovery for casting receivers:
- *  - SSDP M-SEARCH (multicast 239.255.255.250:1900 + optional unicast target:1900 fallback)
+ *  - SSDP M-SEARCH (multicast 239.255.255.250:1900 + optional unicast targets:1900)
  *  - mDNS PTR queries across AirPlay, RAOP, Google Cast, MS-MICE (_display),
- *    Android TV Remote v2, VizioCast, and EntropicSink with full SRV/TXT parsing
- *    and Wi-Fi NetworkInterface multicast binding.
+ *    Android TV Remote v2, VizioCast, and EntropicSink with:
+ *      (a) Wi-Fi Network socket binding + explicit IP_MULTICAST_IF (TX) and joinGroup (RX)
+ *      (b) Parallel ephemeral-port RFC 6762 QU (unicast-response) queries to 224.0.0.251:5353
+ *          AND direct unicast target:5353 queries to bypass router multicast drops & mdnsd contention.
  */
 object NetworkDiscovery {
 
@@ -47,7 +51,9 @@ object NetworkDiscovery {
         wifiManager: WifiManager,
         timeoutMs: Int = 2800,
         onLog: (ProbeLogEntry) -> Unit,
-        unicastTargetHost: String = ""
+        unicastTargetHost: String = "",
+        wifiNetwork: Network? = null,
+        unicastTargets: Collection<String> = emptyList()
     ): List<SsdpDevice> {
         val lock = runCatching {
             wifiManager.createMulticastLock("entropic-ssdp").apply {
@@ -67,12 +73,21 @@ object NetworkDiscovery {
                     "ST: ssdp:all\r\n\r\n"
                 ).toByteArray(Charsets.US_ASCII)
 
+            val allUnicast = LinkedHashSet<String>().apply {
+                val primary = unicastTargetHost.trim()
+                if (primary.isNotEmpty()) add(primary)
+                for (t in unicastTargets) {
+                    val clean = t.trim()
+                    if (clean.isNotEmpty()) add(clean)
+                }
+            }
+
             DatagramSocket().use { sock ->
+                runCatching { wifiNetwork?.bindSocket(sock) }
                 sock.soTimeout = 500
-                sock.send(DatagramPacket(msg, msg.size, group, 1900))
-                sock.send(DatagramPacket(msg, msg.size, group, 1900))
-                val target = unicastTargetHost.trim()
-                if (target.isNotEmpty()) {
+                runCatching { sock.send(DatagramPacket(msg, msg.size, group, 1900)) }
+                runCatching { sock.send(DatagramPacket(msg, msg.size, group, 1900)) }
+                for (target in allUnicast) {
                     runCatching {
                         val uniAddr = InetAddress.getByName(target)
                         val uniMsg = (
@@ -85,7 +100,7 @@ object NetworkDiscovery {
                         sock.send(DatagramPacket(uniMsg, uniMsg.size, uniAddr, 1900))
                     }
                 }
-                val uniTag = if (target.isNotEmpty()) " + unicast $target:1900" else ""
+                val uniTag = if (allUnicast.isNotEmpty()) " + unicast ${allUnicast.joinToString(",")}:1900" else ""
                 onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "SSDP", "Sent M-SEARCH (ssdp:all) to 239.255.255.250:1900$uniTag"))
 
                 val buf = ByteArray(4096)
@@ -138,7 +153,9 @@ object NetworkDiscovery {
     fun discoverMdnsServices(
         wifiManager: WifiManager,
         timeoutMs: Int = 2400,
-        onLog: (ProbeLogEntry) -> Unit
+        onLog: (ProbeLogEntry) -> Unit,
+        wifiNetwork: Network? = null,
+        unicastTargets: Collection<String> = emptyList()
     ): List<MdnsServiceRecord> {
         val lock = runCatching {
             wifiManager.createMulticastLock("entropic-mdns").apply {
@@ -147,22 +164,62 @@ object NetworkDiscovery {
             }
         }.getOrNull()
 
-        val records = LinkedHashMap<String, MdnsServiceRecord>()
+        val records = ConcurrentHashMap<String, MdnsServiceRecord>()
+        val mergeLock = Any()
         var mcastSock: MulticastSocket? = null
+        var quSock: DatagramSocket? = null
+        var quReader: Thread? = null
         var joinedGroupAddr: InetSocketAddress? = null
         var joinedIf: NetworkInterface? = null
         var joinedLegacy = false
         val mdnsGroup = InetAddress.getByName("224.0.0.251")
+        val cleanUnicast = unicastTargets.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+        fun ingestPacket(data: ByteArray, offset: Int, length: Int, src: String) {
+            if (length < 12) return
+            val qr = (data[offset + 2].toInt() and 0x80) != 0
+            if (!qr) return
+            val parsed = parseDnsResponse(data, offset, length, src)
+            synchronized(mergeLock) {
+                if (parsed.isEmpty()) {
+                    val ascii = extractPrintableAscii(data, offset, length)
+                    val lower = ascii.lowercase(Locale.ROOT)
+                    val matchedType = detectServiceTypeInText(lower) ?: return
+                    val line = "$src (${length}B): ${ascii.take(360)}"
+                    val key = "$src|$matchedType|raw|${line.hashCode()}"
+                    if (records.putIfAbsent(key, MdnsServiceRecord(src, matchedType, rawLine = line)) == null) {
+                        onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "mDNS", line))
+                    }
+                } else {
+                    for (rec in parsed) {
+                        val key = "${rec.hostIp}|${rec.serviceType}|${rec.port}|${rec.instanceName}"
+                        val existing = records[key]
+                        if (existing == null) {
+                            records[key] = rec
+                            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "mDNS", rec.rawLine))
+                        } else if (rec.txt.size > existing.txt.size || (existing.port == 0 && rec.port > 0)) {
+                            val mergedTxt = LinkedHashMap(existing.txt).apply { putAll(rec.txt) }
+                            val mergedPort = if (rec.port > 0) rec.port else existing.port
+                            val mergedLine = formatRecordLine(rec.hostIp, rec.serviceType, rec.instanceName, mergedPort, mergedTxt)
+                            records[key] = existing.copy(port = mergedPort, txt = mergedTxt, rawLine = mergedLine)
+                        }
+                    }
+                }
+            }
+        }
+
         try {
             val wifiIf = findActiveWifiInterface()
-            var sock: DatagramSocket? = null
             runCatching {
                 val ms = MulticastSocket(null)
                 try {
                     ms.reuseAddress = true
+                    runCatching { wifiNetwork?.bindSocket(ms) }
                     ms.bind(InetSocketAddress(5353))
                     val grpSockAddr = InetSocketAddress(mdnsGroup, 5353)
                     if (wifiIf != null) {
+                        // Set BOTH outgoing multicast TX interface (IP_MULTICAST_IF) and RX group membership
+                        runCatching { ms.networkInterface = wifiIf }
                         ms.joinGroup(grpSockAddr, wifiIf)
                         joinedGroupAddr = grpSockAddr
                         joinedIf = wifiIf
@@ -172,93 +229,112 @@ object NetworkDiscovery {
                         joinedLegacy = true
                     }
                     mcastSock = ms
-                    sock = ms
                 } catch (t: Throwable) {
                     runCatching { ms.close() }
                     throw t
                 }
             }
-            val joined = joinedGroupAddr != null || joinedLegacy
-            val activeSock: DatagramSocket = sock ?: DatagramSocket(null).apply {
-                reuseAddress = true
-                bind(InetSocketAddress(0))
-            }
-            val activeQueries = MDNS_SERVICE_QUERIES.map { name ->
-                buildDnsPtrQuery(name, unicastResponse = !joined)
-            }
 
-            activeSock.use { s ->
-                try {
-                    s.soTimeout = 450
-                    for (q in activeQueries) s.send(DatagramPacket(q, q.size, mdnsGroup, 5353))
-                    val modeDesc = when {
-                        joinedIf != null -> "multicast:5353@${joinedIf!!.name}"
-                        joinedLegacy -> "multicast:5353"
-                        else -> "unicast:ephemeral"
-                    }
-                    onLog(
-                        ProbeLogEntry(
-                            System.currentTimeMillis(),
-                            ProbeLevel.STEP,
-                            "mDNS",
-                            "Queried ${MDNS_SERVICE_QUERIES.size} cast/control services ($modeDesc)"
-                        )
-                    )
+            // Second ephemeral-port socket for RFC 6762 QU (unicast-response) + direct unicast target:5353
+            // queries; avoids router Wi-Fi multicast-reply drops and Android mdnsd :5353 contention.
+            val uni = runCatching {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    runCatching { wifiNetwork?.bindSocket(this) }
+                    bind(InetSocketAddress(0))
+                    soTimeout = 350
+                }
+            }.getOrNull()
+            quSock = uni
 
-                    val buf = ByteArray(4096)
-                    val deadline = System.currentTimeMillis() + timeoutMs
-                    while (System.currentTimeMillis() < deadline) {
-                        val pkt = DatagramPacket(buf, buf.size)
-                        try {
-                            s.receive(pkt)
-                            if (pkt.length < 12) continue
-                            val qr = (pkt.data[pkt.offset + 2].toInt() and 0x80) != 0
-                            if (!qr) continue
-                            val src = pkt.address?.hostAddress.orEmpty()
-                            val parsed = parseDnsResponse(pkt.data, pkt.offset, pkt.length, src)
-                            if (parsed.isEmpty()) {
-                                val ascii = extractPrintableAscii(pkt.data, pkt.offset, pkt.length)
-                                val lower = ascii.lowercase(Locale.ROOT)
-                                val matchedType = detectServiceTypeInText(lower) ?: continue
-                                val line = "$src (${pkt.length}B): ${ascii.take(360)}"
-                                val key = "$src|$matchedType|raw|${line.hashCode()}"
-                                if (records.putIfAbsent(key, MdnsServiceRecord(src, matchedType, rawLine = line)) == null) {
-                                    onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "mDNS", line))
-                                }
-                            } else {
-                                for (rec in parsed) {
-                                    val key = "${rec.hostIp}|${rec.serviceType}|${rec.port}|${rec.instanceName}"
-                                    val existing = records[key]
-                                    if (existing == null) {
-                                        records[key] = rec
-                                        onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "mDNS", rec.rawLine))
-                                    } else if (rec.txt.size > existing.txt.size || (existing.port == 0 && rec.port > 0)) {
-                                        val mergedTxt = LinkedHashMap(existing.txt).apply { putAll(rec.txt) }
-                                        val mergedPort = if (rec.port > 0) rec.port else existing.port
-                                        val mergedLine = formatRecordLine(rec.hostIp, rec.serviceType, rec.instanceName, mergedPort, mergedTxt)
-                                        records[key] = existing.copy(port = mergedPort, txt = mergedTxt, rawLine = mergedLine)
-                                    }
-                                }
-                            }
-                        } catch (_: SocketTimeoutException) {
-                            // continue until deadline
+            val qmQueries = MDNS_SERVICE_QUERIES.map { buildDnsPtrQuery(it, unicastResponse = false) }
+            val quQueries = MDNS_SERVICE_QUERIES.map { buildDnsPtrQuery(it, unicastResponse = true) }
+
+            val deadline = System.currentTimeMillis() + timeoutMs
+            val msRef = mcastSock
+            if (msRef != null) {
+                msRef.soTimeout = 350
+                for (q in qmQueries) runCatching { msRef.send(DatagramPacket(q, q.size, mdnsGroup, 5353)) }
+            }
+            if (uni != null) {
+                for (q in quQueries) {
+                    runCatching { uni.send(DatagramPacket(q, q.size, mdnsGroup, 5353)) }
+                    for (target in cleanUnicast) {
+                        runCatching {
+                            val addr = InetAddress.getByName(target)
+                            uni.send(DatagramPacket(q, q.size, addr, 5353))
                         }
-                    }
-                } finally {
-                    if (joinedGroupAddr != null && joinedIf != null) {
-                        runCatching { mcastSock?.leaveGroup(joinedGroupAddr, joinedIf) }
-                    } else if (joinedLegacy) {
-                        @Suppress("DEPRECATION")
-                        runCatching { mcastSock?.leaveGroup(mdnsGroup) }
                     }
                 }
             }
+
+            val modeDesc = buildString {
+                when {
+                    joinedIf != null -> append("multicast:5353@${joinedIf!!.name}")
+                    joinedLegacy -> append("multicast:5353")
+                    else -> append("unicast:ephemeral")
+                }
+                if (uni != null && msRef != null) append("+QU")
+                if (cleanUnicast.isNotEmpty()) append("+direct[${cleanUnicast.joinToString(",")}]")
+            }
+            onLog(
+                ProbeLogEntry(
+                    System.currentTimeMillis(),
+                    ProbeLevel.STEP,
+                    "mDNS",
+                    "Queried ${MDNS_SERVICE_QUERIES.size} cast/control services ($modeDesc)"
+                )
+            )
+
+            // If both multicast:5353 and ephemeral QU sockets are open, read QU concurrently
+            if (msRef != null && uni != null) {
+                val t = Thread({
+                    val qBuf = ByteArray(4096)
+                    while (System.currentTimeMillis() < deadline && !uni.isClosed) {
+                        val pkt = DatagramPacket(qBuf, qBuf.size)
+                        try {
+                            uni.receive(pkt)
+                            ingestPacket(pkt.data, pkt.offset, pkt.length, pkt.address?.hostAddress.orEmpty())
+                        } catch (_: SocketTimeoutException) {
+                            // keep reading until deadline
+                        } catch (_: Throwable) {
+                            break
+                        }
+                    }
+                }, "mdns-qu-rx").apply { isDaemon = true }
+                quReader = t
+                t.start()
+            }
+
+            val primarySock: DatagramSocket? = msRef ?: uni
+            if (primarySock != null) {
+                val buf = ByteArray(4096)
+                while (System.currentTimeMillis() < deadline && !primarySock.isClosed) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    try {
+                        primarySock.receive(pkt)
+                        ingestPacket(pkt.data, pkt.offset, pkt.length, pkt.address?.hostAddress.orEmpty())
+                    } catch (_: SocketTimeoutException) {
+                        // continue until deadline
+                    }
+                }
+            }
+
             if (records.isEmpty()) {
                 onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "mDNS", "No mDNS replies within ${timeoutMs}ms"))
             }
         } catch (t: Throwable) {
             onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.FAIL, "mDNS", "mDNS error: ${t.message}"))
         } finally {
+            runCatching { quSock?.close() }
+            runCatching { quReader?.join(500L) }
+            if (joinedGroupAddr != null && joinedIf != null) {
+                runCatching { mcastSock?.leaveGroup(joinedGroupAddr, joinedIf) }
+            } else if (joinedLegacy) {
+                @Suppress("DEPRECATION")
+                runCatching { mcastSock?.leaveGroup(mdnsGroup) }
+            }
+            runCatching { mcastSock?.close() }
             runCatching { lock?.release() }
         }
         return records.values.toList()

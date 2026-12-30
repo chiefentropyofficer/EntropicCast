@@ -36,6 +36,7 @@ object ProbeFlowDialogs {
     fun showDisplayChooserDialog(
         context: Context,
         receivers: List<LanReceiver>,
+        recentReceivers: List<LanReceiver> = emptyList(),
         currentManualHost: String,
         vpnActive: Boolean,
         onPickReceiver: (LanReceiver) -> Unit,
@@ -52,8 +53,15 @@ object ProbeFlowDialogs {
             setPadding(context.dp(14), context.dp(14), context.dp(14), context.dp(14))
         }
 
+        val liveIps = receivers.map { it.hostIp.lowercase() }.toSet()
+        val extraRecents = recentReceivers.filterNot { it.hostIp.lowercase() in liveIps }
+
         card.addView(TextView(context).apply {
-            text = if (receivers.isNotEmpty()) "Select display to probe" else "No LAN display found"
+            text = when {
+                receivers.isNotEmpty() -> "Select display to probe"
+                extraRecents.isNotEmpty() -> "No live reply — recent displays"
+                else -> "No LAN display found"
+            }
             setTextColor(DatumTokens.INK)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = EntropicCastTheme.FONT_MEDIUM
@@ -61,15 +69,70 @@ object ProbeFlowDialogs {
         card.addView(TextView(context).apply {
             text = when {
                 receivers.isNotEmpty() -> "${receivers.size} display(s) answered on this Wi-Fi. Tap one to run Stack Probe."
-                vpnActive -> "A VPN/firewall is active and may be blocking LAN discovery. Exclude EntropicCast or enter an IP below."
-                else -> "No TV answered SSDP/mDNS on this Wi-Fi. Enter a display IP or switch Wi-Fi in OS Settings."
+                extraRecents.isNotEmpty() && vpnActive -> "VPN active — live broadcast was silent. Tap a recent display below for a direct probe, or exclude EntropicCast from VPN."
+                extraRecents.isNotEmpty() -> "No display answered broadcast. Tap a recent display on this Wi-Fi for a direct probe, or enter an IP below."
+                vpnActive -> "A VPN/firewall is active and may be blocking LAN discovery. Exclude EntropicCast or enter your TV's IP (not the router IP) below."
+                else -> "No TV answered SSDP/mDNS on this Wi-Fi. Enter your TV's IP or switch Wi-Fi in OS Settings."
             }
             setTextColor(if (vpnActive && receivers.isEmpty()) DatumTokens.CAUTION else DatumTokens.INK_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(0, context.dp(4), 0, context.dp(10))
         })
 
-        if (receivers.isNotEmpty()) {
+        fun buildReceiverRow(rx: LanReceiver, isRecentFallback: Boolean): LinearLayout {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
+                background = DatumDrawables.flatPlate(
+                    context,
+                    DatumTokens.GROUND,
+                    if (isRecentFallback) DatumTokens.CAUTION else DatumTokens.RULE,
+                    DatumTokens.RADIUS_WELL_DP
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = context.dp(6) }
+                setOnClickListener {
+                    dialog.dismiss()
+                    onPickReceiver(rx)
+                }
+            }
+            val col = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            col.addView(TextView(context).apply {
+                text = if (isRecentFallback) "${rx.name} (Recent)" else rx.name
+                setTextColor(DatumTokens.INK)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = EntropicCastTheme.FONT_MEDIUM
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            col.addView(TextView(context).apply {
+                val svcs = rx.services.joinToString(" · ").ifBlank { "LAN" }
+                text = "${rx.hostIp}  ·  $svcs"
+                setTextColor(DatumTokens.INK_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                fontFeatureSettings = "tnum"
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            row.addView(col)
+            row.addView(TextView(context).apply {
+                text = "Probe"
+                setTextColor(DatumTokens.SIGNAL)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = EntropicCastTheme.FONT_MEDIUM
+                setPadding(context.dp(10), 0, 0, 0)
+            })
+            return row
+        }
+
+        if (receivers.isNotEmpty() || extraRecents.isNotEmpty()) {
             val scroll = ScrollView(context).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -77,53 +140,8 @@ object ProbeFlowDialogs {
                 ).apply { bottomMargin = context.dp(10) }
             }
             val listCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-            for (rx in receivers) {
-                val row = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
-                    background = DatumDrawables.flatPlate(context, DatumTokens.GROUND, DatumTokens.RULE, DatumTokens.RADIUS_WELL_DP)
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = context.dp(6) }
-                    setOnClickListener {
-                        dialog.dismiss()
-                        onPickReceiver(rx)
-                    }
-                }
-                val col = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                col.addView(TextView(context).apply {
-                    text = rx.name
-                    setTextColor(DatumTokens.INK)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    typeface = EntropicCastTheme.FONT_MEDIUM
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                })
-                col.addView(TextView(context).apply {
-                    val svcs = rx.services.joinToString(" · ").ifBlank { "LAN" }
-                    text = "${rx.hostIp}  ·  $svcs"
-                    setTextColor(DatumTokens.INK_SECONDARY)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    typeface = Typeface.MONOSPACE
-                    fontFeatureSettings = "tnum"
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                })
-                row.addView(col)
-                row.addView(TextView(context).apply {
-                    text = "Probe"
-                    setTextColor(DatumTokens.SIGNAL)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    typeface = EntropicCastTheme.FONT_MEDIUM
-                    setPadding(context.dp(10), 0, 0, 0)
-                })
-                listCol.addView(row)
-            }
+            for (rx in receivers) listCol.addView(buildReceiverRow(rx, isRecentFallback = false))
+            for (rx in extraRecents) listCol.addView(buildReceiverRow(rx, isRecentFallback = true))
             scroll.addView(listCol)
             card.addView(scroll)
         }
@@ -139,7 +157,7 @@ object ProbeFlowDialogs {
         }
         val ipEdit = EditText(context).apply {
             setText(currentManualHost)
-            hint = "Manual IP (e.g. 192.168.1.50)"
+            hint = "TV IP (e.g. 192.168.1.50)"
             setHintTextColor(DatumTokens.INK_MUTED)
             setTextColor(DatumTokens.INK)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)

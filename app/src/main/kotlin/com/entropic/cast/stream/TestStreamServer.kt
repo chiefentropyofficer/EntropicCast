@@ -284,6 +284,7 @@ class TestStreamServer(
                 clientFetchCount.incrementAndGet()
                 log(ProbeLevel.OK, "HTTP_SRV", "Client $remote:$srcPort requested: $reqLine")
                 var rangeStart = -1L
+                var rangeEnd = -1L
                 var wsKey = ""
                 var isWsUpgrade = false
                 val headers = StringBuilder()
@@ -293,7 +294,10 @@ class TestStreamServer(
                     headers.append(x).append(" | ")
                     if (x.startsWith("Range:", ignoreCase = true)) {
                         val m = RANGE_START_RX.find(x)
-                        if (m != null) rangeStart = m.groupValues[1].toLongOrNull() ?: -1L
+                        if (m != null) {
+                            rangeStart = m.groupValues[1].toLongOrNull() ?: -1L
+                            rangeEnd = m.groupValues.getOrNull(2)?.takeIf { it.isNotEmpty() }?.toLongOrNull() ?: -1L
+                        }
                     } else if (x.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
                         wsKey = x.substringAfter(':').trim()
                     } else if (x.startsWith("Upgrade:", ignoreCase = true) && x.contains("websocket", ignoreCase = true)) {
@@ -393,21 +397,63 @@ class TestStreamServer(
                             path == MuxProfile.MPEG_TS_LIVE.streamPath -> MuxProfile.MPEG_TS_LIVE
                             else -> MuxProfile.MPEG_TS
                         }
-                        val rangePolicy = ir?.send?.rangePolicy ?: RangePolicy.REJECT_NONZERO_416
-                        if (rangeStart > 0L && rangePolicy == RangePolicy.REJECT_NONZERO_416) {
-                            log(ProbeLevel.INFO, "MPEG_TS", "Rejected tail/seek Range bytes=$rangeStart- from $remote:$srcPort with 416 (live non-seekable stream)")
-                            val contentRange = profile.declaredContentLengthBytes
-                                ?.let { "Content-Range: bytes */$it\r\n" }.orEmpty()
-                            val resp = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
-                                "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
-                                "Accept-Ranges: none\r\n" +
-                                contentRange +
-                                "Content-Length: 0\r\n" +
-                                "Connection: close\r\n\r\n"
-                            SessionTimeline.tx("HTTP_RESP", "416 Range Not Satisfiable rangeStart=$rangeStart path=$path remote=$remote:$srcPort", connId)
-                            out.write(resp.toByteArray(Charsets.US_ASCII))
-                            out.flush()
-                            return
+                        val declaredLen = profile.declaredContentLengthBytes
+                        if (rangeStart > 0L) {
+                            // Android Stagefright (TV-KD2) & Android 4.1 NuPlayer (Andowl) unconditionally probe
+                            // the last 188KB-512KB of sized /stream.ts to calculate duration; serve a fast
+                            // synthetic 206 tail with PAT/PMT/1h PCR so they start live playback instead of looping 416.
+                            val isTailDurationProbe = declaredLen != null &&
+                                rangeStart < declaredLen &&
+                                (declaredLen - rangeStart) <= MAX_SYNTHETIC_TAIL_BYTES
+                            if (isTailDurationProbe && declaredLen != null) {
+                                val effectiveEnd = if (rangeEnd >= rangeStart) {
+                                    minOf(rangeEnd, declaredLen - 1L)
+                                } else {
+                                    declaredLen - 1L
+                                }
+                                val respLen = effectiveEnd - rangeStart + 1L
+                                val header = "HTTP/1.1 206 Partial Content\r\n" +
+                                    "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
+                                    "Content-Type: video/mp2t\r\n" +
+                                    "Accept-Ranges: bytes\r\n" +
+                                    "Content-Range: bytes $rangeStart-$effectiveEnd/$declaredLen\r\n" +
+                                    "Content-Length: $respLen\r\n" +
+                                    "TransferMode.dlna.org: Streaming\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                SessionTimeline.tx(
+                                    "HTTP_RESP",
+                                    "206 Synthetic Tail Probe range=$rangeStart-$effectiveEnd/$declaredLen len=$respLen path=$path remote=$remote:$srcPort",
+                                    connId
+                                )
+                                log(
+                                    ProbeLevel.OK,
+                                    "MPEG_TS",
+                                    "Served 206 synthetic duration tail ($respLen B @ bytes=$rangeStart-) to $remote:$srcPort"
+                                )
+                                out.write(header.toByteArray(Charsets.US_ASCII))
+                                if (!isHead) {
+                                    MpegTsMuxer.writeSyntheticTailRange(out, rangeStart, effectiveEnd)
+                                } else {
+                                    out.flush()
+                                }
+                                return
+                            }
+                            val rangePolicy = ir?.send?.rangePolicy ?: RangePolicy.REJECT_NONZERO_416
+                            if (rangePolicy == RangePolicy.REJECT_NONZERO_416) {
+                                log(ProbeLevel.INFO, "MPEG_TS", "Rejected mid-stream/seek Range bytes=$rangeStart- from $remote:$srcPort with 416 (live non-seekable stream)")
+                                val contentRange = declaredLen
+                                    ?.let { "Content-Range: bytes */$it\r\n" }.orEmpty()
+                                val resp = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                                    "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
+                                    "Accept-Ranges: none\r\n" +
+                                    contentRange +
+                                    "Content-Length: 0\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                SessionTimeline.tx("HTTP_RESP", "416 Range Not Satisfiable rangeStart=$rangeStart path=$path remote=$remote:$srcPort", connId)
+                                out.write(resp.toByteArray(Charsets.US_ASCII))
+                                out.flush()
+                                return
+                            }
                         }
                         if (!isHead && !acquireTsEncoderSlot(sock, "$remote:$srcPort", path, connId)) {
                             log(ProbeLevel.WARN, "MPEG_TS", "Rejecting concurrent $path request from $remote:$srcPort (encoder busy after handoff timeout)")
@@ -601,7 +647,8 @@ class TestStreamServer(
 
     companion object {
         private val WHITESPACE_RX = Regex("\\s+")
-        private val RANGE_START_RX = Regex("bytes\\s*=\\s*(\\d+)\\s*-", RegexOption.IGNORE_CASE)
+        private val RANGE_START_RX = Regex("bytes\\s*=\\s*(\\d+)\\s*-\\s*(\\d*)", RegexOption.IGNORE_CASE)
+        private const val MAX_SYNTHETIC_TAIL_BYTES = 1_048_576L
 
         // Pure ES5 zero-buffer Canvas Paint-ACK receiver for EntropicDirect (Chrome 56 / Tizen 4.0+ & all TV browsers).
         // Never touches <video> or MSE, completely eliminating Tizen's 1.74 s multimedia pre-roll buffer.
