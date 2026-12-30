@@ -13,13 +13,13 @@ import java.util.Locale
 enum class VisualFeedback(val wireName: String, val attributionSlots: List<CastSlot>) {
     CRISP("PICTURE", emptyList()),
     LOADING("LOADING", listOf(CastSlot.PACK, CastSlot.SEND, CastSlot.VIDEO, CastSlot.TALK)),
-    NO_DISPLAY("NO_DISPLAY", listOf(CastSlot.TALK, CastSlot.TRUST)),
+    NO_DISPLAY("NO_DISPLAY", listOf(CastSlot.TALK, CastSlot.SURFACE, CastSlot.TRUST)),
     BLACK_SCREEN("BLACK", listOf(CastSlot.PACK, CastSlot.VIDEO, CastSlot.SEND, CastSlot.TALK)),
     SMEARED("SMEARED", listOf(CastSlot.VIDEO, CastSlot.SEND)),
     LAG("LAG", listOf(CastSlot.PACK, CastSlot.SEND, CastSlot.SUSTAIN)),
     FROZEN("FROZEN", listOf(CastSlot.SUSTAIN, CastSlot.SEND, CastSlot.VIDEO)),
     BUFFERING("BUFFERING", listOf(CastSlot.VIDEO, CastSlot.PACK, CastSlot.SEND, CastSlot.LINK)),
-    ERROR("ERROR", listOf(CastSlot.TALK, CastSlot.PACK, CastSlot.VIDEO, CastSlot.SEND));
+    ERROR("ERROR", listOf(CastSlot.TALK, CastSlot.SURFACE, CastSlot.PACK, CastSlot.VIDEO, CastSlot.SEND));
 
     companion object {
         fun fromMarkerState(stateName: String): VisualFeedback? = when (stateName.trim().uppercase(Locale.ROOT)) {
@@ -88,6 +88,15 @@ data class TransientEvent(
     }
 }
 
+/** Empirical capability status row shown in Settings / Debug Elimination Chamber matrix. */
+data class ChamberCapabilityStatus(
+    val slot: CastSlot,
+    val recipeId: String,
+    val title: String,
+    val status: String, // "VERIFIED" | "ELIMINATED" | "AVAILABLE"
+    val detail: String
+)
+
 data class CastEliminationChamberState(
     val fingerprint: String,
     val verifiedRecipes: Set<String> = emptySet(),
@@ -113,13 +122,13 @@ data class CastEliminationChamberState(
     }
 
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 2
+        // Bumped to v3 for the 8-slot orthogonal FeatureConstructorBank IDs (auto-clears legacy silo IDs)
+        const val CURRENT_SCHEMA_VERSION = 3
 
         fun empty(fingerprint: String): CastEliminationChamberState =
             CastEliminationChamberState(fingerprint = fingerprint)
 
         fun fromJson(o: JSONObject, fallbackFp: String): CastEliminationChamberState {
-            // Auto-clear stale pre-Batch-1.6 quarantines recorded before GPU pacer / quality / Tizen fixes
             if (o.optInt("schema_version", 1) < CURRENT_SCHEMA_VERSION) {
                 return empty(o.optString("fingerprint", fallbackFp).ifBlank { fallbackFp })
             }
@@ -209,10 +218,10 @@ object CastEliminationChamber {
     }
 
     /**
-     * Evidence-backed narrowest-slot attribution:
+     * Evidence-backed narrowest-slot attribution across orthogonal banks:
      *  - Always marks [adapter.adapterKey] failed so a broken tuple never repeats at rank #1.
      *  - Prefers causal slots supplied by [LogCausalAnalyzer] before falling back to [feedback.attributionSlots].
-     *  - Allows cross-pack escalation on TRUST/TALK so a failed pack can cleanly yield to another open pack.
+     *  - Searches all orthogonal bank alternatives compatible with the prior slot tokens.
      */
     fun recordFailure(
         state: CastEliminationChamberState,
@@ -236,12 +245,11 @@ object CastEliminationChamber {
                     activeCaps += pr.provides
                 }
             }
-            val allowCrossPack = slot == CastSlot.LINK || slot == CastSlot.TRUST || slot == CastSlot.TALK
             val alts = CastRecipeRegistry.candidatesForSlot(slot, vec)
                 .filter { it.id != curId && it.id != "TRUST_REFUSE_DRM_WALL" }
                 .filter { !state.isQuarantined(slot, it.id) }
-                .filter { allowCrossPack || it.packId == curRecipe.packId }
                 .filter { it.requires(vec, activeCaps) }
+                .filter { CastCubeCompiler.runSilentBuildKernel(it, vec) == null }
                 .filter { cand ->
                     priorRecipes.all { prev -> cand.id !in prev.conflictsWith && prev.id !in cand.conflictsWith }
                 }
@@ -280,5 +288,27 @@ object CastEliminationChamber {
             quarantined = state.quarantined + ("${slot.name}:$recipeId" to entry),
             updatedAtMs = System.currentTimeMillis()
         )
+    }
+
+    /**
+     * Builds an honest empirical matrix of Control & Container constructors for Settings UI
+     * (mirrors EntropicLinux's `EliminationChamberReport` so eliminated paths are explicitly visible).
+     */
+    fun buildChamberMatrix(vec: SinkVector, state: CastEliminationChamberState): List<ChamberCapabilityStatus> {
+        val out = ArrayList<ChamberCapabilityStatus>()
+        for (slot in listOf(CastSlot.TALK, CastSlot.PACK)) {
+            for (r in CastRecipeRegistry.candidatesForSlot(slot, vec)) {
+                val q = state.quarantined["${slot.name}:${r.id}"]
+                val kernelErr = CastCubeCompiler.runSilentBuildKernel(r, vec)
+                val (status, detail) = when {
+                    q != null -> "ELIMINATED" to "Quarantined (${q.reason})"
+                    kernelErr != null -> "ELIMINATED" to kernelErr
+                    r.id in state.verifiedRecipes -> "VERIFIED" to "Sight Gate confirmed"
+                    else -> "AVAILABLE" to r.shortLabelTag
+                }
+                out += ChamberCapabilityStatus(slot, r.id, r.title, status, detail)
+            }
+        }
+        return out
     }
 }

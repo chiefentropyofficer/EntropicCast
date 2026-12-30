@@ -24,6 +24,9 @@ class KnownLanDisplayStore(context: Context) {
             name = receiver.name,
             services = receiver.services,
             airPlayPort = receiver.airPlayPort,
+            warningSeverity = receiver.warningSeverity,
+            warningBadge = receiver.warningBadge,
+            warningDetail = receiver.warningDetail,
             excludeGatewayIp = excludeGatewayIp
         )
     }
@@ -33,6 +36,9 @@ class KnownLanDisplayStore(context: Context) {
         name: String,
         services: Set<String>,
         airPlayPort: Int = 0,
+        warningSeverity: WarningSeverity = WarningSeverity.NONE,
+        warningBadge: String = "",
+        warningDetail: String = "",
         excludeGatewayIp: String = ""
     ) {
         val ip = hostIp.trim()
@@ -52,6 +58,9 @@ class KnownLanDisplayStore(context: Context) {
                 addAll(services.filter { it.isNotBlank() })
             }
             val mergedPort = if (airPlayPort in 1..65535) airPlayPort else (prev?.airPlayPort ?: 0)
+            val mergedWarnSev = if (warningBadge.isNotBlank()) warningSeverity else (prev?.warningSeverity ?: WarningSeverity.NONE)
+            val mergedWarnBadge = warningBadge.ifBlank { prev?.warningBadge.orEmpty() }
+            val mergedWarnDetail = warningDetail.ifBlank { prev?.warningDetail.orEmpty() }
             list.add(
                 0,
                 StoredDisplay(
@@ -59,6 +68,9 @@ class KnownLanDisplayStore(context: Context) {
                     name = mergedName,
                     services = mergedServices.toSortedSet(),
                     airPlayPort = mergedPort,
+                    warningSeverity = mergedWarnSev,
+                    warningBadge = mergedWarnBadge,
+                    warningDetail = mergedWarnDetail,
                     lastSeenMs = now
                 )
             )
@@ -79,7 +91,10 @@ class KnownLanDisplayStore(context: Context) {
                         services = if (d.services.isEmpty()) setOf("Recent") else d.services,
                         detail = "Recently seen on this Wi-Fi",
                         ports = if (d.airPlayPort in 1..65535) setOf(d.airPlayPort) else emptySet(),
-                        airPlayPort = d.airPlayPort
+                        airPlayPort = d.airPlayPort,
+                        warningSeverity = d.warningSeverity,
+                        warningBadge = d.warningBadge,
+                        warningDetail = d.warningDetail
                     )
                 }
         }
@@ -108,11 +123,16 @@ class KnownLanDisplayStore(context: Context) {
                         if (s.isNotEmpty()) svcs += s
                     }
                 }
+                val warnSevName = obj.optString("warnSev", WarningSeverity.NONE.name)
+                val warnSev = WarningSeverity.entries.firstOrNull { it.name == warnSevName } ?: WarningSeverity.NONE
                 out += StoredDisplay(
                     hostIp = ip,
                     name = obj.optString("name", ip).trim().ifBlank { ip },
                     services = svcs,
                     airPlayPort = obj.optInt("apPort", 0),
+                    warningSeverity = warnSev,
+                    warningBadge = obj.optString("warnBadge", ""),
+                    warningDetail = obj.optString("warnDetail", ""),
                     lastSeenMs = lastSeen
                 )
             }
@@ -127,6 +147,9 @@ class KnownLanDisplayStore(context: Context) {
             obj.put("ip", d.hostIp)
             obj.put("name", d.name)
             obj.put("apPort", d.airPlayPort)
+            obj.put("warnSev", d.warningSeverity.name)
+            obj.put("warnBadge", d.warningBadge)
+            obj.put("warnDetail", d.warningDetail)
             obj.put("ts", d.lastSeenMs)
             val svcs = JSONArray()
             for (s in d.services) svcs.put(s)
@@ -143,6 +166,9 @@ class KnownLanDisplayStore(context: Context) {
         val name: String,
         val services: Set<String>,
         val airPlayPort: Int,
+        val warningSeverity: WarningSeverity,
+        val warningBadge: String,
+        val warningDetail: String,
         val lastSeenMs: Long
     )
 

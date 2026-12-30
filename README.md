@@ -2,68 +2,57 @@
 
 Rootless, pure-Kotlin wireless display casting for Android (API 30–36, targeting 36).
 
-> Find a wireless display, work out how to talk to it, and put a live, responsive picture on it. No root, no borrowed libraries, and no waiting a third of a second for the cursor to catch up.
+> Find a wireless display, probe its real wire features, thread orthogonal constructors into a bespoke adapter, and put a live, responsive picture on it. No root, no borrowed libraries, no receiver APKs, and no brand-silo spaghetti.
 
 ## Ecosystem
 
 EntropicCast is part of the Entropic suite:
 
-- **[EntropicLinux](https://github.com/chiefentropyofficer/EntropicLinux)** — Android on Linux, home of the **ConduitCube** pattern (measure → solve one slot at a time → prove → contain quirks → save what worked).
-- **[EntropicUI](https://github.com/chiefentropyofficer/EntropicUI)** — Entropic Home Launcher, whose top-bar Cast pill (`MainActivity.kt` / `HardwareBridge.kt`) integrates with EntropicCast.
-- **EntropicCast** (this repo) — Sender app and receiver-adapter solver.
-- **EntropicSink-Lite** *(separate repo)* — Receiver companion for the reference lane (laptop first, then JVC TV).
+- **[EntropicLinux](https://github.com/chiefentropyofficer/EntropicLinux)** — Android on Linux, origin of the **ConduitCube** pattern (measure feature vector → thread orthogonal slot constructors with live micro-kernels → eliminate failures → persist Master Blueprints).
+- **[EntropicUI](https://github.com/chiefentropyofficer/EntropicUI)** — Entropic Home Launcher, whose top-bar Cast pill integrates with EntropicCast.
+- **EntropicCast** (this repo) — Sender app and 8-slot algebraic display-adapter compiler.
 
 ## Architectural Walls
 
 | Wall | Reason |
 |---|---|
 | Rootless, public Android SDK, API 30–36, targeting 36 | Works on an ordinary phone |
-| Pure Kotlin and the standard library | Small, readable, fully ours |
+| Pure Kotlin and `kotlin-stdlib` only | Zero AndroidX, Compose, NDK, or third-party jars |
 | One app module and process, buildable in CodeAssist on Galaxy A27 | The phone is the workshop |
-| Keep files focused (~500 lines as a goal, not a hard limit) | Easy to read and maintain without blocking complete work |
-| No cracking FairPlay or HDCP | We work through open doors |
-| Standard formats where they exist | Testable against other tools |
-| Receiver companion (`EntropicSink-Lite`) in its own repo | Each side stays simple |
+| Keep files focused (~500 lines as a goal, not a hard limit) | Readable and maintainable without blocking complete engineering |
+| Lawful open protocols only (never crack FairPlay or HDCP) | Blocked/encrypted displays show an unmistakable `⚠` warning sign |
+| Stock receivers only (zero receiver APK installs) | Works on untouched TVs, sticks, boxes, and dongles |
 | No passphrases, network names, hardware addresses, or raw logs in the repo | Private details stay private |
 
-## Targets
+## Algebraic ConduitCube v2 (8 Orthogonal Slots × 3 Feature Banks)
 
-1. A moving picture on the **Andowl Q-713**, using lawful open routes — with clear recorded evidence for each lane.
-2. A reference lane where we control both ends: **laptop first** (`ffplay`), then the **JVC television**.
-3. Delay under **~125 ms** in typical use (measured with method, p50 + p95).
-4. **Ten steady minutes** on every receiver lane we call working.
-5. A new receiver added by writing a recipe or pack, leaving the core alone.
+Modeled directly after **EntropicLinux**'s 9-slot GPU Conduit Cube (`SiliconVector` → `ConduitCubeCompiler` → `EliminationChamber` → `ConduitAdapterStore`), EntropicCast replaces vertical brand silos with **three strictly orthogonal constructor banks** threaded across **8 topological slots**:
 
-## Universal Plug-and-Play Driver Matrix (`ConduitCube` — 10 Built-In Packs)
+| Slot | Tag | Owned By | Responsibility |
+|---|---|---|---|
+| **0** | `LINK` | `LinkFeatureBank` | Physical IP / RF envelope (`SoftAP`, `5 GHz`, `2.4 GHz` RSSI cap, Direct LAN) + `W0_LINK_REACH` |
+| **1** | `AUTH` | `ControlSurfaceBank` | Auth / encryption gate (Cast TLS, AirPlay Clear, AirPlay Open Crypto, Tizen Remote, webOS SSAP, VIDAA Open MQTT, Open LAN, or honest FairPlay DRM block) + `W1_PROTOCOL_FEATURE` |
+| **2** | `CTRL` | `ControlSurfaceBank` | Thin protocol-feature control atom (`0F5096E8`, `CC1AD845`, `84912283`, AirPlay Classic/Dynamic, Tizen/webOS/VIDAA Browser, UPnP AVTransport, Roku ECP, Universal QR, Miracast OS) |
+| **3** | `SURF` | `ControlSurfaceBank` | Translates any Control protocol into one of **5 universal RenderSurfaces** (`SURFACE_CAST_RTP`, `SURFACE_AIRPLAY_AVCC`, `SURFACE_BROWSER_DOM`, `SURFACE_MEDIA_URL_PULL`, `SURFACE_OS_MIRACAST`) + typed wire constraints (`CONSTR_*`) |
+| **4** | `ENC` | `MediaPipelineBank` | **100% brand-blind** capture & hardware `MediaCodec` H.264 / HD WebP / MJPEG encoder matched strictly to `SURFACE_*` + `W2_ENCODER_CAP` |
+| **5** | `CONT` | `MediaPipelineBank` | **100% brand-blind** framing & container (`Cast RTP AES-128-CTR`, `AirPlay 128B AVCC`, `EntropicDirect v2 Canvas`, `fMP4 MSE`, `RTSP/RTP H.264`, `Live/Sized MPEG-TS`, `CORS Live HLS`, `CORS Live fMP4`, `Zero-JS MJPEG`, `OS WFD`) + `W3_ENGINE_BIND` |
+| **6** | `TX` | `MediaPipelineBank` | **100% brand-blind** transport & pacing (`UDP Cast RTP + RTCP ACK/NACK/PLI`, `TCP AirPlay`, `WS Paint-ACK`, `WS MSE`, `RTSP :8554`, `HTTP/1.1 CORS`, `HTTP Sized 206`) |
+| **7** | `LIFE` | `ControlSurfaceBank` | Keepalive heartbeats + ordered graceful teardown (closes TV control channel **before** cutting local media sockets) |
 
-| Receiver Family (2015–2026) | `ReceiverPack` | Transport / Wire Engine |
+### Universal Receiver Coverage (2015–2026)
+
+| Receiver Family | Measured Wire Gate (`W1`) | Composed Pipelines (Ranked by Physical `DeliveryTier`) |
 |---|---|---|
-| **Andowl / Classic AirPlay Dongles** | `AirPlayClassicPack` | RTSP `7000` → TCP `7100` 128B AVCC (`~90–150 ms`) + Legacy `1h` Sized CBR MPEG-TS |
-| **Open AirPlay 2 / UxPlay / Dynamic** | `AirPlayDynamicPack` | Ephemeral Curve25519 / Ed25519 & HAP Transient (`3939`) + dynamic `dataPort` (`et=0` / AES-128-CTR) |
-| **Chromecast / Xiaomi Mi TV Stick & Box / Shield / Android TV / Google TV** | `GoogleCastV2Pack` | Pure-Kotlin TLS `:8009` Protobuf2 → `#1` EntropicDirect HD Web Receiver (`84912283` / custom App ID), `#2` `CC1AD845` CORS Live HLS, `#3` `CC1AD845` Live TS |
-| **Samsung Tizen Smart TVs (2016–2026)** | `BrowserMsePack` | `:8002` WSS / `:8001` WS `org.tizen.browser` → `#1` EntropicDirect v2 HD WebP/JPEG Canvas (`~60–120 ms` + `140 ms` `q=94` crisp settle), `#2` hardened fMP4 MSE |
-| **LG webOS Smart TVs (2015–2026)** | `LgWebOsPack` | Pure-Kotlin SSAP `:3001` WSS / `:3000` WS (`ssap://system.launcher/open` + cached `client-key`) → EntropicDirect v2 HD / MSE |
-| **Hisense VIDAA Smart TVs (2016–2026)** | `HisenseVidaaPack` | Pure-Kotlin MQTT 3.1.1 `:36669` (TLS + TCP fallback) → Stock VIDAA Browser → EntropicDirect v2 HD |
-| **Roku TVs & Streaming Players** | `RokuEcpPack` | Roku ECP `:8060` (`/query/apps` auto-detects Media Assistant `782875` / Mass TV `883989` / legacy `15985`) → Live 1s HLS |
-| **JVC / Skyworth / Cling / Generic DLNA TVs** | `DlnaFloorPack` | `#1` Realtime RTSP 1.0 + RFC 6184 RTP/H.264 (`:8554`, UDP + TCP Interleaved, `~200 ms`), `#2` Endless Live MPEG-TS (`1s` GOP), `#3` Fast 1s Live HLS, `#4` Legacy 1h Sized CBR TS |
-| **Any Browser / Fire TV Silk / Desktop** | `UniversalBrowserPack` | Offline QR Code (`QrMatrixEncoder`) + LAN URL (`/direct` EntropicDirect v2 HD + `/live.mjpeg` zero-JS fallback) |
-| **Link & Honest DRM Gate** | `UniversalLinkPack` | Live OS Wi-Fi auto-sync (`SoftAP` / `5 GHz` / `2.4 GHz` / Manual) + honest FairPlay/DRM refusal + read-only `WifiP2pManager` Miracast peer scan |
-
-Redacted measurement notes live in [`probes/andowl_q713_summary.md`](probes/andowl_q713_summary.md).
-
-## ConduitCube 7-Slot Adapter Model
-
-Adapted from `com.entropic.linux.conduit` (`CastRecipe`, `ReceiverPack`, `CastCubeCompiler`, `CastPipelineIrCompiler`, `CastEliminationChamber`, `MasterLogSelfHealer`, `CastAdapterStore`, `SinkGlovebox`):
-
-| Slot | Responsibility |
-|---|---|
-| **0. Link** | Reachability & Network binding (OS Wi-Fi sync, unvalidated SoftAP binding, 5 GHz / 2.4 GHz RSSI caps) |
-| **1. Trust** | Open access or documented pairing (`client-key`, Tizen token, Curve25519/HAP; no FairPlay/HDCP cracking) |
-| **2. Talk** | Control / signaling protocol (AirPlay RTSP, Cast v2 `:8009`, Tizen WSS, webOS SSAP, VIDAA MQTT, Roku ECP, UPnP AVTransport, Browser QR) |
-| **3. Video** | Encoding / capture pipeline (`MediaCodec` H.264 0 B-frames / `1s` GOP, or `1.28M px` HD WebP/JPEG + `140 ms` crisp settle) |
-| **4. Pack** | Framing / containerization (128B AVCC, RFC 6184 RTP/H.264, EntropicDirect v2 tiles, Single-frame fMP4, Endless/Sized MPEG-TS, CORS Live HLS, MJPEG) |
-| **5. Send** | Delivery channel (bounded TCP drop-to-IDR, Paint-ACK WebSocket, RTSP/RTP UDP & TCP Interleaved, CORS HTTP Pull) |
-| **6. Sustain** | Liveness, heartbeats, ordered fail-safe stop/abort, per-sink `SinkGlovebox`, and automated `MasterLogSelfHealer` |
+| **Chromecast / Xiaomi Mi TV Stick & Box / Shield / Android TV / Google TV** | `:8009` TLS + `GET_APP_AVAILABILITY` (`0F5096E8`, `CC1AD845`, `84912283`) | `#1` Stock OpenScreen **Cast Streaming (`0F5096E8`)** AES-128-CTR H.264 RTP over UDP + RTCP ACK/NACK/PLI (`~120 ms` HW decode), `#2` `CC1AD845` CORS Live HLS, `#3` `CC1AD845` CORS Live fMP4 (`/live.mp4`) — never proposes invalid `video/mp2t` |
+| **Andowl Q-713 / Classic AirPlay Dongles** | `:7000` RTSP + `:7100/stream.xml` `200 OK`, `MicroStack` UPnP | `#1` Classic AirPlay `7000+7100` (`DEFAULT_720P` `bootUs` baseline preserved verbatim), `#2` Legacy `1h` Sized CBR MPEG-TS (`206` tail probe) |
+| **Open AirPlay 2 / UxPlay / Dynamic** | Dynamic mDNS port + `et=0` / HAP Transient `3939` | `#1` AirPlay Dynamic (`bootUs`), `#2` AirPlay Dynamic Open-Crypto (`AES-128-CTR`) |
+| **Samsung Tizen (2016–2026)** | `:8001/:8002` Tizen REST/WSS + UPnP | `#1` `SURFACE_BROWSER_DOM` → EntropicDirect v2 HD WebP/JPEG (`~80 ms`), `#2` Single-Frame fMP4 MSE, `#3` DLNA Live TS / HLS / fMP4 |
+| **LG webOS (2015–2026)** | `:3001/:3000` SSAP + cached `client-key` | `#1` EntropicDirect v2 HD, `#2` Browser MSE, `#3` DLNA Live TS |
+| **Hisense VIDAA (2016–2026)** | `:36669` silent `W1` MQTT `CONNACK` probe | Open MQTT → `#1` EntropicDirect v2 HD, `#2` Browser MSE; VIDAA U4+ mTLS → eliminates dead MQTT cleanly, shows **`⚠ VIDAA mTLS`** warning, threads DLNA / Universal QR |
+| **Roku TVs & Players** | `:8060/query/apps` (`782875` / `883989` / `15985`) | Verified media channel → `#1` Roku ECP Fast HLS; Bare Roku → eliminates dead ECP, shows **`⚠ Roku locked`** warning, threads Universal QR + Android Miracast OS |
+| **JVC / Skyworth / Cling / Generic DLNA TVs** | `ConnectionManager#GetProtocolInfo` schemes + MIMEs | RTSP advertised → `#1` Realtime RTSP/RTP H.264 (`:8554`); HTTP-only → `#1` Endless Live MPEG-TS, `#2` Fast 1s HLS, `#3` Live fMP4 (`/live.mp4`) |
+| **Any Browser / Fire TV Silk / Console / PC** | Always available (non-DRM) | Offline QR (`QrMatrixEncoder`) + LAN URL → EntropicDirect v2 HD / MSE / Zero-JS MJPEG |
+| **FairPlay-Only Apple TV / VPN Blocked** | FairPlay bitmask / `100.100.*` proxy detection | Honest refusal + prominent **`⚠ Encrypted / DRM`** or **`⚠ VPN blocked`** warning badge directly on the device row & probe card |
 
 ## UI / UX Design Language (ENTROPIC // DATUM)
 
@@ -73,9 +62,4 @@ Shared across **EntropicLinux**, **EntropicUI**, and **EntropicCast**:
 - **Accents:** `#22D3EE` (signal), `#34D399` (proven), `#FBBF24` (caution), `#F87171` (stop)
 - **Typography:** `#F1F5F9` (ink), `#94A3B8` (secondary), `#64748B` (muted)
 
-## Status
-
-100% feature-complete across all 6 phases of the universal ConduitCube driver architecture:
-- **Zero-touch Home flow:** OS Wi-Fi live sync → `Run Probe` → `Conduit Probe` → Top-3 ranked candidate buttons → single-prompt `ScreenCaptureHub` → inline Feedback (`Black screen` / `Loading` / `Casting`) with automatic `MasterLogSelfHealer` repair and offline QR fallback.
-- **Verified:** All 84 main Kotlin sources compile cleanly against Android SDK 36 (`kotlin-stdlib` only, zero third-party/AndroidX dependencies) and all 10 plain-JVM protocol + 10-sink ConduitCube matrix verification suites pass 100%.
-
+Redacted field notes live in [`probes/andowl_q713_summary.md`](probes/andowl_q713_summary.md) and [`docs/ARCHITECTURE_STATE.md`](docs/ARCHITECTURE_STATE.md).

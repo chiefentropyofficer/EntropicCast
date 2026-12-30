@@ -28,12 +28,13 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
     /** Every cast mode governed by the handler; all cast buttons route through it. */
     enum class Mode(val label: String) {
         AIRPLAY("AirPlay RTSP+TCP"),
-        GOOGLE_CAST("Google Cast v2"),
-        BROWSER_MSE("Browser MSE mirror"),
-        WEBOS("LG webOS mirror"),
+        GOOGLE_CAST("Google Cast"),
+        BROWSER_MSE("Browser Mirror"),
+        WEBOS("LG webOS Mirror"),
         VIDAA("Hisense VIDAA"),
         ROKU("Roku ECP"),
         UNIVERSAL_BROWSER("Universal Browser QR"),
+        MIRACAST_OS("Miracast (OS)"),
         HLS("HLS cast"),
         MPEGTS("MPEG-TS"),
         AUDIT("Audit run")

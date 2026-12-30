@@ -136,7 +136,7 @@ internal class SettingsDebugPane(
         addAccordion(
             col = col,
             title = "ConduitCube workbench",
-            subtitle = "7-slot IR inspector, Glovebox, Seal / Rollback / Reset, Self-Heal ledger",
+            subtitle = "8-slot IR inspector, Blueprint, Elimination Chamber, Self-Heal ledger",
             isFirst = false,
             content = buildConduitWorkbenchContent()
         )
@@ -646,6 +646,11 @@ internal class SettingsDebugPane(
             return
         }
         for (rx in shown) {
+            val warnColor = when (rx.warningSeverity) {
+                com.entropic.cast.probe.WarningSeverity.BLOCKED -> DatumTokens.STOP
+                com.entropic.cast.probe.WarningSeverity.CAUTION -> DatumTokens.CAUTION
+                com.entropic.cast.probe.WarningSeverity.NONE -> DatumTokens.PROVEN
+            }
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -657,12 +662,26 @@ internal class SettingsDebugPane(
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            textCol.addView(TextView(context).apply {
+            val titleRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(TextView(context).apply {
                 text = rx.name
                 setTextColor(DatumTokens.INK)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 typeface = EntropicCastTheme.FONT_MEDIUM
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
+            if (rx.hasWarning) {
+                titleRow.addView(
+                    EntropicCastTheme.makeBadge(context, rx.warningBadge, warnColor, DatumTokens.WELL),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = context.dp(6)
+                    }
+                )
+            }
+            textCol.addView(titleRow)
             textCol.addView(TextView(context).apply {
                 val svcText = rx.services.joinToString(" · ").ifBlank { "UPnP" }
                 text = "${rx.hostIp}  ·  $svcText"
@@ -671,10 +690,17 @@ internal class SettingsDebugPane(
                 typeface = Typeface.MONOSPACE
                 fontFeatureSettings = "tnum"
             })
+            if (rx.hasWarning && rx.warningDetail.isNotBlank()) {
+                textCol.addView(TextView(context).apply {
+                    text = rx.warningDetail
+                    setTextColor(warnColor)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                })
+            }
             row.addView(textCol)
             row.addView(TextView(context).apply {
-                text = "Probe"
-                setTextColor(DatumTokens.PROVEN)
+                text = if (rx.warningSeverity == com.entropic.cast.probe.WarningSeverity.BLOCKED) "Inspect" else "Probe"
+                setTextColor(if (rx.hasWarning) warnColor else DatumTokens.PROVEN)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = EntropicCastTheme.FONT_MEDIUM
                 setPadding(context.dp(8), 0, 0, 0)

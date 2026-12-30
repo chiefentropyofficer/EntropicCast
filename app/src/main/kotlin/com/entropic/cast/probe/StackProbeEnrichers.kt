@@ -199,9 +199,9 @@ object StackProbeEnrichers {
         )
     }
 
-    /** Calls UPnP ConnectionManager#GetProtocolInfo to extract the TV's actual supported Sink MIME types. */
-    fun probeUpnpGetProtocolInfo(controlUrl: String, onLog: (ProbeLogEntry) -> Unit): List<String> {
-        if (controlUrl.isBlank()) return emptyList()
+    /** Calls UPnP ConnectionManager#GetProtocolInfo to extract BOTH supported transport schemes and Sink MIME types. */
+    fun probeUpnpGetProtocolInfoFull(controlUrl: String, onLog: (ProbeLogEntry) -> Unit): UpnpProtocolInfoResult {
+        if (controlUrl.isBlank()) return UpnpProtocolInfoResult()
         var conn: HttpURLConnection? = null
         return try {
             val soap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:GetProtocolInfo xmlns:u="urn:schemas-upnp-org:service:ConnectionManager:1"/></s:Body></s:Envelope>"""
@@ -220,34 +220,29 @@ object StackProbeEnrichers {
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(24_000) }.orEmpty()
             if (code !in 200..299) {
                 onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "UPNP_PROTO", "GetProtocolInfo $controlUrl -> HTTP $code"))
-                return emptyList()
+                return UpnpProtocolInfoResult()
             }
-            val sinkText = SINK_TAG_RX.find(body)?.groupValues?.get(1).orEmpty()
-                .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-            val mimes = LinkedHashSet<String>()
-            for (item in sinkText.split(',')) {
-                val parts = item.trim().split(':')
-                if (parts.size >= 3 && parts[2].contains('/')) {
-                    mimes += parts[2].trim().lowercase(Locale.ROOT)
-                }
-            }
-            val list = mimes.toList()
+            val parsed = WireMicroKernels.parseUpnpProtocolInfoXml(body)
             onLog(
                 ProbeLogEntry(
                     System.currentTimeMillis(),
                     ProbeLevel.OK,
                     "UPNP_PROTO",
-                    "Sink supports ${list.size} MIME(s): ${list.take(10).joinToString(",")}"
+                    "Sink schemes=${parsed.schemes.joinToString(",").ifBlank { "none" }} | ${parsed.mimes.size} MIME(s): ${parsed.mimes.take(8).joinToString(",")}"
                 )
             )
-            list
+            parsed
         } catch (t: Throwable) {
             onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "UPNP_PROTO", "GetProtocolInfo failed: ${t.message}"))
-            emptyList()
+            UpnpProtocolInfoResult()
         } finally {
             runCatching { conn?.disconnect() }
         }
     }
+
+    /** Backwards-compatible helper returning only MIME strings. */
+    fun probeUpnpGetProtocolInfo(controlUrl: String, onLog: (ProbeLogEntry) -> Unit): List<String> =
+        probeUpnpGetProtocolInfoFull(controlUrl, onLog).mimes
 
     /** Unauthenticated Samsung Tizen device metadata API (GET http://<ip>:8001/api/v2/). */
     fun probeSamsungTizen(host: String, onLog: (ProbeLogEntry) -> Unit): TizenInfo {

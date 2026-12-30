@@ -5,6 +5,17 @@ data class ConflictCheckResult(
     val errors: List<String>
 )
 
+/**
+ * Live per-slot telemetry emitted during ConduitCube compilation (mirroring
+ * EntropicLinux's `SlotBuildUpdate`), streamed to the Master Log console.
+ */
+data class CastSlotBuildUpdate(
+    val slot: CastSlot,
+    val state: String, // "PASS" | "ELIMINATED" | "BLOCKED"
+    val recipeId: String,
+    val detail: String
+)
+
 data class CompileRequest(
     val vector: SinkVector,
     val chamber: CastEliminationChamberState = CastEliminationChamberState.empty(vector.fingerprint),
@@ -14,7 +25,8 @@ data class CompileRequest(
     val excludedIrHashes: Set<String> = emptySet(),
     val ignoreFailedAdaptersIfIrNovel: Boolean = false,
     val captureSource: CaptureSource = CaptureSource.LIVE_SCREEN,
-    val maxCandidates: Int = 48
+    val maxCandidates: Int = 64,
+    val onSlotUpdate: ((CastSlotBuildUpdate) -> Unit)? = null
 )
 
 data class CompileResult(
@@ -25,11 +37,18 @@ data class CompileResult(
 )
 
 /**
- * Deterministic 7-slot DFS backtracking compiler producing a ranked list of
- * viable, conflict-free candidate adapters plus Top-N distinct strategy selection.
+ * Deterministic 8-slot algebraic DFS backtracking compiler (modeled directly after
+ * EntropicLinux's GPU `ConduitCubeCompiler`).
+ *
+ * Key properties:
+ *  - Threads orthogonal constructors across Slots 0..7 (`LINK -> AUTH -> CTRL -> SURF -> ENC -> CONT -> TX -> LIFE`).
+ *  - Runs silent build-time micro-kernels (`W0..W3`) during solve so invalid constructors are
+ *    eliminated immediately and locally without disturbing the TV screen.
+ *  - Ranks adapters strictly by honest physical DeliveryTier + hardware decode + orderHint +
+ *    AutomationTier (zero fabricated numeric scores).
  */
 object CastCubeCompiler {
-    private const val MAX_VISITED_NODES = 2048
+    private const val MAX_VISITED_NODES = 4096
 
     fun validateSelection(
         vec: SinkVector,
@@ -59,6 +78,10 @@ object CastCubeCompiler {
             if (!r.requires(vec, activeCaps)) {
                 errors += "Unmet precondition for ${r.id} on ${slot.shortTag}"
             }
+            val kernelErr = runSilentBuildKernel(r, vec)
+            if (kernelErr != null) {
+                errors += "Kernel ${r.probeKernel.name} rejected ${r.id}: $kernelErr"
+            }
             chosen += r
             activeCaps += r.provides
         }
@@ -67,8 +90,8 @@ object CastCubeCompiler {
 
     /**
      * Picks up to [maxCount] strongest genuinely distinct candidates:
-     *  1. First takes the #1 ranked adapter from each distinct [CompiledCastAdapter.diversityGroupKey]
-     *     (e.g. AirPlay Mirror, Cast Direct, Tizen Direct, DLNA RTSP, Endless Live TS, Fast HLS).
+     *  1. First takes the #1 ranked adapter from each distinct compositional
+     *     [CompiledCastAdapter.diversityGroupKey] (`CTRL:CONT`).
      *  2. Fills any remaining slots with the strongest alternate profiles not yet chosen.
      */
     fun pickTopDistinct(candidates: List<CompiledCastAdapter>, maxCount: Int = 3): List<CompiledCastAdapter> {
@@ -99,8 +122,16 @@ object CastCubeCompiler {
         val rejected = ArrayList<String>()
         val results = ArrayList<CompiledCastAdapter>()
         val chosen = arrayOfNulls<CastRecipe>(CastSlot.ordered.size)
+        val reportedSlots = HashSet<String>()
         var visited = 0
         var drmBlocked = vec.drmWallDetected
+
+        fun emitOnce(slot: CastSlot, state: String, recipeId: String, detail: String) {
+            val cb = req.onSlotUpdate ?: return
+            if (reportedSlots.add("${slot.index}:$state:$recipeId")) {
+                cb(CastSlotBuildUpdate(slot, state, recipeId, detail))
+            }
+        }
 
         fun dfs(depth: Int, activeCaps: Set<CastCapToken>) {
             if (results.size >= req.maxCandidates || visited >= MAX_VISITED_NODES) return
@@ -118,25 +149,37 @@ object CastCubeCompiler {
                 }
                 val map = LinkedHashMap<CastSlot, CastRecipe>()
                 val params = LinkedHashMap<String, String>()
-                var prioSum = 0
+                var orderSum = 0
                 var latency = LatencyClass.VIEWING_FLOOR
+                var automation = AutomationTier.ZERO_TOUCH
+                var hwDecoded = false
                 for (r in list) {
                     map[r.slot] = r
                     params.putAll(r.params)
-                    prioSum += r.priority
+                    orderSum += r.orderHint
+                    r.automationTier?.let { at ->
+                        if (at.rank > automation.rank) automation = at
+                    }
+                    if (r.slot == CastSlot.PACK) {
+                        hwDecoded = r.isHardwareDecoded
+                    }
                     r.latencyClass?.let { lc ->
                         if (lc == LatencyClass.BLOCKED || (latency != LatencyClass.BLOCKED && lc.rank < latency.rank)) {
                             latency = lc
                         }
                     }
                 }
+                val deliveryTier = classifyDeliveryTier(latency, automation, hwDecoded)
                 val scorecard = computeScorecard(list, latency, sightGatePassed = false)
                 val candidate = CompiledCastAdapter(
                     adapterKey = adapterKey,
                     fingerprint = vec.fingerprint,
                     recipes = map,
                     compiledParams = params,
-                    prioritySum = prioSum,
+                    orderHintSum = orderSum,
+                    deliveryTier = deliveryTier,
+                    automationTier = automation,
+                    isHardwareDecoded = hwDecoded,
                     latencyClass = latency,
                     scorecard = scorecard
                 )
@@ -153,35 +196,53 @@ object CastCubeCompiler {
 
             val slot = CastSlot.ordered[depth]
             val pinnedId = req.pinnedByUser[slot]
-            val rawCandidates = CastRecipeRegistry.candidatesForSlot(slot, vec)
-                .filter { it.id !in req.extraBannedIds }
-                .filter { pinnedId == null || it.id == pinnedId }
-                .filter { pinnedId != null || !chamber.isQuarantined(slot, it.id) }
-                .filter { it.requires(vec, activeCaps) }
-                .filter { cand ->
-                    (0 until depth).all { i ->
-                        val prev = chosen[i]
-                        prev == null || (cand.id !in prev.conflictsWith && prev.id !in cand.conflictsWith)
-                    }
+            val slotRecipes = CastRecipeRegistry.candidatesForSlot(slot, vec)
+            val eligible = ArrayList<CastRecipe>(slotRecipes.size)
+
+            for (cand in slotRecipes) {
+                if (cand.id in req.extraBannedIds) continue
+                if (pinnedId != null && cand.id != pinnedId) continue
+                if (pinnedId == null && chamber.isQuarantined(slot, cand.id)) {
+                    emitOnce(slot, "ELIMINATED", cand.id, "quarantined by Elimination Chamber")
+                    continue
+                }
+                if (!cand.requires(vec, activeCaps)) continue
+                val conflict = (0 until depth).any { i ->
+                    val prev = chosen[i]
+                    prev != null && (cand.id in prev.conflictsWith || prev.id in cand.conflictsWith)
+                }
+                if (conflict) continue
+
+                if (cand.id == "TRUST_REFUSE_DRM_WALL") {
+                    drmBlocked = true
+                    rejected += "drm_wall_detected"
+                    emitOnce(slot, "BLOCKED", cand.id, "Closed FairPlay / DRM wall")
+                    continue
                 }
 
+                val kernelErr = runSilentBuildKernel(cand, vec)
+                if (kernelErr != null) {
+                    rejected += "kernel_${cand.probeKernel.name}:${cand.id}:$kernelErr"
+                    emitOnce(slot, "ELIMINATED", cand.id, kernelErr)
+                    continue
+                }
+
+                emitOnce(slot, "PASS", cand.id, cand.shortLabelTag)
+                eligible += cand
+            }
+
             val candidates = if (slot == CastSlot.LINK && pinnedId == null) {
-                rawCandidates.take(1)
+                eligible.take(1)
             } else {
-                rawCandidates
+                eligible
             }
 
             if (candidates.isEmpty()) {
-                if (depth <= 2) rejected += "no_candidate:${slot.shortTag}"
+                if (depth <= 3) rejected += "no_candidate:${slot.shortTag}"
                 return
             }
 
             for (cand in candidates) {
-                if (cand.id == "TRUST_REFUSE_DRM_WALL") {
-                    drmBlocked = true
-                    rejected += "drm_wall_detected"
-                    continue
-                }
                 chosen[depth] = cand
                 dfs(depth + 1, activeCaps + cand.provides)
                 chosen[depth] = null
@@ -192,17 +253,78 @@ object CastCubeCompiler {
         dfs(0, emptySet())
 
         val sorted = results.sortedWith(
-            compareBy<CompiledCastAdapter> { it.latencyClass.rank }
-                .thenByDescending { it.prioritySum }
-                .thenByDescending { it.scorecard.percentage }
+            compareBy<CompiledCastAdapter> { it.deliveryTier.rank }
+                .thenByDescending { it.isHardwareDecoded }
+                .thenByDescending { it.orderHintSum }
+                .thenBy { it.automationTier.rank }
         )
 
         return CompileResult(
             candidates = sorted,
-            rejectedReasons = rejected.distinct().take(12),
+            rejectedReasons = rejected.distinct().take(16),
             blockedByDrmWall = drmBlocked && sorted.isEmpty(),
             elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
         )
+    }
+
+    /**
+     * Silent build-time micro-kernels (`W0..W3`): validate measured host/wire facts
+     * without sending intrusive TV pairing dialogs or stealing the screen.
+     * Returns `null` on pass, or an explicit elimination reason string on rejection.
+     */
+    internal fun runSilentBuildKernel(recipe: CastRecipe, vec: SinkVector): String? {
+        return when (recipe.probeKernel) {
+            CastProbeKernelId.NONE -> null
+            CastProbeKernelId.W0_LINK_REACH -> when {
+                vec.proxyIntercepted -> "VPN/Proxy intercepting local LAN route"
+                vec.targetHost.isBlank() -> "Empty target IP"
+                else -> null
+            }
+            CastProbeKernelId.W1_PROTOCOL_FEATURE -> when (recipe.id) {
+                "CTRL_CAST_STREAMING_0F5096E8" ->
+                    if (!vec.hasCastStreaming0F5096E8) "0F5096E8 unavailable on :8009" else null
+                "CTRL_CAST_MEDIA_CC1AD845" ->
+                    if (!vec.hasCastMediaCC1AD845) "CC1AD845 unavailable on :8009" else null
+                "CTRL_CAST_WEB_RECEIVER" ->
+                    if (!vec.hasCastDashcastConfirmed) "DashCast 84912283 not available" else null
+                "CTRL_VIDAA_MQTT_BROWSER", "AUTH_VIDAA_OPEN_MQTT" ->
+                    if (!vec.hasVidaaOpenMqtt) "VIDAA :36669 blocked (${vec.vidaaMqttState})" else null
+                "CTRL_ROKU_ECP" ->
+                    if (vec.verifiedRokuChannelId.isBlank()) "No installed Roku media channel" else null
+                else -> null
+            }
+            CastProbeKernelId.W2_ENCODER_CAP -> {
+                if (!vec.hasHwAvcEncoder) return "No hardware H.264 encoder available"
+                val reqW = recipe.videoProfile?.width ?: recipe.params["width"]?.toIntOrNull() ?: 0
+                val reqH = recipe.videoProfile?.height ?: recipe.params["height"]?.toIntOrNull() ?: 0
+                if (reqW > 0 && reqH > 0 && (reqW > vec.encoderMaxWidth || reqH > vec.encoderMaxHeight)) {
+                    "Encoder cap ${vec.encoderMaxWidth}x${vec.encoderMaxHeight} < ${reqW}x${reqH}"
+                } else {
+                    null
+                }
+            }
+            CastProbeKernelId.W3_ENGINE_BIND -> {
+                if (recipe.packContainer == null) "Missing PackContainer binding" else null
+            }
+        }
+    }
+
+    internal fun classifyDeliveryTier(
+        latency: LatencyClass,
+        automation: AutomationTier,
+        isHardwareDecoded: Boolean
+    ): DeliveryTier = when (latency) {
+        LatencyClass.BLOCKED -> DeliveryTier.T5_BLOCKED
+        LatencyClass.REALTIME_MIRROR -> when {
+            automation == AutomationTier.MANUAL_ACTION -> DeliveryTier.T3_MANUAL_REALTIME
+            isHardwareDecoded -> DeliveryTier.T0_AUTO_HW_REALTIME
+            else -> DeliveryTier.T1_AUTO_SW_REALTIME
+        }
+        LatencyClass.LOW_LATENCY -> when {
+            automation == AutomationTier.MANUAL_ACTION -> DeliveryTier.T4_COMPAT_FLOOR
+            else -> DeliveryTier.T2_AUTO_LOW_LATENCY
+        }
+        LatencyClass.VIEWING_FLOOR -> DeliveryTier.T4_COMPAT_FLOOR
     }
 
     private fun computeScorecard(
@@ -210,28 +332,30 @@ object CastCubeCompiler {
         latency: LatencyClass,
         sightGatePassed: Boolean
     ): CapabilityScorecard {
-        var potential = 0
-        var actual = 0
+        val total = recipes.size.coerceAtLeast(1)
+        var verified = 0
         val entries = ArrayList<SubsystemScoreEntry>(recipes.size)
         for (r in recipes) {
-            val pts = r.weightPoints.coerceAtLeast(1)
-            val earned = (pts * r.realizationRatio.coerceIn(0.0, 1.0)).toInt()
-            potential += pts
-            actual += earned
+            val slotVerified = sightGatePassed || r.probeKernel != CastProbeKernelId.NONE
+            if (slotVerified) verified++
             entries += SubsystemScoreEntry(
                 slot = r.slot,
                 recipeId = r.id,
                 recipeTitle = r.title,
-                potentialPoints = pts,
-                actualPoints = earned,
-                status = if (sightGatePassed) "VERIFIED" else "COMPILED",
+                potentialPoints = 1,
+                actualPoints = if (slotVerified) 1 else 0,
+                status = when {
+                    sightGatePassed -> "VERIFIED"
+                    r.probeKernel != CastProbeKernelId.NONE -> "PROBED"
+                    else -> "COMPILED"
+                },
                 detail = r.description
             )
         }
-        val pct = if (potential > 0) ((actual * 100) / potential).coerceIn(0, 100) else 0
+        val pct = ((verified * 100) / total).coerceIn(0, 100)
         return CapabilityScorecard(
-            potentialTotal = potential,
-            actualTotal = actual,
+            potentialTotal = total,
+            actualTotal = verified,
             percentage = pct,
             sightGatePassed = sightGatePassed,
             latencyClass = latency,

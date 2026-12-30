@@ -80,6 +80,16 @@ object ProbeFlowDialogs {
         })
 
         fun buildReceiverRow(rx: LanReceiver, isRecentFallback: Boolean): LinearLayout {
+            val warnColor = when (rx.warningSeverity) {
+                com.entropic.cast.probe.WarningSeverity.BLOCKED -> DatumTokens.STOP
+                com.entropic.cast.probe.WarningSeverity.CAUTION -> DatumTokens.CAUTION
+                com.entropic.cast.probe.WarningSeverity.NONE -> DatumTokens.RULE
+            }
+            val borderColor = when {
+                rx.hasWarning -> warnColor
+                isRecentFallback -> DatumTokens.CAUTION
+                else -> DatumTokens.RULE
+            }
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -87,7 +97,7 @@ object ProbeFlowDialogs {
                 background = DatumDrawables.flatPlate(
                     context,
                     DatumTokens.GROUND,
-                    if (isRecentFallback) DatumTokens.CAUTION else DatumTokens.RULE,
+                    borderColor,
                     DatumTokens.RADIUS_WELL_DP
                 )
                 layoutParams = LinearLayout.LayoutParams(
@@ -103,14 +113,28 @@ object ProbeFlowDialogs {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            col.addView(TextView(context).apply {
+            val titleRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(TextView(context).apply {
                 text = if (isRecentFallback) "${rx.name} (Recent)" else rx.name
                 setTextColor(DatumTokens.INK)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 typeface = EntropicCastTheme.FONT_MEDIUM
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
+            if (rx.hasWarning) {
+                titleRow.addView(
+                    EntropicCastTheme.makeBadge(context, rx.warningBadge, warnColor, DatumTokens.WELL),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = context.dp(6)
+                    }
+                )
+            }
+            col.addView(titleRow)
             col.addView(TextView(context).apply {
                 val svcs = rx.services.joinToString(" · ").ifBlank { "LAN" }
                 text = "${rx.hostIp}  ·  $svcs"
@@ -121,10 +145,20 @@ object ProbeFlowDialogs {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
+            if (rx.hasWarning && rx.warningDetail.isNotBlank()) {
+                col.addView(TextView(context).apply {
+                    text = rx.warningDetail
+                    setTextColor(warnColor)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, context.dp(2), 0, 0)
+                })
+            }
             row.addView(col)
             row.addView(TextView(context).apply {
-                text = "Probe"
-                setTextColor(DatumTokens.SIGNAL)
+                text = if (rx.warningSeverity == com.entropic.cast.probe.WarningSeverity.BLOCKED) "Inspect" else "Probe"
+                setTextColor(if (rx.hasWarning) warnColor else DatumTokens.SIGNAL)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 typeface = EntropicCastTheme.FONT_MEDIUM
                 setPadding(context.dp(10), 0, 0, 0)
@@ -218,9 +252,15 @@ object ProbeFlowDialogs {
         onCastSealed: () -> Unit,
         onLater: () -> Unit
     ): LinearLayout {
+        val warnColor = when (ui.warningSeverity) {
+            com.entropic.cast.probe.WarningSeverity.BLOCKED -> DatumTokens.STOP
+            com.entropic.cast.probe.WarningSeverity.CAUTION -> DatumTokens.CAUTION
+            com.entropic.cast.probe.WarningSeverity.NONE -> DatumTokens.SIGNAL
+        }
+        val hasWarn = ui.warningBadge.isNotBlank()
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE, DatumTokens.SIGNAL, DatumTokens.RADIUS_WELL_DP)
+            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE, if (hasWarn) warnColor else DatumTokens.SIGNAL, DatumTokens.RADIUS_WELL_DP)
             setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
         }
 
@@ -230,11 +270,19 @@ object ProbeFlowDialogs {
         }
         headerRow.addView(TextView(context).apply {
             text = "Conduit Probe"
-            setTextColor(DatumTokens.SIGNAL)
+            setTextColor(if (hasWarn) warnColor else DatumTokens.SIGNAL)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = EntropicCastTheme.FONT_MEDIUM
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+        if (hasWarn) {
+            headerRow.addView(
+                EntropicCastTheme.makeBadge(context, ui.warningBadge, warnColor, DatumTokens.WELL),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = context.dp(6)
+                }
+            )
+        }
         headerRow.addView(TextView(context).apply {
             text = ui.targetHost
             setTextColor(DatumTokens.INK_SECONDARY)
@@ -253,13 +301,27 @@ object ProbeFlowDialogs {
             setPadding(0, context.dp(3), 0, context.dp(2))
         })
 
+        if (hasWarn && ui.warningDetail.isNotBlank()) {
+            card.addView(TextView(context).apply {
+                text = "${ui.warningBadge}: ${ui.warningDetail}"
+                setTextColor(warnColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6))
+                background = DatumDrawables.flatPlate(context, DatumTokens.WELL, warnColor, DatumTokens.RADIUS_WELL_DP)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = context.dp(4); bottomMargin = context.dp(6) }
+            })
+        }
+
         card.addView(TextView(context).apply {
             text = when {
                 ui.proxyIntercepted -> "VPN/proxy intercept detected on LAN traffic. Exclude EntropicCast from VPN, then probe again."
+                ui.blockedByDrmWall -> "Closed encryption/DRM detected. Tap 'Yes, solve' to inspect eliminated protocols or pick another display."
                 ui.hasSealedPrimary -> "Solve for Display Adapter? (Sealed primary available: ${ui.sealedSummary})"
-                else -> "Solve for Display Adapter? ConduitCube will rank the 3 strongest distinct adapters."
+                else -> "Solve for Display Adapter? ConduitCube will thread 8 orthogonal slots and rank the 3 strongest distinct adapters."
             }
-            setTextColor(if (ui.proxyIntercepted) DatumTokens.CAUTION else DatumTokens.INK_SECONDARY)
+            setTextColor(if (ui.proxyIntercepted || ui.blockedByDrmWall) warnColor else DatumTokens.INK_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(0, 0, 0, context.dp(10))
         })
@@ -284,7 +346,7 @@ object ProbeFlowDialogs {
     }
 
     /**
-     * Inline Top-3 Candidate Adapter Button Deck (plus optional self-heal banner or blocker card).
+     * Inline Top-3 Candidate Adapter Button Deck (plus optional warning sign, self-heal banner, or blocker card).
      */
     fun buildCandidateDeckCard(
         context: Context,
@@ -294,9 +356,15 @@ object ProbeFlowDialogs {
         onReProbe: () -> Unit,
         onOpenSettings: () -> Unit
     ): LinearLayout {
+        val warnColor = when (ui.warningSeverity) {
+            com.entropic.cast.probe.WarningSeverity.BLOCKED -> DatumTokens.STOP
+            com.entropic.cast.probe.WarningSeverity.CAUTION -> DatumTokens.CAUTION
+            com.entropic.cast.probe.WarningSeverity.NONE -> DatumTokens.RULE_ACTIVE
+        }
+        val hasWarn = ui.warningBadge.isNotBlank()
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE, DatumTokens.RULE_ACTIVE, DatumTokens.RADIUS_WELL_DP)
+            background = DatumDrawables.flatPlate(context, DatumTokens.PLATE, if (hasWarn) warnColor else DatumTokens.RULE_ACTIVE, DatumTokens.RADIUS_WELL_DP)
             setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
         }
 
@@ -308,7 +376,11 @@ object ProbeFlowDialogs {
             ).apply { bottomMargin = context.dp(6) }
         }
         headerRow.addView(TextView(context).apply {
-            val titlePrefix = if (ui.healPassCount > 0) "Repaired Display Adapters (Pass ${ui.healPassCount})" else "Display Adapter Candidates"
+            val titlePrefix = when {
+                ui.healPassCount > 0 -> "Repaired Display Adapters (Pass ${ui.healPassCount})"
+                ui.blueprintMatched -> "Display Adapters (Blueprint)"
+                else -> "Display Adapter Candidates"
+            }
             text = "$titlePrefix · ${ui.label}"
             setTextColor(if (ui.healPassCount > 0) DatumTokens.CAUTION else DatumTokens.INK)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -317,7 +389,14 @@ object ProbeFlowDialogs {
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        if (ui.stackArchetype.isNotBlank()) {
+        if (hasWarn) {
+            headerRow.addView(
+                EntropicCastTheme.makeBadge(context, ui.warningBadge, warnColor, DatumTokens.WELL),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = context.dp(6)
+                }
+            )
+        } else if (ui.stackArchetype.isNotBlank()) {
             headerRow.addView(TextView(context).apply {
                 text = ui.stackArchetype
                 setTextColor(DatumTokens.INK_MUTED)
@@ -327,6 +406,19 @@ object ProbeFlowDialogs {
             })
         }
         card.addView(headerRow)
+
+        if (hasWarn && ui.warningDetail.isNotBlank()) {
+            card.addView(TextView(context).apply {
+                text = "${ui.warningBadge} — ${ui.warningDetail}"
+                setTextColor(warnColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6))
+                background = DatumDrawables.flatPlate(context, DatumTokens.WELL, warnColor, DatumTokens.RADIUS_WELL_DP)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = context.dp(8) }
+            })
+        }
 
         if (ui.lastHealSummary.isNotBlank()) {
             card.addView(TextView(context).apply {
@@ -509,28 +601,34 @@ object ProbeFlowDialogs {
         })
 
         val hintText = when (launch.ir.talk.protocol) {
+            com.entropic.cast.conduit.TalkProtocol.GOOGLE_CAST_STREAMING ->
+                "Negotiating stock OpenScreen Cast Streaming (0F5096E8) -> hardware H.264 AES-CTR RTP (~120ms)..."
             com.entropic.cast.conduit.TalkProtocol.TIZEN_BROWSER_MSE -> when {
                 launch.ir.talk.tizenAuthToken.isBlank() ->
                     "First time: press 'Allow' on your Samsung TV remote to open Browser Mirror."
                 launch.ir.pack.container == com.entropic.cast.conduit.PackContainer.DIRECT_FRAME_WS ->
                     "Opening Samsung TV Browser for ~60-120 ms EntropicDirect HD mirroring (WebP + crisp settle)..."
+                launch.ir.pack.container == com.entropic.cast.conduit.PackContainer.MJPEG_LIVE ->
+                    "Opening Samsung TV Browser in zero-JS MJPEG compatibility mode..."
                 else ->
                     "Opening Samsung TV Browser for hardened MSE mirroring..."
             }
             com.entropic.cast.conduit.TalkProtocol.GOOGLE_CAST_V2 -> when (launch.ir.pack.container) {
                 com.entropic.cast.conduit.PackContainer.DIRECT_FRAME_WS ->
                     "Launching Cast Web Receiver (${launch.ir.talk.castAppId}) -> EntropicDirect HD zero-lag canvas..."
+                com.entropic.cast.conduit.PackContainer.FMP4_HTTP_LIVE ->
+                    "Launching Google Default Media Receiver (CC1AD845) -> CORS live fMP4 (/live.mp4)..."
                 else ->
-                    "Launching Google Default Media Receiver (CC1AD845) over TLS :8009 (CORS live stream)..."
+                    "Launching Google Default Media Receiver (CC1AD845) over TLS :8009 (CORS live HLS)..."
             }
             com.entropic.cast.conduit.TalkProtocol.LG_WEBOS_SSAP ->
                 if (launch.ir.talk.webOsClientKey.isBlank()) {
-                    "First time: press 'Accept' on your LG TV prompt to launch webOS EntropicDirect HD..."
+                    "First time: press 'Accept' on your LG TV prompt to launch webOS Browser Mirror..."
                 } else {
-                    "Launching LG webOS Browser -> EntropicDirect HD zero-lag canvas..."
+                    "Launching LG webOS Browser -> ${launch.ir.pack.container.name}..."
                 }
             com.entropic.cast.conduit.TalkProtocol.HISENSE_VIDAA_MQTT ->
-                "Sending Hisense VIDAA MQTT launchapp -> EntropicDirect HD zero-lag canvas..."
+                "Sending Hisense VIDAA MQTT launchapp -> ${launch.ir.pack.container.name}..."
             com.entropic.cast.conduit.TalkProtocol.ROKU_ECP ->
                 "Launching Roku ECP channel ${launch.ir.talk.rokuChannelId} -> Live HLS stream..."
             com.entropic.cast.conduit.TalkProtocol.AIRPLAY_DYNAMIC ->
@@ -541,6 +639,8 @@ object ProbeFlowDialogs {
                 } else null
             com.entropic.cast.conduit.TalkProtocol.UNIVERSAL_BROWSER_QR ->
                 "Open the URL or scan the QR below in ANY TV, Fire Stick Silk, or PC browser:"
+            com.entropic.cast.conduit.TalkProtocol.MIRACAST_OS_HANDOFF ->
+                "Select your TV in Android's Wireless Display (Miracast) picker."
             else -> null
         }
 

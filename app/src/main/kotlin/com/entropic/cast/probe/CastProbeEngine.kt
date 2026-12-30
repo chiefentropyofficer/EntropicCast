@@ -159,9 +159,11 @@ class CastProbeEngine(
                     var port7100DirectXmlOk = false
                     var proxyIntercepted = false
                     var hostUnreachable = false
-                    var dlnaSinkMimes = emptyList<String>()
+                    var dlnaProtoInfo = UpnpProtocolInfoResult()
                     var tizenInfo = TizenInfo()
                     var castFriendlyName = ""
+                    var castAvailableApps = emptyMap<String, Boolean>()
+                    var vidaaMqttState = VidaaMqttState.UNKNOWN
                     var rokuModel = ""
                     var rokuMediaChannels = emptyList<String>()
                     var androidTvCertCn = ""
@@ -229,8 +231,6 @@ class CastProbeEngine(
                                     "All ${probedHttp.size} HTTP-probed open ports failed on GET (reset=$resetCount, timeout=${deadCount - resetCount}) — local VPN/firewall proxy is intercepting LAN probes"
                                 )
                             } else {
-                                // Auto-detect dynamic AirTunes/AirPlay ports (e.g. Kindlink :40955/:52677) from
-                                // Server headers even when raw multicast mDNS missed the SRV packet.
                                 val bannerAirPlayPort = portResults.entries.firstOrNull { (port, res) ->
                                     port != 7100 &&
                                         res.verdict != PortVerdict.CLOSED_OR_REFUSED &&
@@ -257,13 +257,19 @@ class CastProbeEngine(
                                     port7100DirectXmlOk = xml7100.summary.contains("200 OK", ignoreCase = true)
                                 }
                                 if (upnpMeta.connectionManagerControlUrl.isNotBlank() && probeGen.get() == myGen) {
-                                    dlnaSinkMimes = StackProbeEnrichers.probeUpnpGetProtocolInfo(upnpMeta.connectionManagerControlUrl, onLog)
+                                    dlnaProtoInfo = StackProbeEnrichers.probeUpnpGetProtocolInfoFull(upnpMeta.connectionManagerControlUrl, onLog)
                                 }
                                 if (8001 in openPorts && portResults[8001]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
                                     tizenInfo = StackProbeEnrichers.probeSamsungTizen(host, onLog)
                                 }
                                 if (8008 in openPorts && portResults[8008]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
                                     castFriendlyName = StackProbeEnrichers.probeCastEurekaName(host, onLog)
+                                }
+                                if (8009 in openPorts && probeGen.get() == myGen) {
+                                    castAvailableApps = WireMicroKernels.probeCastAppAvailability(host, onLog = onLog)
+                                }
+                                if (36669 in openPorts && probeGen.get() == myGen) {
+                                    vidaaMqttState = WireMicroKernels.probeVidaaMqttConnack(host, onLog = onLog)
                                 }
                                 if (8060 in openPorts && portResults[8060]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
                                     rokuModel = StackProbeEnrichers.probeRokuEcp(host, onLog)
@@ -320,7 +326,8 @@ class CastProbeEngine(
                         avTransportControlUrl = upnpMeta.avTransportControlUrl,
                         avTransportEventSubUrl = upnpMeta.avTransportEventSubUrl,
                         connectionManagerControlUrl = upnpMeta.connectionManagerControlUrl,
-                        dlnaSinkMimes = dlnaSinkMimes,
+                        dlnaSinkSchemes = dlnaProtoInfo.schemes,
+                        dlnaSinkMimes = dlnaProtoInfo.mimes,
                         dialApplicationUrl = dialAppUrl,
                         airPlayPort = airPlayFacts.port.takeIf { it > 0 } ?: discoveredAirPlayPort,
                         airPlayServerHeader = airPlayFacts.serverHeader,
@@ -333,11 +340,13 @@ class CastProbeEngine(
                         airPlayRtspResponded = airPlayFacts.rtspResponded,
                         port7100DirectXmlOk = port7100DirectXmlOk,
                         castTls8009Open = 8009 in verifiedOpenPorts,
+                        castAvailableApps = castAvailableApps,
                         tizenOs = tizenInfo.os,
                         tizenModel = tizenInfo.modelName.ifBlank { tizenInfo.model },
                         tizenTokenAuth = tizenInfo.tokenAuthSupport,
                         webOsDetected = webOsDetected,
                         vidaaDetected = vidaaDetected,
+                        vidaaMqttState = vidaaMqttState.wireName,
                         rokuModel = rokuModel,
                         rokuMediaChannels = rokuMediaChannels,
                         androidTvCertCn = androidTvCertCn,

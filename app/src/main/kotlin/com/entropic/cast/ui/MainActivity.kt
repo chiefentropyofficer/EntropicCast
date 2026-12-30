@@ -197,7 +197,8 @@ class MainActivity : Activity() {
             onVectorUpdate = { v -> postUi { updateVectorUi(v) } },
             onSinkSnapshot = { snap ->
                 val link = wifiManager.inspectActiveWifiLink()
-                // Remember genuine receivers (never a plain HTTP-only WLAN router gateway)
+                val ui = conduit.onProbeSnapshot(snap, link)
+                // Remember genuine receivers (never a plain HTTP-only WLAN router gateway), including any encryption/DRM warning sign
                 val isGenuineReceiver = snap.avTransportControlUrl.isNotBlank() ||
                     snap.airPlayPort > 0 ||
                     snap.tizenOs.isNotBlank() ||
@@ -219,13 +220,15 @@ class MainActivity : Activity() {
                     }
                     knownDisplays.rememberHost(
                         hostIp = snap.targetHost,
-                        name = snap.upnpFriendlyName.ifBlank { snap.tizenModel }.ifBlank { snap.targetHost },
+                        name = snap.upnpFriendlyName.ifBlank { snap.tizenModel }.ifBlank { snap.rokuModel }.ifBlank { snap.targetHost },
                         services = svcs,
                         airPlayPort = snap.airPlayPort,
+                        warningSeverity = ui.warningSeverity,
+                        warningBadge = ui.warningBadge,
+                        warningDetail = ui.warningDetail,
                         excludeGatewayIp = if (link.hasInternet) link.gatewayIp else ""
                     )
                 }
-                val ui = conduit.onProbeSnapshot(snap, link)
                 postUi {
                     probingNow = false
                     lastConduitUi = ui
@@ -903,8 +906,14 @@ class MainActivity : Activity() {
      */
     private fun requestLaunchAction(action: PendingCaptureAction) {
         wifiManager.bindToActiveWifiForLan()
-        val needsLiveScreen = when (action) {
-            is PendingCaptureAction.ManualAirPlay -> true
+        val isOsMiracast = when (action) {
+            is PendingCaptureAction.Deck ->
+                lastConduitUi.deck.getOrNull(action.index)?.ir?.talk?.protocol == com.entropic.cast.conduit.TalkProtocol.MIRACAST_OS_HANDOFF
+            else -> false
+        }
+        val needsLiveScreen = when {
+            isOsMiracast -> false
+            action is PendingCaptureAction.ManualAirPlay -> true
             else -> conduit.getCaptureSource() == CaptureSource.LIVE_SCREEN
         }
         if (needsLiveScreen && !captureHub.isActive()) {
@@ -996,6 +1005,17 @@ class MainActivity : Activity() {
                     if (activeLaunch?.ir?.irHash == launch.ir.irHash) {
                         activeBrowserQrUrl = url
                         refreshHomeStage()
+                    }
+                }
+            },
+            onOpenMiracastSettings = {
+                postUi {
+                    val opened = runCatching {
+                        startActivity(Intent(Settings.ACTION_CAST_SETTINGS))
+                        true
+                    }.getOrDefault(false)
+                    if (!opened) {
+                        runCatching { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
                     }
                 }
             },

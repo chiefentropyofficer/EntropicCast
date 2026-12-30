@@ -42,6 +42,16 @@ class GoogleCastClient(
         val transportId: String = ""
     )
 
+    data class StreamingAnswerOutcome(
+        val ok: Boolean,
+        val detail: String,
+        val udpPort: Int = 0,
+        val receiverSsrc: Int = 0,
+        val sendIndexes: List<Int> = emptyList(),
+        val sessionId: String = "",
+        val transportId: String = ""
+    )
+
     private data class RunningApp(
         val appId: String,
         val sessionId: String,
@@ -69,6 +79,9 @@ class GoogleCastClient(
 
     private val mediaLatch = AtomicReference<CountDownLatch?>(null)
     private val mediaOutcomeRef = AtomicReference<Pair<Boolean, String>?>(null)
+
+    private val answerLatch = AtomicReference<CountDownLatch?>(null)
+    private val answerRef = AtomicReference<CastStreamingAnswer?>(null)
 
     fun isConnected(): Boolean = alive.get() && sslSocket?.isClosed == false
 
@@ -166,6 +179,74 @@ class GoogleCastClient(
         }
     }
 
+    /**
+     * Opens TLS `:8009`, performs Cast DeviceAuth challenge, launches stock Chrome Mirroring
+     * (`0F5096E8`), sends OpenScreen `OFFER` on `urn:x-cast:com.google.cast.webrtc`, and waits
+     * for `ANSWER` containing the receiver's `udpPort` for encrypted H.264 Cast RTP streaming.
+     */
+    fun launchCastStreamingMirror(
+        host: String,
+        offerJson: String,
+        port: Int = CastV2Protocol.PORT,
+        isStillValid: () -> Boolean = { true }
+    ): StreamingAnswerOutcome {
+        val connId = SessionTimeline.nextConnId()
+        activeConnId = connId
+        val appId = CastV2Protocol.APP_CHROME_MIRRORING
+        val app = connectAndLaunchApp(host, port, appId, connId, isStillValid, sendDeviceAuth = true)
+            ?: return StreamingAnswerOutcome(false, launchErrorRef.get() ?: "Cast Streaming launch failed for $appId")
+        if (!isStillValid()) {
+            disconnect(stopApp = true)
+            return StreamingAnswerOutcome(false, "Cast Streaming cancelled")
+        }
+        return try {
+            sendJson(CastV2Protocol.NS_CONNECTION, app.transportId, CastV2Protocol.connectJson(), connId)
+            runCatching { Thread.sleep(250L) }
+            if (!isStillValid() || !isConnected()) {
+                return StreamingAnswerOutcome(false, "Cast Streaming disconnected before OFFER")
+            }
+            val aLatch = CountDownLatch(1)
+            answerRef.set(null)
+            answerLatch.set(aLatch)
+            sendJson(CastV2Protocol.NS_WEBRTC, app.transportId, offerJson, connId)
+            SessionTimeline.tx("CASTV2_OFFER", "app=$appId transport=${app.transportId}", connId)
+            log(ProbeLevel.STEP, "CAST_RTP", "Sent OpenScreen OFFER to $host ($appId), awaiting ANSWER...")
+            aLatch.await(8_500L, TimeUnit.MILLISECONDS)
+            answerLatch.set(null)
+            val ans = answerRef.get()
+            if (ans == null) {
+                val msg = "Timed out waiting for Cast Streaming 0F5096E8 ANSWER on $host"
+                SessionTimeline.err("CASTV2_ANSWER", msg, connId = connId)
+                log(ProbeLevel.FAIL, "CAST_RTP", msg)
+                disconnect(stopApp = true)
+                return StreamingAnswerOutcome(false, msg)
+            }
+            if (!ans.ok || ans.udpPort !in 1..65535) {
+                val msg = "Cast Streaming 0F5096E8 rejected OFFER: ${ans.errorDetail}"
+                SessionTimeline.err("CASTV2_ANSWER", msg, connId = connId)
+                log(ProbeLevel.FAIL, "CAST_RTP", msg)
+                disconnect(stopApp = true)
+                return StreamingAnswerOutcome(false, msg)
+            }
+            val rxSsrc = ans.receiverSsrcs.firstOrNull() ?: 0
+            SessionTimeline.rx("CASTV2_ANSWER", "OK udpPort=${ans.udpPort} rxSsrc=$rxSsrc indexes=${ans.sendIndexes}", connId)
+            log(ProbeLevel.OK, "CAST_RTP", "0F5096E8 ANSWER OK: udpPort=${ans.udpPort} (rxSsrc=$rxSsrc)")
+            StreamingAnswerOutcome(
+                ok = true,
+                detail = "Cast Streaming 0F5096E8 ANSWER udpPort=${ans.udpPort}",
+                udpPort = ans.udpPort,
+                receiverSsrc = rxSsrc,
+                sendIndexes = ans.sendIndexes,
+                sessionId = app.sessionId,
+                transportId = app.transportId
+            )
+        } catch (t: Throwable) {
+            SessionTimeline.err("CASTV2_OFFER", "Cast Streaming OFFER/ANSWER error", t, connId)
+            disconnect(stopApp = false)
+            StreamingAnswerOutcome(false, "Cast Streaming error: ${t.message}")
+        }
+    }
+
     /** Sends Cast v2 `STOP` (if [stopApp] is true) and closes the TLS control channel cleanly. */
     fun disconnect(stopApp: Boolean = true) {
         val wasAlive = alive.getAndSet(false)
@@ -193,6 +274,7 @@ class GoogleCastClient(
         activeTransportId = ""
         launchLatch.getAndSet(null)?.countDown()
         mediaLatch.getAndSet(null)?.countDown()
+        answerLatch.getAndSet(null)?.countDown()
         runCatching { heartbeatThread?.interrupt() }
         runCatching { sslSocket?.close() }
         sslSocket = null
@@ -206,7 +288,8 @@ class GoogleCastClient(
         port: Int,
         appId: String,
         connId: Int,
-        isStillValid: () -> Boolean
+        isStillValid: () -> Boolean,
+        sendDeviceAuth: Boolean = false
     ): RunningApp? {
         disconnect(stopApp = false)
         launchErrorRef.set(null)
@@ -227,6 +310,14 @@ class GoogleCastClient(
             log(ProbeLevel.OK, "CAST_V2", "Connected to Cast v2 TLS $host:$port")
 
             startReaderAndHeartbeat(tls, connId)
+
+            if (sendDeviceAuth) {
+                val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                val authPayload = CastV2Protocol.buildDeviceAuthChallengePayload(nonce)
+                sendBinary(CastV2Protocol.NS_AUTH, CastV2Protocol.RECEIVER_DEFAULT_ID, authPayload, connId)
+                runCatching { Thread.sleep(150L) }
+                if (!isStillValid()) return null
+            }
 
             // Virtual connect to receiver-0 platform
             sendJson(CastV2Protocol.NS_CONNECTION, CastV2Protocol.RECEIVER_DEFAULT_ID, CastV2Protocol.connectJson(), connId)
@@ -291,6 +382,7 @@ class GoogleCastClient(
                 alive.set(false)
                 launchLatch.get()?.countDown()
                 mediaLatch.get()?.countDown()
+                answerLatch.get()?.countDown()
             }
         }, "castv2-rx-c$connId").apply { isDaemon = true; start() }
 
@@ -316,6 +408,10 @@ class GoogleCastClient(
     }
 
     private fun handleIncoming(msg: CastV2Protocol.CastMessage, connId: Int) {
+        if (msg.namespace == CastV2Protocol.NS_AUTH) {
+            SessionTimeline.rx("CASTV2_AUTH", "DeviceAuth reply bytes=${msg.payloadBinary?.size ?: 0}", connId)
+            return
+        }
         val text = msg.payloadUtf8 ?: return
         if (msg.namespace == CastV2Protocol.NS_HEARTBEAT) {
             if (text.contains("\"PING\"")) {
@@ -326,6 +422,11 @@ class GoogleCastClient(
             return
         }
         SessionTimeline.rx("CASTV2_RX", "ns=${msg.namespace} src=${msg.sourceId} body=${text.take(360)}", connId)
+        if (msg.namespace == CastV2Protocol.NS_WEBRTC && text.contains("\"ANSWER\"")) {
+            answerRef.set(CastStreamingSignaling.parseAnswerJson(text))
+            answerLatch.get()?.countDown()
+            return
+        }
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
         val type = obj.optString("type", "")
         when (type) {
@@ -374,6 +475,10 @@ class GoogleCastClient(
                 mediaOutcomeRef.set(false to "Cast media $type ($reason)")
                 mediaLatch.get()?.countDown()
             }
+            "ANSWER" -> {
+                answerRef.set(CastStreamingSignaling.parseAnswerJson(text))
+                answerLatch.get()?.countDown()
+            }
         }
     }
 
@@ -395,6 +500,26 @@ class GoogleCastClient(
         if (!quiet) {
             SessionTimeline.tx("CASTV2_TX", "ns=$namespace dst=$destinationId body=${json.take(260)}", connId)
         }
+        synchronized(writeLock) {
+            CastV2Protocol.writeFramed(out, msg)
+        }
+    }
+
+    private fun sendBinary(
+        namespace: String,
+        destinationId: String,
+        payload: ByteArray,
+        connId: Int
+    ) {
+        val out = outStream ?: throw IllegalStateException("Cast v2 not connected")
+        val msg = CastV2Protocol.CastMessage(
+            sourceId = senderId,
+            destinationId = destinationId,
+            namespace = namespace,
+            payloadType = CastV2Protocol.PAYLOAD_BINARY,
+            payloadBinary = payload
+        )
+        SessionTimeline.tx("CASTV2_BIN", "ns=$namespace dst=$destinationId bytes=${payload.size}", connId)
         synchronized(writeLock) {
             CastV2Protocol.writeFramed(out, msg)
         }

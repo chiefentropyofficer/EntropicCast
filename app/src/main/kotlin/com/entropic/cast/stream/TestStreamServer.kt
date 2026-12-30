@@ -103,6 +103,10 @@ class TestStreamServer(
 
     fun isRunning(): Boolean = running.get() || rtspServer.isRunning()
 
+    fun drawTestPattern(canvas: Canvas, width: Int, height: Int, seq: Long, paint: Paint) {
+        hls.drawLiveTestPattern(canvas, width, height, seq, paint)
+    }
+
     fun startServer(port: Int = 8088): String {
         val myGen: Long
         val myLatch: CountDownLatch
@@ -470,6 +474,40 @@ class TestStreamServer(
                                 if (activeTsSocket === sock) activeTsSocket = null
                                 tsEncoderBusy.set(false)
                                 tsHandoffCond.signalAll()
+                            }
+                        }
+                    }
+                    path == "/live.mp4" -> {
+                        if (!isHead && !acquireTsEncoderSlot(sock, "$remote:$srcPort", path, connId)) {
+                            out.write("HTTP/1.1 503 Service Unavailable\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                            return
+                        }
+                        if (!isHead) {
+                            activeTsSocket = sock
+                            activeClientSockets.add(sock)
+                        }
+                        try {
+                            LiveFmp4HttpRunner.serve(
+                                sock = sock,
+                                out = out,
+                                isHeadOnly = isHead,
+                                remote = "$remote:$srcPort",
+                                connId = connId,
+                                isServerRunning = { running.get() },
+                                drawPattern = { c, w, h, seq, p -> hls.drawLiveTestPattern(c, w, h, seq, p) },
+                                onLog = onLog,
+                                videoPlan = ir?.video,
+                                captureHub = capHub
+                            )
+                        } finally {
+                            if (!isHead) {
+                                activeClientSockets.remove(sock)
+                                tsHandoffLock.withLock {
+                                    if (activeTsSocket === sock) activeTsSocket = null
+                                    tsEncoderBusy.set(false)
+                                    tsHandoffCond.signalAll()
+                                }
                             }
                         }
                     }

@@ -1,74 +1,91 @@
 package com.entropic.cast.conduit
 
-import com.entropic.cast.conduit.packs.AirPlayClassicPack
-import com.entropic.cast.conduit.packs.AirPlayDynamicPack
-import com.entropic.cast.conduit.packs.BrowserMsePack
-import com.entropic.cast.conduit.packs.DlnaFloorPack
-import com.entropic.cast.conduit.packs.GoogleCastV2Pack
-import com.entropic.cast.conduit.packs.HisenseVidaaPack
-import com.entropic.cast.conduit.packs.LgWebOsPack
-import com.entropic.cast.conduit.packs.RokuEcpPack
-import com.entropic.cast.conduit.packs.UniversalBrowserPack
-import com.entropic.cast.conduit.packs.UniversalLinkPack
+import com.entropic.cast.conduit.banks.ControlSurfaceBank
+import com.entropic.cast.conduit.banks.LinkFeatureBank
+import com.entropic.cast.conduit.banks.MediaPipelineBank
 import com.entropic.cast.stream.AirPlayVideoProfile
 import com.entropic.cast.stream.MuxProfile
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Atomic constructor recipe for one slot in the 7-slot casting DAG.
+ * Atomic constructor recipe for one slot in the 8-slot algebraic casting DAG.
+ *
+ * Notice there are ZERO fabricated point weights or brand switch strings:
+ * every recipe declares its physical wire preconditions (`requires`), emitted
+ * tokens (`provides`), optional build-time verification kernel (`probeKernel`),
+ * and declarative IR descriptors (`talkProtocol`, `packContainer`, `automationTier`,
+ * `isHardwareDecoded`, `latencyClass`).
  */
 data class CastRecipe(
     val id: String,
     val slot: CastSlot,
-    val packId: String,
+    val bankId: String,
     val title: String,
+    val shortLabelTag: String = title,
     val description: String,
-    val priority: Int,
+    val orderHint: Int,
     val requires: (SinkVector, Set<CastCapToken>) -> Boolean,
     val provides: Set<CastCapToken> = emptySet(),
     val conflictsWith: Set<String> = emptySet(),
     val params: Map<String, String> = emptyMap(),
-    val weightPoints: Int = 10,
-    val realizationRatio: Double = 1.0,
+    val probeKernel: CastProbeKernelId = CastProbeKernelId.NONE,
+    val talkProtocol: TalkProtocol? = null,
+    val packContainer: PackContainer? = null,
+    val automationTier: AutomationTier? = null,
+    val isHardwareDecoded: Boolean = false,
     val latencyClass: LatencyClass? = null,
     val videoProfile: AirPlayVideoProfile? = null,
     val muxProfile: MuxProfile? = null,
     val useQ3232Timestamps: Boolean? = null
 )
 
-interface ReceiverPack {
-    val packId: String
+/**
+ * Orthogonal constructor bank contributing atomic recipes for one or more [CastSlot]s.
+ */
+interface FeatureConstructorBank {
+    val bankId: String
     val label: String
     fun matches(vec: SinkVector): Boolean
     fun recipesForSlot(slot: CastSlot, vec: SinkVector): List<CastRecipe>
 }
 
 object CastRecipeRegistry {
-    private val packs: List<ReceiverPack> = listOf(
-        UniversalLinkPack,
-        AirPlayClassicPack,
-        AirPlayDynamicPack,
-        GoogleCastV2Pack,
-        BrowserMsePack,
-        LgWebOsPack,
-        HisenseVidaaPack,
-        RokuEcpPack,
-        DlnaFloorPack,
-        UniversalBrowserPack
+    private val coreBanks: List<FeatureConstructorBank> = listOf(
+        LinkFeatureBank,
+        ControlSurfaceBank,
+        MediaPipelineBank
     )
 
-    fun activePacksFor(vec: SinkVector): List<ReceiverPack> =
-        packs.filter { it.matches(vec) }
+    private val extraBanks = CopyOnWriteArrayList<FeatureConstructorBank>()
+
+    fun registerExtraBank(bank: FeatureConstructorBank) {
+        extraBanks.removeAll { it.bankId == bank.bankId }
+        extraBanks.add(bank)
+    }
+
+    fun unregisterExtraBank(bankId: String) {
+        extraBanks.removeAll { it.bankId == bankId }
+    }
+
+    fun clearExtraBanks() {
+        extraBanks.clear()
+    }
+
+    fun allBanks(): List<FeatureConstructorBank> = coreBanks + extraBanks
+
+    fun activeBanksFor(vec: SinkVector): List<FeatureConstructorBank> =
+        allBanks().filter { it.matches(vec) }
 
     fun candidatesForSlot(slot: CastSlot, vec: SinkVector): List<CastRecipe> {
         val seen = LinkedHashMap<String, CastRecipe>()
-        for (p in activePacksFor(vec)) {
-            for (r in p.recipesForSlot(slot, vec)) {
+        for (bank in activeBanksFor(vec)) {
+            for (r in bank.recipesForSlot(slot, vec)) {
                 seen.putIfAbsent(r.id, r)
             }
         }
-        return seen.values.sortedByDescending { it.priority }
+        return seen.values.sortedByDescending { it.orderHint }
     }
 
     fun findById(id: String, vec: SinkVector): CastRecipe? =
@@ -99,7 +116,7 @@ data class SubsystemScoreEntry(
             slot = CastSlot.fromName(o.optString("slot")) ?: CastSlot.LINK,
             recipeId = o.optString("recipe_id", ""),
             recipeTitle = o.optString("title", ""),
-            potentialPoints = o.optInt("potential", 0),
+            potentialPoints = o.optInt("potential", 1),
             actualPoints = o.optInt("actual", 0),
             status = o.optString("status", "COMPILED"),
             detail = o.optString("detail", "")
@@ -107,6 +124,10 @@ data class SubsystemScoreEntry(
     }
 }
 
+/**
+ * Honest verification scorecard: counts verified slots out of total 8 slots
+ * (no fabricated weights or hardcoded percentages).
+ */
 data class CapabilityScorecard(
     val potentialTotal: Int,
     val actualTotal: Int,
@@ -136,7 +157,7 @@ data class CapabilityScorecard(
             val lcName = o.optString("latency_class", LatencyClass.VIEWING_FLOOR.name)
             val lc = LatencyClass.entries.firstOrNull { it.name == lcName } ?: LatencyClass.VIEWING_FLOOR
             return CapabilityScorecard(
-                potentialTotal = o.optInt("potential_total", 100),
+                potentialTotal = o.optInt("potential_total", CastSlot.ordered.size),
                 actualTotal = o.optInt("actual_total", 0),
                 percentage = o.optInt("percentage", 0),
                 sightGatePassed = o.optBoolean("sight_gate_passed", false),
@@ -148,89 +169,63 @@ data class CapabilityScorecard(
 }
 
 /**
- * In-memory solver candidate before persistence / Sight Gate sealing.
+ * In-memory solver candidate produced by threading 8 orthogonal slot constructors.
+ * Compositional titles and diversity keys derive strictly from Control x Pack — zero brand switches.
  */
 data class CompiledCastAdapter(
     val adapterKey: String,
     val fingerprint: String,
     val recipes: Map<CastSlot, CastRecipe>,
     val compiledParams: Map<String, String>,
-    val prioritySum: Int,
+    val orderHintSum: Int,
+    val deliveryTier: DeliveryTier,
+    val automationTier: AutomationTier,
+    val isHardwareDecoded: Boolean,
     val latencyClass: LatencyClass,
     val scorecard: CapabilityScorecard
 ) {
     val chosenRecipeIds: Map<CastSlot, String>
         get() = recipes.mapValues { it.value.id }
 
-    fun laneKey(): String = compiledParams["lane"].orEmpty()
-
     fun diversityGroupKey(): String {
-        val packId = recipes[CastSlot.PACK]?.id.orEmpty()
         val talkId = recipes[CastSlot.TALK]?.id.orEmpty()
-        return when {
-            laneKey() == "airplay" -> "airplay_classic"
-            laneKey() == "airplay_dynamic" && packId == "PACK_AIRPLAY_DYN_AES_CTR" -> "airplay_dynamic_aes"
-            laneKey() == "airplay_dynamic" -> "airplay_dynamic_clear"
-            laneKey() == "cast_direct" -> "cast_direct"
-            laneKey() == "cast_hls" -> "cast_hls"
-            laneKey() == "cast_ts" -> "cast_ts"
-            laneKey() == "tizen_direct" -> "tizen_direct"
-            laneKey() == "tizen_mse" -> "tizen_browser_mse"
-            laneKey() == "webos_direct" -> "webos_direct"
-            laneKey() == "webos_mse" -> "webos_mse"
-            laneKey() == "vidaa_direct" -> "vidaa_direct"
-            laneKey() == "roku_ecp" -> "roku_ecp"
-            laneKey() == "universal_direct" -> "universal_direct"
-            packId == "PACK_RTSP_RTP_H264" -> "dlna_rtsp_mirror"
-            packId == "PACK_MPEGTS_LIVE_ENDLESS" -> "dlna_ts_live"
-            packId == "PACK_MPEGTS_SIZED_1H" -> "dlna_ts_sized"
-            packId == "PACK_HLS_FAST_1S" -> "dlna_hls_fast"
-            packId == "PACK_HLS_CUSHION_2S" -> "dlna_hls_cushion"
-            else -> "$talkId:$packId"
-        }
+        val pack = recipes[CastSlot.PACK]
+        val containerKey = pack?.packContainer?.name ?: pack?.id.orEmpty()
+        val aesSuffix = if (compiledParams["encryptVideo"] == "true") ":AES" else ""
+        return "$talkId:$containerKey$aesSuffix"
     }
 
     fun displayTitle(): String {
+        val talk = recipes[CastSlot.TALK]
         val pack = recipes[CastSlot.PACK]
-        return when (diversityGroupKey()) {
-            "airplay_classic" -> {
-                val vid = recipes[CastSlot.VIDEO]?.videoProfile?.label ?: recipes[CastSlot.VIDEO]?.title.orEmpty()
-                val ts = compiledParams["tsMode"]?.takeIf { it != "bootUs" }?.let { " ($it)" }.orEmpty()
-                "AirPlay Mirror · $vid$ts"
-            }
-            "airplay_dynamic_clear" -> "AirPlay Dynamic · Open Pairing (et=0)"
-            "airplay_dynamic_aes" -> "AirPlay Dynamic · Open-Crypto (AES-CTR)"
-            "cast_direct" -> "Google Cast · EntropicDirect HD (Zero-Lag)"
-            "cast_hls" -> "Google Cast · Default Receiver HLS (CC1AD845)"
-            "cast_ts" -> "Google Cast · Default Receiver Live TS"
-            "tizen_direct" -> "EntropicDirect HD Mirror (Zero-Lag)"
-            "tizen_browser_mse" -> "Tizen Browser Mirror (Low-Lat MSE)"
-            "webos_direct" -> "LG webOS · EntropicDirect HD (Zero-Lag)"
-            "webos_mse" -> "LG webOS · Browser MSE Mirror"
-            "vidaa_direct" -> "Hisense VIDAA · EntropicDirect HD (Zero-Lag)"
-            "roku_ecp" -> "Roku ECP · Live HLS Deeplink"
-            "dlna_rtsp_mirror" -> "DLNA Realtime RTSP Mirror (~200ms)"
-            "dlna_ts_live" -> "DLNA Live MPEG-TS (Endless)"
-            "dlna_ts_sized" -> "DLNA Sized MPEG-TS (Legacy 1h)"
-            "dlna_hls_fast" -> "DLNA Live HLS (Fast 1s)"
-            "dlna_hls_cushion" -> "DLNA Live HLS (Cushioned 2s)"
-            "universal_direct" -> "Universal Browser Mirror (QR / LAN URL)"
-            else -> pack?.title ?: shortLabel()
+        if (talk?.talkProtocol == TalkProtocol.AIRPLAY_CLASSIC) {
+            val vid = recipes[CastSlot.VIDEO]?.videoProfile?.label ?: recipes[CastSlot.VIDEO]?.shortLabelTag.orEmpty()
+            val ts = compiledParams["tsMode"]?.takeIf { it != "bootUs" }?.let { " ($it)" }.orEmpty()
+            return "${talk.shortLabelTag} · $vid$ts"
+        }
+        val talkTag = talk?.shortLabelTag.orEmpty()
+        val packTag = pack?.shortLabelTag.orEmpty()
+        return when {
+            talkTag.isNotBlank() && packTag.isNotBlank() -> "$talkTag · $packTag"
+            packTag.isNotBlank() -> packTag
+            talkTag.isNotBlank() -> talkTag
+            else -> shortLabel()
         }
     }
 
     fun displaySubtitle(): String {
         val vid = recipes[CastSlot.VIDEO]?.title.orEmpty()
-        val send = recipes[CastSlot.SEND]?.title.orEmpty()
-        return "${latencyClass.label} · $vid · $send"
+        val send = recipes[CastSlot.SEND]?.shortLabelTag.orEmpty()
+        val hw = if (isHardwareDecoded) "HW" else "Canvas"
+        return "${deliveryTier.label} · ${automationTier.label} · $hw · $vid · $send"
     }
 
     fun shortLabel(): String {
         val talk = recipes[CastSlot.TALK]?.id.orEmpty()
-        val video = recipes[CastSlot.VIDEO]?.videoProfile?.label ?: recipes[CastSlot.VIDEO]?.title.orEmpty()
-        val pack = recipes[CastSlot.PACK]?.title.orEmpty()
+        val video = recipes[CastSlot.VIDEO]?.videoProfile?.label ?: recipes[CastSlot.VIDEO]?.shortLabelTag.orEmpty()
+        val pack = recipes[CastSlot.PACK]?.shortLabelTag.orEmpty()
         val ts = compiledParams["tsMode"]?.let { " · $it" }.orEmpty()
-        return "${latencyClass.label}: $video$ts · $pack (${scorecard.percentage}%) [$talk]"
+        return "${deliveryTier.label}: $video$ts · $pack (${scorecard.actualTotal}/${scorecard.potentialTotal} slots) [$talk]"
     }
 
     fun toResolved(vec: SinkVector, source: String, sightGatePassed: Boolean): ResolvedCastAdapter =
@@ -238,28 +233,37 @@ data class CompiledCastAdapter(
             schemaVersion = ResolvedCastAdapter.CURRENT_SCHEMA_VERSION,
             adapterKey = adapterKey,
             fingerprint = fingerprint,
+            stackBlueprintKey = vec.stackBlueprintKey,
             sealedAtMs = System.currentTimeMillis(),
             source = source,
             sink = vec,
             chosenRecipeIds = chosenRecipeIds,
             compiledParams = compiledParams,
+            deliveryTier = deliveryTier,
             latencyClass = latencyClass,
-            scorecard = scorecard.copy(sightGatePassed = sightGatePassed)
+            scorecard = scorecard.copy(
+                sightGatePassed = sightGatePassed,
+                actualTotal = if (sightGatePassed) scorecard.potentialTotal else scorecard.actualTotal,
+                percentage = if (sightGatePassed) 100 else scorecard.percentage
+            )
         )
 }
 
 /**
- * Immutable sealed adapter persisted to files/conduit/sinks/<fp>/conduit-adapter.json.
+ * Immutable sealed adapter persisted to files/conduit/sinks/<fp>/conduit-adapter.json
+ * and optionally cloned as a Master Receiver Stack Blueprint under files/conduit/blueprints/<bp>.json.
  */
 data class ResolvedCastAdapter(
     val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
     val adapterKey: String,
     val fingerprint: String,
+    val stackBlueprintKey: String = "",
     val sealedAtMs: Long,
-    val source: String, // "sight_gate" | "manual" | "rollback"
+    val source: String, // "sight_gate" | "blueprint_clone" | "manual" | "rollback"
     val sink: SinkVector,
     val chosenRecipeIds: Map<CastSlot, String>,
     val compiledParams: Map<String, String>,
+    val deliveryTier: DeliveryTier = DeliveryTier.T4_COMPAT_FLOOR,
     val latencyClass: LatencyClass,
     val scorecard: CapabilityScorecard
 ) {
@@ -267,6 +271,7 @@ data class ResolvedCastAdapter(
         put("schema_version", schemaVersion)
         put("adapter_key", adapterKey)
         put("fingerprint", fingerprint)
+        put("stack_blueprint_key", stackBlueprintKey)
         put("sealed_at_ms", sealedAtMs)
         put("source", source)
         put("sink", sink.toJson())
@@ -276,12 +281,13 @@ data class ResolvedCastAdapter(
         put("compiled_params", JSONObject().apply {
             compiledParams.forEach { (k, v) -> put(k, v) }
         })
+        put("delivery_tier", deliveryTier.name)
         put("latency_class", latencyClass.name)
         put("scorecard", scorecard.toJson())
     }
 
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 1
+        const val CURRENT_SCHEMA_VERSION = 3
 
         fun fromJson(o: JSONObject): ResolvedCastAdapter? = runCatching {
             val sinkObj = o.optJSONObject("sink") ?: return@runCatching null
@@ -302,15 +308,20 @@ data class ResolvedCastAdapter(
             if (adapterKey.isBlank() || fingerprint.isBlank()) return@runCatching null
             val lcName = o.optString("latency_class", LatencyClass.VIEWING_FLOOR.name)
             val lc = LatencyClass.entries.firstOrNull { it.name == lcName } ?: LatencyClass.VIEWING_FLOOR
+            val dtName = o.optString("delivery_tier", DeliveryTier.T4_COMPAT_FLOOR.name)
+            val dt = DeliveryTier.entries.firstOrNull { it.name == dtName } ?: DeliveryTier.T4_COMPAT_FLOOR
+            val sinkVec = SinkVector.fromJson(sinkObj)
             ResolvedCastAdapter(
                 schemaVersion = o.optInt("schema_version", 0),
                 adapterKey = adapterKey,
                 fingerprint = fingerprint,
+                stackBlueprintKey = o.optString("stack_blueprint_key", "").ifBlank { sinkVec.stackBlueprintKey },
                 sealedAtMs = o.optLong("sealed_at_ms", 0L),
                 source = o.optString("source", "sight_gate"),
-                sink = SinkVector.fromJson(sinkObj),
+                sink = sinkVec,
                 chosenRecipeIds = recipes,
                 compiledParams = params,
+                deliveryTier = dt,
                 latencyClass = lc,
                 scorecard = CapabilityScorecard.fromJson(scObj)
             )

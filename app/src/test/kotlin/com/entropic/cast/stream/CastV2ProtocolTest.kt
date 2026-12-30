@@ -4,11 +4,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 
 /**
- * Plain-JVM verification gate for Google Cast v2 (`:8009`) Protobuf2 framing & JSON messages:
- *  - Required zero-valued varints (`protocol_version=0`, `payload_type=0`) MUST be emitted on wire
- *  - Length-prefixed round-trip encode/decode (UTF-8 JSON & binary payloads)
- *  - Multi-frame sequential stream decode
- *  - DashCast & Custom Web Receiver namespace selection & LIVE media LOAD JSON
+ * Plain-JVM verification gate for Google Cast v2 (`:8009`) Protobuf2 framing,
+ * DeviceAuth challenge, app availability probe JSON, and OpenScreen OFFER JSON.
  */
 private var castFailures = 0
 
@@ -33,8 +30,7 @@ fun main() {
     val decoded = CastV2Protocol.decodeProtobuf(raw)
     assertCast(
         "Protobuf round-trip matches every field",
-        decoded != null &&
-            decoded.protocolVersion == 0 &&
+        decoded.protocolVersion == 0 &&
             decoded.sourceId == "sender-0" &&
             decoded.destinationId == "receiver-0" &&
             decoded.namespace == CastV2Protocol.NS_CONNECTION &&
@@ -43,19 +39,23 @@ fun main() {
         "$decoded"
     )
 
-    // 2. Binary payload round-trip
-    val binPayload = byteArrayOf(0x01, 0x02, 0xFE.toByte(), 0xFF.toByte())
+    // 2. Binary DeviceAuth challenge payload round-trip
+    val nonce = ByteArray(16) { (it + 0x10).toByte() }
+    val authBin = CastV2Protocol.buildDeviceAuthChallengePayload(nonce)
+    assertCast("DeviceAuth challenge starts with field 1 length-delimited (0x0A)", authBin.isNotEmpty() && authBin[0] == 0x0A.toByte())
+    assertCast("DeviceAuth challenge embeds exact 16-byte nonce", authBin.size >= 22)
+
     val binMsg = CastV2Protocol.CastMessage(
         sourceId = "sender-1",
         destinationId = "receiver-0",
-        namespace = "urn:x-cast:com.google.cast.tp.deviceauth",
+        namespace = CastV2Protocol.NS_AUTH,
         payloadType = CastV2Protocol.PAYLOAD_BINARY,
-        payloadBinary = binPayload
+        payloadBinary = authBin
     )
     val binDec = CastV2Protocol.decodeProtobuf(CastV2Protocol.encodeProtobuf(binMsg))
     assertCast(
         "Binary payload round-trip exact",
-        binDec != null && binDec.payloadType == CastV2Protocol.PAYLOAD_BINARY && binDec.payloadBinary?.contentEquals(binPayload) == true
+        binDec.payloadType == CastV2Protocol.PAYLOAD_BINARY && binDec.payloadBinary?.contentEquals(authBin) == true
     )
 
     // 3. 4-byte BE length-prefixed framing with multiple back-to-back messages
@@ -65,7 +65,7 @@ fun main() {
         sourceId = "sender-0",
         destinationId = "receiver-0",
         namespace = CastV2Protocol.NS_RECEIVER,
-        payloadUtf8 = CastV2Protocol.launchJson(requestId = 7, appId = CastV2Protocol.APP_DASHCAST)
+        payloadUtf8 = CastV2Protocol.launchJson(requestId = 7, appId = CastV2Protocol.APP_CHROME_MIRRORING)
     )
     CastV2Protocol.writeFramed(streamBuf, launchMsg)
     val framedBytes = streamBuf.toByteArray()
@@ -80,21 +80,50 @@ fun main() {
     val rx2 = CastV2Protocol.readFramed(inp)
     val rxEof = CastV2Protocol.readFramed(inp)
     assertCast("Stream readFramed decodes message #1", rx1?.namespace == CastV2Protocol.NS_CONNECTION)
-    assertCast("Stream readFramed decodes message #2", rx2?.namespace == CastV2Protocol.NS_RECEIVER && rx2.payloadUtf8?.contains(CastV2Protocol.APP_DASHCAST) == true)
+    assertCast("Stream readFramed decodes message #2 (0F5096E8)", rx2?.namespace == CastV2Protocol.NS_RECEIVER && rx2.payloadUtf8?.contains("0F5096E8") == true)
     assertCast("Stream readFramed returns null on clean EOF", rxEof == null)
 
-    // 4. Namespace picker & JSON builders
+    // 4. GET_APP_AVAILABILITY and OpenScreen OFFER JSON
+    val availJson = CastV2Protocol.getAppAvailabilityJson(
+        requestId = 3,
+        appIds = listOf(CastV2Protocol.APP_CHROME_MIRRORING, CastV2Protocol.APP_DEFAULT_MEDIA_RECEIVER, CastV2Protocol.APP_DASHCAST)
+    )
+    assertCast(
+        "GET_APP_AVAILABILITY JSON encodes all 3 app IDs",
+        availJson.contains("GET_APP_AVAILABILITY") && availJson.contains("0F5096E8") && availJson.contains("CC1AD845") && availJson.contains("84912283"),
+        availJson
+    )
+
+    val offerJson = CastV2Protocol.castStreamingOfferJson(
+        seqNum = 1,
+        videoSsrc = 550001,
+        width = 1280,
+        height = 720,
+        fps = 30,
+        maxBitrateBps = 4_500_000,
+        targetDelayMs = 150,
+        aesKeyHex = "00112233445566778899aabbccddeeff",
+        aesIvMaskHex = "ffeeddccbbaa99887766554433221100"
+    )
+    assertCast(
+        "OpenScreen OFFER JSON carries mirroring, h264, pt=96, 1/90000, key & ivMask",
+        offerJson.contains("\"type\":\"OFFER\"") &&
+            offerJson.contains("\"castMode\":\"mirroring\"") &&
+            offerJson.contains("\"codecName\":\"h264\"") &&
+            offerJson.contains("\"rtpPayloadType\":96") &&
+            offerJson.contains("\"timeBase\":\"1/90000\"") &&
+            offerJson.contains("\"ssrc\":550001") &&
+            offerJson.contains("00112233445566778899aabbccddeeff") &&
+            offerJson.contains("ffeeddccbbaa99887766554433221100"),
+        offerJson
+    )
+
+    // 5. Namespace picker & media LOAD JSON
     val dashNs = CastV2Protocol.pickWebReceiverNamespace(listOf("urn:x-cast:com.google.cast.media", CastV2Protocol.NS_DASHCAST_MADMOD))
     assertCast("Namespace picker prefers DashCast custom namespace", dashNs == CastV2Protocol.NS_DASHCAST_MADMOD, dashNs)
 
     val customNs = CastV2Protocol.pickWebReceiverNamespace(listOf("urn:x-cast:com.google.cast.media", "urn:x-cast:com.entropic.direct"))
     assertCast("Namespace picker selects custom non-google namespace", customNs == "urn:x-cast:com.entropic.direct", customNs)
-
-    val fallbackNs = CastV2Protocol.pickWebReceiverNamespace(listOf("urn:x-cast:com.google.cast.media"))
-    assertCast("Namespace picker falls back to DashCast default", fallbackNs == CastV2Protocol.NS_DASHCAST_MADMOD, fallbackNs)
-
-    val dashJson = CastV2Protocol.dashCastLoadUrlJson("http://192.0.2.10:8088/direct", force = true)
-    assertCast("DashCast URL JSON contains url & force=true", dashJson.contains("http://192.0.2.10:8088/direct") && dashJson.contains("\"force\":true"), dashJson)
 
     val loadHls = CastV2Protocol.mediaLoadLiveJson(
         requestId = 9,

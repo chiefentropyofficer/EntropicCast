@@ -187,10 +187,10 @@ fun main() {
     assertCrypto("BinaryPlist parse Data 32B", parsedPlist?.getBytes("pk")?.contentEquals(edPub1) == true)
     assertCrypto("BinaryPlist parse nested streams[0].dataPort=49152", parsedDataPort == 49152, "got=$parsedDataPort")
 
-    // --- 10. AirPlayDynamicPack HAP bit-48 vs AirTunes 320.20 (Kindlink/UxPlay) detection ---
-    val kindlinkHap = com.entropic.cast.conduit.packs.AirPlayDynamicPack.supportsHapTransient("0x527FFFF7,0x1E", "320.20.1")
-    val airPlay2Bit48Hap = com.entropic.cast.conduit.packs.AirPlayDynamicPack.supportsHapTransient("0x5A7FFFF7,0x1001E", "320.20.1")
-    val airPlay2SrcVerHap = com.entropic.cast.conduit.packs.AirPlayDynamicPack.supportsHapTransient("0x527FFFF7,0x1E", "366.0")
+    // --- 10. ControlSurfaceBank HAP bit-48 vs AirTunes 320.20 (Kindlink/UxPlay) detection ---
+    val kindlinkHap = com.entropic.cast.conduit.banks.ControlSurfaceBank.supportsHapTransient("0x527FFFF7,0x1E", "320.20.1")
+    val airPlay2Bit48Hap = com.entropic.cast.conduit.banks.ControlSurfaceBank.supportsHapTransient("0x5A7FFFF7,0x1001E", "320.20.1")
+    val airPlay2SrcVerHap = com.entropic.cast.conduit.banks.ControlSurfaceBank.supportsHapTransient("0x527FFFF7,0x1E", "366.0")
     assertCrypto("Kindlink AirTunes/320.20.1 (0x527FFFF7,0x1E) uses legacy Curve25519 first (not HAP)", !kindlinkHap)
     assertCrypto("AirPlay 2 feature bit 48 (0x10000 high) selects HAP Transient", airPlay2Bit48Hap)
     assertCrypto("AirPlay 2 srcvers >= 366 selects HAP Transient", airPlay2SrcVerHap)

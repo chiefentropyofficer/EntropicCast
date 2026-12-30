@@ -28,8 +28,13 @@ data class LanReceiver(
     val detail: String = "",
     val ports: Set<Int> = emptySet(),
     val airPlayPort: Int = 0,
-    val txtAttributes: Map<String, String> = emptyMap()
-)
+    val txtAttributes: Map<String, String> = emptyMap(),
+    val warningSeverity: WarningSeverity = WarningSeverity.NONE,
+    val warningBadge: String = "",
+    val warningDetail: String = ""
+) {
+    val hasWarning: Boolean get() = warningSeverity != WarningSeverity.NONE && warningBadge.isNotBlank()
+}
 
 /**
  * Discovers casting and control receivers on the currently connected WLAN
@@ -418,16 +423,24 @@ class LanReceiverScanner(
         @Volatile var detail: String = ""
         @Volatile var airPlayPort: Int = 0
 
-        fun toImmutable(): LanReceiver = LanReceiver(
-            hostIp = hostIp,
-            name = name.ifBlank { hostIp },
-            services = services.toSortedSet(),
-            ssdpLocation = ssdpLocation,
-            detail = detail,
-            ports = ports.toSortedSet(),
-            airPlayPort = airPlayPort,
-            txtAttributes = txt.toMap()
-        )
+        fun toImmutable(): LanReceiver {
+            val svcSet = services.toSortedSet()
+            val txtMap = txt.toMap()
+            val warn = WireMicroKernels.classifyEarlyMdnsWarning(svcSet, txtMap)
+            return LanReceiver(
+                hostIp = hostIp,
+                name = name.ifBlank { hostIp },
+                services = svcSet,
+                ssdpLocation = ssdpLocation,
+                detail = detail,
+                ports = ports.toSortedSet(),
+                airPlayPort = airPlayPort,
+                txtAttributes = txtMap,
+                warningSeverity = warn.severity,
+                warningBadge = warn.badge,
+                warningDetail = warn.detail
+            )
+        }
     }
 
     companion object {

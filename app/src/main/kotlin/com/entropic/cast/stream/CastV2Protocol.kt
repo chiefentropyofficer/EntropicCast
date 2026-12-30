@@ -32,9 +32,12 @@ object CastV2Protocol {
     const val NS_HEARTBEAT: String = "urn:x-cast:com.google.cast.tp.heartbeat"
     const val NS_RECEIVER: String = "urn:x-cast:com.google.cast.receiver"
     const val NS_MEDIA: String = "urn:x-cast:com.google.cast.media"
+    const val NS_WEBRTC: String = "urn:x-cast:com.google.cast.webrtc"
+    const val NS_AUTH: String = "urn:x-cast:com.google.cast.tp.deviceauth"
     const val NS_DASHCAST_MADMOD: String = "urn:x-cast:com.madmod.dashcast"
     const val NS_DASHCAST_OFFD: String = "urn:x-cast:es.offd.dashcast"
 
+    const val APP_CHROME_MIRRORING: String = "0F5096E8"
     const val APP_DEFAULT_MEDIA_RECEIVER: String = "CC1AD845"
     const val APP_DASHCAST: String = "84912283"
 
@@ -183,6 +186,27 @@ object CastV2Protocol {
         )
     }
 
+    /**
+     * Builds a Cast v2 `DeviceAuthMessage { challenge: AuthChallenge { signature_algorithm: RSASSA_PKCS1v15, sender_nonce, hash_algorithm: SHA256 } }`
+     * payload (binary protobuf2) sent on `urn:x-cast:com.google.cast.tp.deviceauth` before launching `0F5096E8`.
+     */
+    fun buildDeviceAuthChallengePayload(nonce: ByteArray): ByteArray {
+        val challenge = ByteArrayOutputStream(32)
+        // field 1: signature_algorithm = 1 (RSASSA_PKCS1v15)
+        writeTag(challenge, 1, 0)
+        writeVarint(challenge, 1L)
+        // field 2: sender_nonce (16 random bytes)
+        writeLengthDelimited(challenge, 2, nonce)
+        // field 3: hash_algorithm = 2 (SHA256)
+        writeTag(challenge, 3, 0)
+        writeVarint(challenge, 2L)
+
+        val outer = ByteArrayOutputStream(40)
+        // DeviceAuthMessage.challenge = field 1 (length-delimited)
+        writeLengthDelimited(outer, 1, challenge.toByteArray())
+        return outer.toByteArray()
+    }
+
     // --- JSON Builders (zero android.org.json dependency in wire builders) ---
 
     fun connectJson(): String = """{"type":"CONNECT","origin":{}}"""
@@ -190,10 +214,40 @@ object CastV2Protocol {
     fun pingJson(): String = """{"type":"PING"}"""
     fun pongJson(): String = """{"type":"PONG"}"""
     fun getStatusJson(requestId: Int): String = """{"type":"GET_STATUS","requestId":$requestId}"""
+    fun getAppAvailabilityJson(requestId: Int, appIds: List<String>): String {
+        val arr = appIds.joinToString(",") { "\"${escapeJson(it)}\"" }
+        return """{"type":"GET_APP_AVAILABILITY","requestId":$requestId,"appId":[$arr]}"""
+    }
     fun launchJson(requestId: Int, appId: String): String =
         """{"type":"LAUNCH","requestId":$requestId,"appId":"${escapeJson(appId)}"}"""
     fun stopAppJson(requestId: Int, sessionId: String): String =
         """{"type":"STOP","requestId":$requestId,"sessionId":"${escapeJson(sessionId)}"}"""
+
+    /**
+     * Builds an OpenScreen Cast Streaming `OFFER` message on `urn:x-cast:com.google.cast.webrtc`
+     * for Chrome Mirroring (`0F5096E8`), negotiating hardware-decoded H.264 Annex-B over AES-128-CTR Cast RTP.
+     */
+    fun castStreamingOfferJson(
+        seqNum: Int,
+        videoSsrc: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+        maxBitrateBps: Int,
+        targetDelayMs: Int,
+        aesKeyHex: String,
+        aesIvMaskHex: String,
+        includeSilentOpusAudio: Boolean = false,
+        audioSsrc: Int = 10001
+    ): String {
+        val streams = ArrayList<String>(2)
+        var idx = 0
+        if (includeSilentOpusAudio) {
+            streams += """{"index":${idx++},"type":"audio_source","codecName":"opus","rtpProfile":"cast","rtpPayloadType":127,"ssrc":$audioSsrc,"bitRate":64000,"sampleRate":48000,"timeBase":"1/48000","channels":2,"targetDelay":$targetDelayMs,"aesKey":"$aesKeyHex","aesIvMask":"$aesIvMaskHex","receiverRtcpEventLog":false}"""
+        }
+        streams += """{"index":$idx,"type":"video_source","codecName":"h264","rtpProfile":"cast","rtpPayloadType":96,"ssrc":$videoSsrc,"maxBitRate":$maxBitrateBps,"maxFrameRate":"${fps * 1000}/1000","renderMode":"video","resolutions":[{"width":$width,"height":$height}],"timeBase":"1/90000","targetDelay":$targetDelayMs,"aesKey":"$aesKeyHex","aesIvMask":"$aesIvMaskHex","receiverRtcpEventLog":false}"""
+        return """{"type":"OFFER","seqNum":$seqNum,"offer":{"castMode":"mirroring","receiverGetStatus":true,"supportedStreams":[${streams.joinToString(",")}]}}"""
+    }
 
     fun dashCastLoadUrlJson(url: String, force: Boolean = true): String =
         """{"url":"${escapeJson(url)}","force":$force,"reload":false,"reload_time":0}"""

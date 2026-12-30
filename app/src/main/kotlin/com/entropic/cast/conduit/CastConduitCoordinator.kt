@@ -6,6 +6,7 @@ import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ActiveWifiLink
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
+import com.entropic.cast.probe.WarningSeverity
 
 enum class CandidateStatus(val badge: String) {
     READY("Ready"),
@@ -76,10 +77,14 @@ data class ConduitUiSnapshot(
     val activeSummary: String = "Not probed yet",
     val sealedSummary: String = "None",
     val hasSealedPrimary: Boolean = false,
+    val blueprintMatched: Boolean = false,
     val quarantinedCount: Int = 0,
     val hasPrev: Boolean = false,
     val blockedByDrmWall: Boolean = false,
     val proxyIntercepted: Boolean = false,
+    val warningSeverity: WarningSeverity = WarningSeverity.NONE,
+    val warningBadge: String = "",
+    val warningDetail: String = "",
     val solved: Boolean = false,
     val healPassCount: Int = 0,
     val lastHealSummary: String = "",
@@ -88,9 +93,9 @@ data class ConduitUiSnapshot(
 )
 
 /**
- * Single orchestrator wiring Stack Probe v2 -> SinkVector -> CastCubeCompiler
- * -> CastPipelineIR -> CastEliminationChamber -> MasterLogSelfHealer
- * -> SinkGlovebox -> CastAdapterStore -> SessionTimeline.
+ * Single orchestrator wiring Stack Probe v3 -> DisplayFeatureVector (SinkVector)
+ * -> 8-slot CastCubeCompiler -> CastPipelineIR -> CastEliminationChamber
+ * -> MasterLogSelfHealer -> SinkGlovebox -> CastAdapterStore (Primary + Stack Blueprints).
  */
 class CastConduitCoordinator(
     private val context: Context,
@@ -104,6 +109,7 @@ class CastConduitCoordinator(
     private var lastChamber: CastEliminationChamberState? = null
     private var lastGlovebox: SinkGlovebox? = null
     private var lastSealed: ResolvedCastAdapter? = null
+    private var lastBlueprintMatched: Boolean = false
     private var lastHasPrev: Boolean = false
     private var lastBlockedByDrm: Boolean = false
 
@@ -134,7 +140,7 @@ class CastConduitCoordinator(
     }
 
     /**
-     * Ingests a Stack Probe v2 snapshot, builds the receiver SinkVector, loads persisted
+     * Ingests a Stack Probe v3 snapshot, builds the receiver DisplayFeatureVector, loads persisted
      * chamber/glovebox/sealed primary, and prepares for user-confirmed Conduit solving.
      */
     fun onProbeSnapshot(snap: SinkProbeSnapshot, link: ActiveWifiLink): ConduitUiSnapshot {
@@ -169,6 +175,7 @@ class CastConduitCoordinator(
             avTransportControlUrl = snap.avTransportControlUrl,
             avTransportEventSubUrl = snap.avTransportEventSubUrl,
             connectionManagerControlUrl = snap.connectionManagerControlUrl,
+            dlnaSinkSchemes = snap.dlnaSinkSchemes,
             dlnaSinkMimes = snap.dlnaSinkMimes,
             dialApplicationUrl = snap.dialApplicationUrl,
             mdnsReplies = snap.mdnsReplies,
@@ -183,15 +190,18 @@ class CastConduitCoordinator(
             airPlayRtspResponded = snap.airPlayRtspResponded,
             port7100DirectXmlOk = snap.port7100DirectXmlOk,
             castTls8009Open = snap.castTls8009Open,
+            castAvailableApps = snap.castAvailableApps,
             tizenOs = snap.tizenOs,
             tizenModel = snap.tizenModel,
             tizenTokenAuth = snap.tizenTokenAuth,
             webOsDetected = snap.webOsDetected,
             vidaaDetected = snap.vidaaDetected,
+            vidaaMqttState = snap.vidaaMqttState,
             rokuModel = snap.rokuModel,
             rokuMediaChannels = snap.rokuMediaChannels,
             androidTvCertCn = snap.androidTvCertCn,
             msMice7250Open = snap.msMice7250Open,
+            wfdMiracastPeerFound = snap.wfdMiracastPeerFound,
             hostUnreachable = snap.hostUnreachable,
             hasHwAvcEncoder = enc?.isHardware == true,
             encoderName = enc?.name.orEmpty(),
@@ -231,6 +241,7 @@ class CastConduitCoordinator(
             lastChamber = chamber
             lastGlovebox = glovebox
             lastSealed = sealed
+            lastBlueprintMatched = false
             lastHasPrev = hasPrev
             lastCandidates = emptyList()
             selectedIndex = 0
@@ -261,6 +272,7 @@ class CastConduitCoordinator(
             lastChamber = null
             lastGlovebox = null
             lastSealed = null
+            lastBlueprintMatched = false
             lastHasPrev = false
             lastBlockedByDrm = false
             solvedForCurrentTarget = false
@@ -319,10 +331,39 @@ class CastConduitCoordinator(
                 chamber = chamber,
                 glovebox = glovebox,
                 captureSource = capSrc,
-                maxCandidates = 48
+                maxCandidates = 64,
+                onSlotUpdate = { upd ->
+                    val tag = "CTOR:${upd.slot.index}_${upd.slot.shortTag}"
+                    val level = when (upd.state) {
+                        "BLOCKED" -> ProbeLevel.FAIL
+                        "ELIMINATED" -> ProbeLevel.WARN
+                        else -> ProbeLevel.INFO
+                    }
+                    SessionTimeline.state(tag, "[${upd.state}] ${upd.recipeId} (${upd.detail})")
+                    if (upd.state != "PASS") {
+                        log(level, tag, "[${upd.state}] ${upd.recipeId}: ${upd.detail}")
+                    }
+                }
             )
         )
-        val ordered = promoteSealed(vec, chamber, glovebox, compiled.candidates, sealed, capSrc)
+
+        // If no per-sink sealed primary exists yet, check Master Receiver Stack Blueprint store (<3ms clone)
+        var effectiveSealed = sealed
+        var blueprintCloned = false
+        if (effectiveSealed == null || !effectiveSealed.scorecard.sightGatePassed) {
+            val bp = CastAdapterStore.loadBlueprint(context, vec.stackBlueprintKey)
+            if (bp != null) {
+                val cloned = CastAdapterStore.cloneBlueprintForSink(bp, vec)
+                if (cloned != null) {
+                    effectiveSealed = cloned.toResolved(vec, source = "blueprint_clone", sightGatePassed = true)
+                    blueprintCloned = true
+                    SessionTimeline.state("CONDUIT_BP", "Cloned Master Stack Blueprint ${vec.stackBlueprintKey} -> ${cloned.displayTitle()}")
+                    log(ProbeLevel.OK, "CONDUIT_BP", "Matched Receiver Blueprint (${vec.stackBlueprintKey}) -> ${cloned.displayTitle()}")
+                }
+            }
+        }
+
+        val ordered = promoteSealed(vec, chamber, glovebox, compiled.candidates, effectiveSealed, capSrc)
         val topDistinct = CastCubeCompiler.pickTopDistinct(ordered, maxCount = maxCount)
         val deck = topDistinct.mapIndexed { idx, adapter ->
             val ir = CastPipelineIrCompiler.compileIr(adapter, vec, glovebox, capSrc)
@@ -351,6 +392,7 @@ class CastConduitCoordinator(
                 selectedIndex = 0
                 activeDeck = deck
                 solvedForCurrentTarget = true
+                lastBlueprintMatched = blueprintCloned
                 lastBlockedByDrm = compiled.blockedByDrmWall && deck.isEmpty()
                 lastBlockerReason = blocker
                 true
@@ -359,7 +401,8 @@ class CastConduitCoordinator(
         if (!committed) return synchronized(lock) { uiSnapshotLocked() }
 
         if (deck.isNotEmpty()) {
-            val summary = "fp=${vec.fingerprint} top=${deck.size} of ${ordered.size} candidates (${compiled.elapsedMs}ms) quarantined=${chamber.quarantined.size}"
+            val bpTag = if (blueprintCloned) " blueprint=${vec.stackBlueprintKey}" else ""
+            val summary = "fp=${vec.fingerprint} top=${deck.size} of ${ordered.size} candidates (${compiled.elapsedMs}ms) quarantined=${chamber.quarantined.size}$bpTag"
             SessionTimeline.state("CONDUIT_SOLVE", summary)
             log(ProbeLevel.OK, "CONDUIT_SOLVE", summary)
             for (entry in deck) {
@@ -806,10 +849,10 @@ class CastConduitCoordinator(
                 )
             ).candidates.firstOrNull() ?: return compiledCandidates
         }
-        // Never let a slower sealed fallback (e.g. DLNA) demote an unquarantined faster latency tier (e.g. AirPlay / Browser MSE)
+        // Never let a slower sealed fallback (e.g. DLNA) demote an unquarantined faster DeliveryTier (e.g. Cast 0F5096E8 / AirPlay / Direct)
         val others = compiledCandidates.filterNot { it.adapterKey == target.adapterKey }
-        val fasterTier = others.filter { it.latencyClass.rank < target.latencyClass.rank }
-        val sameOrSlower = others.filter { it.latencyClass.rank >= target.latencyClass.rank }
+        val fasterTier = others.filter { it.deliveryTier.rank < target.deliveryTier.rank }
+        val sameOrSlower = others.filter { it.deliveryTier.rank >= target.deliveryTier.rank }
         return fasterTier + listOf(target) + sameOrSlower
     }
 
@@ -830,7 +873,7 @@ class CastConduitCoordinator(
         val updatedChamber = CastEliminationChamber.recordVerified(chamber, cand)
         CastEliminationChamber.save(context, updatedChamber)
         SinkGloveboxStore.save(context, glovebox.copy(updatedAtMs = System.currentTimeMillis()))
-        val msg = "fp=${vec.fingerprint} primary=${cand.displayTitle()} (${resolved.scorecard.percentage}%) latency=${resolved.latencyClass.name} source=$source prevRotated=$rotated"
+        val msg = "fp=${vec.fingerprint} primary=${cand.displayTitle()} (${resolved.scorecard.actualTotal}/${resolved.scorecard.potentialTotal} slots) tier=${resolved.deliveryTier.name} bp=${resolved.stackBlueprintKey} source=$source prevRotated=$rotated"
         SessionTimeline.state("CONDUIT_SEAL", msg)
         log(ProbeLevel.OK, "CONDUIT_SEAL", msg)
         val hasPrevNow = CastAdapterStore.hasPrevious(context, vec.fingerprint)
@@ -922,14 +965,24 @@ class CastConduitCoordinator(
     fun causalLedgerSummary(): String = synchronized(lock) {
         val vec = lastVector ?: return "No receiver probed yet."
         val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
+        val ch = lastChamber ?: CastEliminationChamberState.empty(vec.fingerprint)
         val ir = currentIr()
+        val warn = vec.displayWarning
         buildString {
-            appendLine("Receiver: ${vec.displayLabel} (${vec.targetHost}) fp=${vec.fingerprint}")
+            appendLine("Receiver: ${vec.displayLabel} (${vec.targetHost}) fp=${vec.fingerprint} bp=${vec.stackBlueprintKey}")
             if (vec.stackArchetype.isNotBlank()) appendLine("Stack: ${vec.stackArchetype}")
+            if (warn.hasWarning) appendLine("Warning: ${warn.badge} — ${warn.detail}")
             appendLine("Glovebox: ${box.summaryText()}")
             if (ir != null) {
-                appendLine("--- Active 7-Slot CastPipelineIR (${ir.irHash}) ---")
+                appendLine("--- Active 8-Slot CastPipelineIR (${ir.irHash}) ---")
                 ir.slotSummaryLines().forEach { appendLine(it) }
+            }
+            val matrix = CastEliminationChamber.buildChamberMatrix(vec, ch)
+            if (matrix.isNotEmpty()) {
+                appendLine("--- Elimination Chamber (${ch.verifiedRecipes.size} verified / ${ch.quarantined.size} quarantined) ---")
+                matrix.take(12).forEach { row ->
+                    appendLine("[${row.status}] ${row.slot.shortTag}:${row.recipeId} (${row.detail})")
+                }
             }
             if (attemptLedger.isNotEmpty()) {
                 appendLine("--- Attempt Audit Ledger (${attemptLedger.size}) ---")
@@ -948,6 +1001,7 @@ class CastConduitCoordinator(
     private fun uiSnapshotLocked(): ConduitUiSnapshot {
         val vec = lastVector ?: return ConduitUiSnapshot()
         val top = lastCandidates.getOrNull(selectedIndex) ?: activeDeck.firstOrNull()?.adapter
+        val warn = vec.displayWarning
         val active = when {
             top != null -> top.shortLabel()
             vec.proxyIntercepted -> "VPN/proxy intercept on ${vec.targetHost}"
@@ -955,7 +1009,7 @@ class CastConduitCoordinator(
             !solvedForCurrentTarget -> "Ready to solve (${vec.stackArchetype.ifBlank { "probed" }})"
             else -> "No viable candidate"
         }
-        val sealed = lastSealed?.let { "${it.latencyClass.label} (${it.scorecard.percentage}%, ${it.source})" } ?: "None"
+        val sealed = lastSealed?.let { "${it.deliveryTier.label} (${it.scorecard.actualTotal}/${it.scorecard.potentialTotal}, ${it.source})" } ?: "None"
         return ConduitUiSnapshot(
             fingerprint = vec.fingerprint,
             label = vec.displayLabel,
@@ -966,10 +1020,14 @@ class CastConduitCoordinator(
             activeSummary = active,
             sealedSummary = sealed,
             hasSealedPrimary = lastSealed != null && lastSealed!!.scorecard.sightGatePassed,
+            blueprintMatched = lastBlueprintMatched,
             quarantinedCount = lastChamber?.quarantined?.size ?: 0,
             hasPrev = lastHasPrev,
             blockedByDrmWall = lastBlockedByDrm,
             proxyIntercepted = vec.proxyIntercepted,
+            warningSeverity = warn.severity,
+            warningBadge = warn.badge,
+            warningDetail = warn.detail,
             solved = solvedForCurrentTarget,
             healPassCount = sessionHealPass,
             lastHealSummary = lastHealBanner,

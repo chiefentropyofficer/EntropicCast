@@ -60,9 +60,17 @@ enum class WireSymptom(val label: String, val causalSlots: List<CastSlot>) {
         "DLNA receiver rejected or did not connect to rtsp:// stream",
         listOf(CastSlot.PACK, CastSlot.SEND)
     ),
+    CAST_STREAMING_FAILED(
+        "Google Cast Streaming (0F5096E8) failed OFFER/ANSWER or UDP lock; fall back to CC1AD845",
+        listOf(CastSlot.TALK, CastSlot.SURFACE, CastSlot.PACK)
+    ),
     CAST_DASHCAST_FAILED(
         "Google Cast Web Receiver (DashCast) failed to launch; fall back to CC1AD845",
         listOf(CastSlot.TALK, CastSlot.PACK)
+    ),
+    BROWSER_DIRECT_FAILED(
+        "Browser EntropicDirect canvas failed; fall back to Browser MSE / MJPEG",
+        listOf(CastSlot.PACK, CastSlot.SEND)
     ),
     CAPTURE_OR_ENCODER_ERROR(
         "Local capture or H.264 encoder threw an error",
@@ -138,7 +146,9 @@ object LogCausalAnalyzer {
         var sawAirPlayWriteOrRx = false
         var sawRtspRefused = false
         var sawRtspRejected = false
+        var sawCastStreamingFailed = false
         var sawCastDashcastFailed = false
+        var sawBrowserDirectFailed = false
         var sawEncoderErr = false
         var sawVpnIntercept = vec.proxyIntercepted
         var sawFairPlay = false
@@ -176,8 +186,20 @@ object LogCausalAnalyzer {
                 "RTSP_NO_CLIENT" -> {
                     sawRtspRejected = true
                 }
-                "CASTV2_ERR", "CASTV2", "CASTV2_RX" -> {
-                    if (ir.talk.recipeId == "TALK_CAST_V2_DASHCAST_DIRECT" &&
+                "CASTV2_ANSWER", "CASTV2_OFFER", "CAST_RTP", "CAST_RTP_ENC" -> {
+                    if (ir.talk.protocol == TalkProtocol.GOOGLE_CAST_STREAMING &&
+                        (e.dir == SessionTimeline.Dir.ERR || "rejected offer" in dl || "timed out" in dl || "failed" in dl)
+                    ) {
+                        sawCastStreamingFailed = true
+                    }
+                }
+                "CASTV2_ERR", "CASTV2", "CASTV2_RX", "CASTV2_LAUNCH" -> {
+                    if (ir.talk.protocol == TalkProtocol.GOOGLE_CAST_STREAMING &&
+                        (e.dir == SessionTimeline.Dir.ERR || "launch_error" in dl || "launch failed" in dl)
+                    ) {
+                        sawCastStreamingFailed = true
+                    }
+                    if (ir.talk.recipeId == "CTRL_CAST_WEB_RECEIVER" &&
                         (e.dir == SessionTimeline.Dir.ERR || "launch_error" in dl || "launch failed" in dl || "not_found" in dl)
                     ) {
                         sawCastDashcastFailed = true
@@ -228,7 +250,12 @@ object LogCausalAnalyzer {
                         sawRtspRefused = true
                     }
                 }
-                "HLS", "MPEG_TS", "CAPTURE", "WS_MSE", "WS_DIRECT", "RTSP_SRV" -> {
+                "WS_DIRECT" -> {
+                    if (e.dir == SessionTimeline.Dir.ERR) {
+                        sawBrowserDirectFailed = true
+                    }
+                }
+                "HLS", "MPEG_TS", "CAPTURE", "WS_MSE", "RTSP_SRV" -> {
                     if (e.dir == SessionTimeline.Dir.ERR) {
                         sawEncoderErr = true
                     }
@@ -248,14 +275,20 @@ object LogCausalAnalyzer {
         }
 
         if (sawVpnIntercept) symptoms += WireSymptom.VPN_INTERCEPT
-        if (sawFairPlay && !vec.hasDlnaPort && !vec.hasTizenRemote && !vec.hasGoogleCast && !vec.hasWebOsSsap && !vec.hasHisenseVidaa && !vec.hasRokuEcp) {
+        if (sawFairPlay && !vec.hasAnyAutomatedOpenLane) {
             symptoms += WireSymptom.CLOSED_DRM_WALL
         }
         if (sawRtspRejected || (ir.pack.container == PackContainer.RTSP_RTP_H264 && (feedback == VisualFeedback.BLACK_SCREEN || feedback == VisualFeedback.NO_DISPLAY || feedback == VisualFeedback.ERROR))) {
             symptoms += WireSymptom.RTSP_REJECTED
         }
+        if (sawCastStreamingFailed || (ir.talk.protocol == TalkProtocol.GOOGLE_CAST_STREAMING && (feedback == VisualFeedback.BLACK_SCREEN || feedback == VisualFeedback.NO_DISPLAY || feedback == VisualFeedback.ERROR))) {
+            symptoms += WireSymptom.CAST_STREAMING_FAILED
+        }
         if (sawCastDashcastFailed) {
             symptoms += WireSymptom.CAST_DASHCAST_FAILED
+        }
+        if (sawBrowserDirectFailed || (ir.pack.container == PackContainer.DIRECT_FRAME_WS && (feedback == VisualFeedback.BLACK_SCREEN || feedback == VisualFeedback.LOADING || feedback == VisualFeedback.ERROR))) {
+            symptoms += WireSymptom.BROWSER_DIRECT_FAILED
         }
         if (nonZeroRangeCount > 0) symptoms += WireSymptom.TAIL_RANGE_SEEK_STORM
         if ("714" in soapErrors || "402" in soapErrors || "704" in soapErrors) {
@@ -326,10 +359,10 @@ object LogCausalAnalyzer {
 }
 
 /**
- * Automated ConduitCube self-healing engine (Batch 1).
+ * Automated ConduitCube self-healing engine (8-slot algebraic v2).
  *
  * When all top candidates fail, inspects the Master Log causal analyses across attempts,
- * diagnoses where ConduitCube's own 7-slot construction broke against the receiver's wire
+ * diagnoses where ConduitCube's own 8-slot construction broke against the receiver's wire
  * behavior, mutates SinkGlovebox + chamber quarantines surgically, and synthesizes strictly
  * novel CastPipelineIR candidates (capped at [MAX_HEAL_PASSES] passes; halts cleanly on hard walls).
  */
@@ -355,7 +388,7 @@ object MasterLogSelfHealer {
                 healedCandidates = emptyList(),
                 mutations = emptyList(),
                 summary = "Self-heal limit reached ($MAX_HEAL_PASSES passes) across ${attempts.size} attempts.",
-                blockerReason = "All automatic 7-slot repair passes exhausted. Check Master Log for exact receiver response."
+                blockerReason = "All automatic 8-slot repair passes exhausted. Check Master Log for exact receiver response."
             )
         }
 
@@ -377,15 +410,7 @@ object MasterLogSelfHealer {
         }
 
         // Hard wall #2: closed DRM receiver with no open protocol lanes
-        if ((vec.drmWallDetected || WireSymptom.CLOSED_DRM_WALL in allSymptoms) &&
-            !vec.hasDlnaPort &&
-            !vec.hasGoogleCast &&
-            !vec.hasTizenRemote &&
-            !vec.hasWebOsSsap &&
-            !vec.hasHisenseVidaa &&
-            !vec.hasRokuEcp &&
-            !(vec.hasAirPlayPorts && !vec.airPlayRequiresFairPlay)
-        ) {
+        if ((vec.drmWallDetected || WireSymptom.CLOSED_DRM_WALL in allSymptoms) && !vec.hasAnyAutomatedOpenLane) {
             val reason = "Receiver ${vec.displayLabel} enforces FairPlay/closed DRM with no open Cast, DLNA, browser, or unencrypted AirPlay port."
             return HealResult(
                 status = HealStatus.HARD_BLOCKED,
@@ -414,40 +439,56 @@ object MasterLogSelfHealer {
             return if (cur == "video/mpeg") "video/vnd.dlna.mpeg-tts" else "video/mpeg"
         }
 
-        // 0a. DLNA RTSP rejected -> permanently quarantine PACK_RTSP_RTP_H264 for this sink so Live TS/HLS takes over
+        // 0a. DLNA RTSP rejected -> quarantine CONT_RTSP_RTP_H264 so Live TS / HLS takes over
         if (WireSymptom.RTSP_REJECTED in allSymptoms) {
             nextChamber = CastEliminationChamber.quarantineSlotRecipe(
-                nextChamber, CastSlot.PACK, "PACK_RTSP_RTP_H264", "self_heal:rtsp_rejected"
+                nextChamber, CastSlot.PACK, "CONT_RTSP_RTP_H264", "self_heal:rtsp_rejected"
             )
-            mutations += "PACK quarantined PACK_RTSP_RTP_H264 (renderer ignored/rejected rtsp:// scheme)"
+            mutations += "CONT quarantined CONT_RTSP_RTP_H264 (renderer ignored/rejected rtsp:// scheme)"
         }
 
-        // 0b. Google Cast DashCast launch error -> quarantine DashCast TALK so CC1AD845 Default Media Receiver takes over
+        // 0b. Google Cast Streaming 0F5096E8 failed -> quarantine CTRL_CAST_STREAMING_0F5096E8 so CC1AD845 HLS/fMP4 takes over
+        if (WireSymptom.CAST_STREAMING_FAILED in allSymptoms) {
+            nextChamber = CastEliminationChamber.quarantineSlotRecipe(
+                nextChamber, CastSlot.TALK, "CTRL_CAST_STREAMING_0F5096E8", "self_heal:cast_streaming_failed"
+            )
+            mutations += "CTRL quarantined CTRL_CAST_STREAMING_0F5096E8 (falling back to CC1AD845 CORS HLS / fMP4)"
+        }
+
+        // 0c. Google Cast DashCast launch error -> quarantine CTRL_CAST_WEB_RECEIVER so CC1AD845 takes over
         if (WireSymptom.CAST_DASHCAST_FAILED in allSymptoms) {
             nextChamber = CastEliminationChamber.quarantineSlotRecipe(
-                nextChamber, CastSlot.TALK, "TALK_CAST_V2_DASHCAST_DIRECT", "self_heal:dashcast_launch_failed"
+                nextChamber, CastSlot.TALK, "CTRL_CAST_WEB_RECEIVER", "self_heal:dashcast_launch_failed"
             )
-            mutations += "TALK quarantined TALK_CAST_V2_DASHCAST_DIRECT (falling back to CC1AD845)"
+            mutations += "CTRL quarantined CTRL_CAST_WEB_RECEIVER (falling back to CC1AD845)"
+        }
+
+        // 0d. Brand-blind Browser EntropicDirect canvas failed -> quarantine CONT_DIRECT_FRAME_WS so ANY browser TV heals to MSE -> MJPEG
+        if (WireSymptom.BROWSER_DIRECT_FAILED in allSymptoms) {
+            nextChamber = CastEliminationChamber.quarantineSlotRecipe(
+                nextChamber, CastSlot.PACK, "CONT_DIRECT_FRAME_WS", "self_heal:browser_direct_failed"
+            )
+            mutations += "CONT quarantined CONT_DIRECT_FRAME_WS (healing browser surface to MSE / MJPEG)"
         }
 
         // 1. Tail Range seek storm -> ignore non-zero Range (return 200 live), omit DLNA.ORG_PN, quarantine sized 1h TS
         if (WireSymptom.TAIL_RANGE_SEEK_STORM in allSymptoms) {
             if (box.dlnaRangePolicy != "200_IGNORE") {
                 box = box.copy(dlnaRangePolicy = "200_IGNORE")
-                mutations += "SEND.rangePolicy -> 200_IGNORE (suppress receiver tail seek loop)"
+                mutations += "TX.rangePolicy -> 200_IGNORE (suppress receiver tail seek loop)"
                 slotsPatchedByGlovebox += CastSlot.SEND
             }
             if (!box.dlnaOmitOrgPn) {
                 box = box.copy(dlnaOmitOrgPn = true)
-                mutations += "PACK.didlMode -> LIVE_NO_PN (omit DLNA.ORG_PN)"
+                mutations += "CONT.didlMode -> LIVE_NO_PN (omit DLNA.ORG_PN)"
                 slotsPatchedByGlovebox += CastSlot.PACK
             }
             val sizedAttempt = attempts.any { it.ir.pack.container == PackContainer.MPEG_TS_SIZED_1H && WireSymptom.TAIL_RANGE_SEEK_STORM in it.analysis.symptoms }
             if (sizedAttempt) {
                 nextChamber = CastEliminationChamber.quarantineSlotRecipe(
-                    nextChamber, CastSlot.PACK, "PACK_MPEGTS_SIZED_1H", "self_heal:tail_range_seek_storm"
+                    nextChamber, CastSlot.PACK, "CONT_MPEGTS_SIZED_1H", "self_heal:tail_range_seek_storm"
                 )
-                mutations += "PACK quarantined PACK_MPEGTS_SIZED_1H (caused tail Range seeks)"
+                mutations += "CONT quarantined CONT_MPEGTS_SIZED_1H (caused tail Range seeks)"
             }
         }
 
