@@ -14,7 +14,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 interface ControlDriver {
     val mode: CastStreamHandler.Mode
     val tag: String
-    val stopServerOnOpenFailure: Boolean get() = true
     fun open(streamUrl: String, isStillValid: () -> Boolean): Pair<Boolean, String>
     fun close()
     fun isControlAlive(): Boolean = false

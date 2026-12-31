@@ -149,7 +149,6 @@ class CastLauncher(
                 val driver = object : ControlDriver {
                     override val mode = CastStreamHandler.Mode.GOOGLE_CAST
                     override val tag = "CAST_V2"
-                    override val stopServerOnOpenFailure = true
                     override fun open(streamUrl: String, isStillValid: () -> Boolean): Pair<Boolean, String> {
                         val outcome = if (isBrowserSurface) {
                             val appId = ir.talk.castAppId.ifBlank { CastV2Protocol.APP_DASHCAST }
@@ -179,7 +178,6 @@ class CastLauncher(
                 val driver = object : ControlDriver {
                     override val mode = CastStreamHandler.Mode.ROKU
                     override val tag = "ROKU_ECP"
-                    override val stopServerOnOpenFailure = true
                     override fun open(streamUrl: String, isStillValid: () -> Boolean): Pair<Boolean, String> {
                         val res = RokuEcpLauncher.launchStream(host, streamUrl, preferredChannelIds = chList, onLog = onProbeLog)
                         return res.ok to res.detail
@@ -339,14 +337,9 @@ class CastLauncher(
                     handler.emit(ProbeLevel.OK, driver.tag, detail)
                     onStartOutcome?.invoke(true, detail)
                 } else {
-                    if (driver.stopServerOnOpenFailure) {
-                        handler.emit(ProbeLevel.FAIL, driver.tag, detail)
-                        handler.stopMode(driver.mode, "${driver.tag} launch failed: $detail")
-                        onStartOutcome?.invoke(false, detail)
-                    } else {
-                        handler.emit(ProbeLevel.WARN, driver.tag, "$detail (server stays up at $streamUrl)")
-                        onStartOutcome?.invoke(false, detail)
-                    }
+                    handler.emit(ProbeLevel.FAIL, driver.tag, detail)
+                    handler.stopMode(driver.mode, "${driver.tag} launch failed: $detail")
+                    onStartOutcome?.invoke(false, detail)
                 }
             } catch (t: Throwable) {
                 runCatching { driver.close() }

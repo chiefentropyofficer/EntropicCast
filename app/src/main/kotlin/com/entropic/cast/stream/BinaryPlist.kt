@@ -3,21 +3,24 @@ package com.entropic.cast.stream
 import java.io.ByteArrayOutputStream
 
 /**
- * Minimal binary property list (bplist00) writer - exactly the schema the
- * classic AirPlay mirroring POST /stream body needs: dicts, arrays, strings
- * and 64-bit integers, with sorted dict keys and structural object dedup,
+ * Minimal binary property list (bplist00) writer + hardened reader - exactly the
+ * schema the classic AirPlay mirroring POST /stream body needs: dicts, arrays,
+ * strings and 64-bit integers, with sorted dict keys and structural object dedup,
  * the way Apple's own writer emits them (openairplay spec, screen mirroring
  * HTTP requests: "The client sends a binary property list").
  *
  * Format (Cross-Platform Property List, binary variant):
  *  - 8-byte magic "bplist00"
- *  - flattened object table; refs are 1 or 2 bytes depending on object count
+ *  - flattened object table; refs are 1/2/4/8 bytes depending on object count
  *  - dict keys sorted by key string (Apple's writer sorts)
  *  - offset table (1/2/4/8-byte entries) + 32-byte trailer carrying
  *    offsetSize, objectRefSize, numObjects, topObject, offsetTableOffset
  *
- * No reader lives here: parsing is asserted by the G0 test's own reader,
- * so a fixture regression shows up as a byte-level test failure.
+ * parse() is network-load-bearing: it decodes receiver replies on the AirPlay
+ * RTSP lane (GET /info, SETUP bodies, POST /stream responses), so it treats every
+ * input as hostile - counts multiply in Long before bounds checks (M-4), any
+ * single object larger than the whole input is rejected outright, and malformed
+ * input always yields null, never an exception or an overflowed allocation.
  */
 object BinaryPlist {
 
@@ -75,7 +78,14 @@ object BinaryPlist {
         val top = intern(root)
 
         // Pass 2: encode every object to bytes (refs resolved via the id map).
-        val refSize = if (objects.size < 256) 1 else 2
+        // Smallest ref width that fits the object table (L-16: 1/2/4/8 rather than
+        // just 1/2; the mirroring schema stays at 1, this only matters past 64K objects).
+        val refSize = when {
+            objects.size < 0x100 -> 1
+            objects.size < 0x10000 -> 2
+            objects.size < 0x100000000 -> 4
+            else -> 8
+        }
         val encoded = objects.map { encode(it, ids, refSize) }
 
         // Pass 3: offset table. Pick the smallest width that can address the
@@ -110,7 +120,12 @@ object BinaryPlist {
         return out.toByteArray()
     }
 
-    /** Safely decodes a bplist00 byte array (returns null on invalid/corrupted input). */
+    /**
+     * Safely decodes a bplist00 byte array (returns null on invalid/corrupted
+     * input, never throws). Hardened per M-4: counts multiply in Long and are
+     * checked against the offset table before any Int arithmetic or allocation,
+     * so hostile or truncated network input cannot overflow into allocations.
+     */
     fun parse(bytes: ByteArray): Value? {
         if (bytes.size < 40) return null
         val magic = String(bytes, 0, 8, Charsets.US_ASCII)
@@ -153,7 +168,11 @@ object BinaryPlist {
                 if (nBytes > 8 || pos + nBytes > offsetTableOffset.toInt()) return -1
                 val v = readBeLong(bytes, pos, nBytes)
                 pos += nBytes
-                return if (v in 0L..Int.MAX_VALUE.toLong()) v.toInt() else -1
+                // Cheap hard cap (M-4): every count consumer takes at least one byte per
+                // element, so any single object claiming more elements than the whole
+                // input has bytes is corrupt, whatever the site-specific multiplier.
+                if (v !in 0L..bytes.size.toLong()) return -1
+                return v.toInt()
             }
 
             return when (hi) {
@@ -183,19 +202,20 @@ object BinaryPlist {
                 }
                 0x4 -> {
                     val count = readCount()
-                    if (count < 0 || pos + count > offsetTableOffset.toInt()) return null
+                    if (count < 0 || count.toLong() > offsetTableOffset - pos) return null
                     Value.Data(bytes.copyOfRange(pos, pos + count))
                 }
                 0x5 -> {
                     val count = readCount()
-                    if (count < 0 || pos + count > offsetTableOffset.toInt()) return null
+                    if (count < 0 || count.toLong() > offsetTableOffset - pos) return null
                     Value.Str(String(bytes, pos, count, Charsets.US_ASCII))
                 }
                 0x6 -> {
                     val count = readCount()
-                    val byteLen = count * 2
-                    if (count < 0 || pos + byteLen > offsetTableOffset.toInt()) return null
-                    Value.Str(String(bytes, pos, byteLen, Charsets.UTF_16BE))
+                    if (count < 0) return null
+                    val byteLen = count.toLong() * 2L
+                    if (byteLen > offsetTableOffset - pos) return null
+                    Value.Str(String(bytes, pos, byteLen.toInt(), Charsets.UTF_16BE))
                 }
                 0x8 -> { // UID
                     val nBytes = lo + 1
@@ -204,7 +224,9 @@ object BinaryPlist {
                 }
                 0xA -> {
                     val count = readCount()
-                    if (count < 0 || pos + count * refSize > offsetTableOffset.toInt()) return null
+                    if (count < 0) return null
+                    val refsLen = count.toLong() * refSize
+                    if (refsLen > offsetTableOffset - pos) return null
                     val items = ArrayList<Value>(count)
                     for (i in 0 until count) {
                         val ref = readBeLong(bytes, pos + i * refSize, refSize).toInt()
@@ -215,9 +237,11 @@ object BinaryPlist {
                 }
                 0xD -> {
                     val count = readCount()
-                    if (count < 0 || pos + count * 2 * refSize > offsetTableOffset.toInt()) return null
+                    if (count < 0) return null
+                    val refsLen = count.toLong() * refSize
+                    if (refsLen * 2L > offsetTableOffset - pos) return null
                     val entries = ArrayList<Pair<String, Value>>(count)
-                    val valBase = pos + count * refSize
+                    val valBase = pos + refsLen.toInt()
                     for (i in 0 until count) {
                         val kRef = readBeLong(bytes, pos + i * refSize, refSize).toInt()
                         val vRef = readBeLong(bytes, valBase + i * refSize, refSize).toInt()
@@ -317,10 +341,8 @@ object BinaryPlist {
     }
 
     private fun putRef(out: ByteArrayOutputStream, ref: Int, refSize: Int) {
-        when (refSize) {
-            1 -> out.write(ref and 0xFF)
-            else -> { out.write((ref shr 8) and 0xFF); out.write(ref and 0xFF) }
-        }
+        // Big-endian, exactly refSize bytes wide (1/2/4/8 - see build()'s width pick).
+        for (s in 8 * (refSize - 1) downTo 0 step 8) out.write((ref ushr s) and 0xFF)
     }
 
     private fun writeBe64(out: ByteArrayOutputStream, v: Long) {

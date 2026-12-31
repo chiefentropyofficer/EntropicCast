@@ -128,6 +128,12 @@ object AirPlayOpenCrypto {
             z2 = z3
         }
         val res = x2.multiply(z2.modPow(P_MINUS_2, P)).mod(P)
+        // RFC 7748 section 6.1: abort when the shared secret is all zero (a
+        // small-order/low-order peer point). Callers treat this as a negotiation
+        // failure and never derive keys from the result (L-14). Public-key
+        // derivation (base point 9) can never produce zero, so this only fires
+        // for hostile or corrupted peer keys. RFC test vectors never hit it.
+        if (res == BigInteger.ZERO) throw IllegalStateException("X25519 all-zero shared secret")
         return toLittleEndian32(res)
     }
 

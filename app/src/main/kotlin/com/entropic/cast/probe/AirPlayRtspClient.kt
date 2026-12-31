@@ -34,7 +34,9 @@ class AirPlayRtspClient(
     @Volatile private var activeWire: RtspWire? = null
     @Volatile private var currentHost: String = ""
     @Volatile private var currentSessionId: String = ""
-    @Volatile private var cseq: Int = 1
+    // L-12: starts at 0 - nextCseq() pre-increments, so the first OPTIONS goes out as
+    // CSeq: 1, agreeing with AirPlayDynamicClient's sequence.
+    @Volatile private var cseq: Int = 0
     @Volatile private var handshakeAtMs: Long = 0L
     @Volatile private var lastResponseAtMs: Long = 0L
     @Volatile private var lastWireError: String? = null
@@ -66,7 +68,7 @@ class AirPlayRtspClient(
             val wire = RtspWire(s)
 
             synchronized(stateLock) {
-                cseq = 1
+                cseq = 0 // pre-increment counter: the first emitted CSeq of this session is 1
                 currentHost = host
                 currentSessionId = ""
                 lastWireError = null

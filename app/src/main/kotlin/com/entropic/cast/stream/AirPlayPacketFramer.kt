@@ -12,6 +12,12 @@ import java.io.ByteArrayOutputStream
  *   - 4..5:  payload type (0 = video AVCC, 1 = avcC codec data, 2 = heartbeat)
  *   - 6..7:  option (0x1e for heartbeat, 6 otherwise)
  *   - 8..15: 64-bit LE timestamp (microseconds or NTP Q32.32)
+ *
+ * This classic 128-byte TCP header layout and the selective per-type-0x00-only
+ * payload encryption (SPS/PPS type-0x01 travels unencrypted) were verified
+ * byte-for-byte against UxPlay's reference receiver (lib/raop_rtp_mirror.c),
+ * which parses exactly this layout - do NOT "fix" this into the modern 12-byte
+ * UDP mirroring packet format.
  */
 internal object AirPlayPacketFramer {
     const val HEADER_SIZE = 128

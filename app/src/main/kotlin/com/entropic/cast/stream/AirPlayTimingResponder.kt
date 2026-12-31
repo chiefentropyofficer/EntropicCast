@@ -7,6 +7,7 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.SocketException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
@@ -59,11 +60,16 @@ class AirPlayTimingResponder(
         }
         val shouldContinue = { startGen.get() == myGen }
         val timing = bindWithRetry(timingPort, "timing", shouldContinue) ?: return false
-        if (!shouldContinue()) { runCatching { timing.close() }; return false }
+        if (!shouldContinue()) {
+            runCatching { timing.close() }
+            releasePortOwnership(timingPort, null)
+            return false
+        }
         val control = if (controlPort != null) bindWithRetry(controlPort, "control", shouldContinue) else null
         if (!shouldContinue()) {
             runCatching { timing.close() }
             runCatching { control?.close() }
+            releasePortOwnership(timingPort, if (control != null) controlPort else null)
             return false
         }
         if (controlPort != null && control == null) {
@@ -73,6 +79,7 @@ class AirPlayTimingResponder(
             if (startGen.get() != myGen) {
                 runCatching { timing.close() }
                 runCatching { control?.close() }
+                releasePortOwnership(timingPort, if (control != null) controlPort else null)
                 return false
             }
             timingSocket = timing
@@ -102,6 +109,10 @@ class AirPlayTimingResponder(
         }
         runCatching { ts?.close() }
         runCatching { cs?.close() }
+        // L-10: release process-wide ownership of the ports this instance actually held,
+        // so the next responder can bind them.
+        if (ts != null) portOwned.remove(timingPort)
+        if (cs != null && controlPort != null) portOwned.remove(controlPort)
         if (wasRunning) {
             log(ProbeLevel.INFO, "AIRTIMING",
                 "Responder stopped (answered=${answered.get()} ignored=${ignored.get()})")
@@ -110,16 +121,28 @@ class AirPlayTimingResponder(
 
     fun isRunning(): Boolean = running.get()
 
-    /** SO_REUSEADDR with retry: five attempts, 100 ms doubling backoff, sliced for prompt cancel. */
+    /**
+     * SO_REUSEADDR with retry: five attempts, 100 ms doubling backoff, sliced for prompt
+     * cancel. The port is reserved process-wide up front (L-10) and released again on
+     * every path that does not leave a live bound socket behind.
+     */
     private fun bindWithRetry(
         port: Int,
         role: String,
         shouldContinue: () -> Boolean,
         attempts: Int = 5
     ): DatagramSocket? {
+        if (portOwned.putIfAbsent(port, true) != null) {
+            log(ProbeLevel.WARN, "AIRTIMING",
+                "another responder owns UDP $port; this session's timing polls will go unanswered")
+            return null
+        }
         var backoffMs = 100L
         repeat(attempts) {
-            if (!shouldContinue()) return null
+            if (!shouldContinue()) {
+                portOwned.remove(port)
+                return null
+            }
             var sock: DatagramSocket? = null
             try {
                 val ds = DatagramSocket(null)
@@ -140,15 +163,49 @@ class AirPlayTimingResponder(
                 backoffMs *= 2
             } catch (t: Throwable) {
                 runCatching { sock?.close() }
+                portOwned.remove(port)
                 throw t
             }
         }
+        portOwned.remove(port) // gave up after all attempts: free the reservation
         return null
+    }
+
+    /** Frees the process-wide reservation of the ports this instance actually bound (L-10). */
+    private fun releasePortOwnership(timingPort: Int, controlPort: Int?) {
+        portOwned.remove(timingPort)
+        if (controlPort != null) portOwned.remove(controlPort)
     }
 
     private fun serveLoop(socket: DatagramSocket, role: String) {
         val buf = ByteArray(2048)
         var logged = 0
+        // Timeline dumps are already prefix-capped at 64B; also rate-limit to
+        // ~30 dump lines/s per socket - surplus collapses into one count line.
+        var dumpWindowStartMs = 0L
+        var dumpsThisWindow = 0
+        var suppressedDumps = 0
+        fun flushSuppressedDumps() {
+            if (suppressedDumps > 0) {
+                com.entropic.cast.log.SessionTimeline.rx("AIRTIMING_$role", "...(+$suppressedDumps more polls, hex dump suppressed)")
+                suppressedDumps = 0
+            }
+        }
+        fun dumpBudgetAllows(): Boolean {
+            val nowMs = System.currentTimeMillis()
+            if (dumpWindowStartMs == 0L || nowMs - dumpWindowStartMs >= 1000L) {
+                flushSuppressedDumps()
+                dumpWindowStartMs = nowMs
+                dumpsThisWindow = 0
+            }
+            return if (dumpsThisWindow < MAX_TIMELINE_DUMPS_PER_SEC) {
+                dumpsThisWindow++
+                true
+            } else {
+                suppressedDumps++
+                false
+            }
+        }
         while (running.get() && !socket.isClosed) {
             val pkt = DatagramPacket(buf, buf.size)
             try {
@@ -161,8 +218,10 @@ class AirPlayTimingResponder(
             val recvQ = q3232(clock())
             val xmitQ = nextXmitQ(recvQ)
             val reply = buildReply(request, pkt.length, recvQ, xmitQ)
-            val rxDump = com.entropic.cast.log.SessionTimeline.formatHexAndText(request, 0, pkt.length, 64)
-            com.entropic.cast.log.SessionTimeline.rx("AIRTIMING_$role", "from=${pkt.address?.hostAddress}:${pkt.port} $rxDump")
+            if (dumpBudgetAllows()) {
+                val rxDump = com.entropic.cast.log.SessionTimeline.formatHexAndText(request, 0, pkt.length, 64)
+                com.entropic.cast.log.SessionTimeline.rx("AIRTIMING_$role", "from=${pkt.address?.hostAddress}:${pkt.port} $rxDump")
+            }
             if (reply != null) {
                 val sent = runCatching {
                     socket.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
@@ -170,8 +229,10 @@ class AirPlayTimingResponder(
                 }.getOrDefault(false)
                 if (sent) {
                     answered.incrementAndGet()
-                    val txDump = com.entropic.cast.log.SessionTimeline.formatHexAndText(reply, 0, reply.size, 64)
-                    com.entropic.cast.log.SessionTimeline.tx("AIRTIMING_$role", "to=${pkt.address?.hostAddress}:${pkt.port} $txDump")
+                    if (dumpBudgetAllows()) {
+                        val txDump = com.entropic.cast.log.SessionTimeline.formatHexAndText(reply, 0, reply.size, 64)
+                        com.entropic.cast.log.SessionTimeline.tx("AIRTIMING_$role", "to=${pkt.address?.hostAddress}:${pkt.port} $txDump")
+                    }
                 } else {
                     ignored.incrementAndGet()
                 }
@@ -181,6 +242,7 @@ class AirPlayTimingResponder(
             logged++
             if (logged <= 8 || logged % 100 == 0) logPacket(role, logged, pkt, request, reply)
         }
+        flushSuppressedDumps()
     }
 
     /**
@@ -275,6 +337,18 @@ class AirPlayTimingResponder(
         private const val RAOP_LEN = 32
         private const val NTP_CLASSIC_LEN = 48
         private const val NTP_EXT_LEN = 64
+
+        /** Timeline hex-dump budget per responder socket (rx + tx combined). */
+        private const val MAX_TIMELINE_DUMPS_PER_SEC = 30
+
+        /**
+         * Process-wide per-port ownership (L-10): keys are UDP ports currently held by
+         * a live responder's bound socket. SO_REUSEADDR would let a second instance
+         * co-bind the same port silently and then go deaf, so binding is refused instead.
+         * Keyed per port - separate responders legitimately own 42031/42030 and 7010
+         * at the same time (classic mirroring runs both).
+         */
+        private val portOwned = ConcurrentHashMap<Int, Boolean>()
 
         /** Nanoseconds -> 64-bit big-endian Q32.32 timestamp word (clamped non-negative; epoch arbitrary). */
         internal fun q3232(nanos: Long): Long {

@@ -67,6 +67,20 @@ class ClassicMirrorClient(
                         "POST /stream (${body.size}B plist) -> NON-2XX ${postReply.statusLine} (body=${postReply.bodyBytesConsumed}B)"
                     }
                 )
+                // The reply body is a binary plist carrying the negotiated mirroring
+                // version - log it when parseable, never fail on an unparsable body.
+                runCatching {
+                    val replyDict = BinaryPlist.parse(postReply.body) as? BinaryPlist.Value.Dict
+                    if (replyDict != null) {
+                        val major = replyDict.getInt("major")
+                        val minor = replyDict.getInt("minor")
+                        if (major != null || minor != null) {
+                            val verMsg = "Mirror version negotiated: major=${major ?: "?"} minor=${minor ?: "?"}"
+                            com.entropic.cast.log.SessionTimeline.rx("AIRMIRROR_STREAM", verMsg)
+                            log(ProbeLevel.INFO, "AIRMIRROR", verMsg)
+                        }
+                    }
+                }
             } else {
                 log(
                     ProbeLevel.WARN, "AIRMIRROR",
@@ -96,6 +110,39 @@ class ClassicMirrorClient(
         Thread({
             val buf = ByteArray(1024)
             var closeReason: String? = null
+            // Cap wire dumps at a 64-byte prefix and ~30 timeline lines/s; surplus
+            // chunks collapse into a single count line per one-second window.
+            var dumpWindowStartMs = 0L
+            var dumpsThisWindow = 0
+            var suppressedDumps = 0
+            fun flushSuppressedDumps() {
+                if (suppressedDumps > 0) {
+                    com.entropic.cast.log.SessionTimeline.rx(
+                        "AIRPLAY_7100_RX",
+                        "...(+$suppressedDumps more chunks, hex dump suppressed)",
+                        connId
+                    )
+                    suppressedDumps = 0
+                }
+            }
+            fun dumpChunk(len: Int) {
+                val nowMs = System.currentTimeMillis()
+                if (dumpWindowStartMs == 0L || nowMs - dumpWindowStartMs >= 1000L) {
+                    flushSuppressedDumps()
+                    dumpWindowStartMs = nowMs
+                    dumpsThisWindow = 0
+                }
+                if (dumpsThisWindow < MAX_WIRE_DUMPS_PER_SECOND) {
+                    dumpsThisWindow++
+                    com.entropic.cast.log.SessionTimeline.rx(
+                        "AIRPLAY_7100_RX",
+                        com.entropic.cast.log.SessionTimeline.formatHexAndText(buf, 0, len, 64),
+                        connId
+                    )
+                } else {
+                    suppressedDumps++
+                }
+            }
             try {
                 val input = sock.getInputStream()
                 while (!sock.isClosed) {
@@ -106,11 +153,7 @@ class ClassicMirrorClient(
                         break
                     }
                     if (n > 0) {
-                        com.entropic.cast.log.SessionTimeline.rx(
-                            "AIRPLAY_7100_RX",
-                            com.entropic.cast.log.SessionTimeline.formatHexAndText(buf, 0, n),
-                            connId
-                        )
+                        dumpChunk(n)
                     }
                 }
             } catch (t: Throwable) {
@@ -119,6 +162,7 @@ class ClassicMirrorClient(
                     closeReason = "TCP 7100 read error: ${t.message ?: t.javaClass.simpleName}"
                 }
             }
+            flushSuppressedDumps()
             if (closeReason != null && !sock.isClosed) {
                 runCatching { sock.close() }
                 onClosed?.invoke(closeReason)
@@ -146,6 +190,7 @@ class ClassicMirrorClient(
             "Host: $host:$port\r\n" +
             "User-Agent: $USER_AGENT\r\n" +
             "X-Apple-Device-ID: 0x$deviceId\r\n" +
+            "Content-Type: application/x-apple-binary-plist\r\n" +
             "Content-Length: ${plist.size}\r\n" +
             "\r\n").toByteArray(Charsets.US_ASCII)
         val out = ByteArrayOutputStream(head.size + plist.size)
@@ -174,12 +219,17 @@ class ClassicMirrorClient(
         )
     }
 
-    internal data class HttpReply(val statusLine: String, val bodyBytesConsumed: Int)
+    internal data class HttpReply(
+        val statusLine: String,
+        val bodyBytesConsumed: Int,
+        /** Declared response body, captured (bounded by Content-Length) instead of discarded. */
+        val body: ByteArray = ByteArray(0)
+    )
 
     /**
-     * Reads the HTTP response head (up to \r\n\r\n) and consumes any declared
-     * Content-Length body within the socket's soTimeout; returns null when the
-     * receiver stayed silent.
+     * Reads the HTTP response head (up to \r\n\r\n) and captures any declared
+     * Content-Length body (bounded by [MAX_BODY_BYTES]) within the socket's
+     * soTimeout; returns null when the receiver stayed silent.
      */
     internal fun readHttpResponse(input: InputStream): HttpReply? {
         return try {
@@ -211,16 +261,22 @@ class ClassicMirrorClient(
                 ?.coerceIn(0, MAX_BODY_BYTES)
                 ?: 0
             var consumed = 0
+            var body = ByteArray(0)
             if (contentLength > 0) {
-                val skipBuf = ByteArray(minOf(contentLength, 1024))
+                // The POST /stream reply body is a binary plist with the negotiated
+                // mirroring version - capture it (bounded as before) instead of skipping.
+                val sink = ByteArrayOutputStream(contentLength)
+                val readBuf = ByteArray(minOf(contentLength, 1024))
                 while (consumed < contentLength) {
-                    val toRead = minOf(skipBuf.size, contentLength - consumed)
-                    val n = input.read(skipBuf, 0, toRead)
+                    val toRead = minOf(readBuf.size, contentLength - consumed)
+                    val n = input.read(readBuf, 0, toRead)
                     if (n < 0) break
+                    sink.write(readBuf, 0, n)
                     consumed += n
                 }
+                body = sink.toByteArray()
             }
-            HttpReply(status, consumed)
+            HttpReply(status, consumed, body)
         } catch (_: Throwable) {
             null
         }
@@ -243,6 +299,9 @@ class ClassicMirrorClient(
         private const val READ_TIMEOUT_MS = 1200
         private const val MAX_HEADER_BYTES = 4096
         private const val MAX_BODY_BYTES = 65536
+
+        /** Timeline hex-dump budget for the 7100 RX monitor. */
+        private const val MAX_WIRE_DUMPS_PER_SECOND = 30
         private const val LATENCY_MS = 90
         private const val USER_AGENT_VERSION = "220.68"
         private const val USER_AGENT = "AirPlay/$USER_AGENT_VERSION"

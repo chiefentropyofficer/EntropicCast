@@ -12,6 +12,7 @@ import java.net.Socket
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 
 /**
@@ -46,14 +47,22 @@ class AirPlayDynamicClient(
 
     private val ioLock = Any()
     private val connected = AtomicBoolean(false)
+    /** True while a negotiation or keepalive owns the control wire (M-6: keeps teardown
+     *  from splicing TEARDOWN into an in-flight request/response exchange). */
+    private val ioInFlight = AtomicBoolean(false)
+    /** RTSP CSeq counter, atomic: the teardown thread and a new negotiation both emit (M-6). */
+    private val cseq = AtomicInteger(1)
+    /** Receiver-assigned RTSP session id from the latest SETUP response (M-5). */
+    @Volatile private var rtspSession: String = ""
     @Volatile private var controlSocket: Socket? = null
     @Volatile private var controlWire: ControlWire? = null
+    /** Mirroring data socket, tracked so every failure/teardown path closes it (M-6). */
+    @Volatile private var dataSocket: Socket? = null
     @Volatile private var rtspUri: String = ""
     @Volatile private var sessionUuid: String = ""
     @Volatile private var deviceMac: String = ""
     @Volatile private var dacpId: String = ""
     @Volatile private var activeRemote: String = ""
-    @Volatile private var cseq: Int = 1
 
     fun isConnected(): Boolean = connected.get() && controlSocket?.isClosed == false
 
@@ -89,8 +98,10 @@ class AirPlayDynamicClient(
         dacpId = dacp
         activeRemote = remoteId
         rtspUri = uri
-        cseq = 1
+        cseq.set(1)
+        rtspSession = ""
 
+        ioInFlight.set(true) // M-6: disconnect() must not splice TEARDOWN into this negotiation
         var sock: Socket? = null
         try {
             log(ProbeLevel.STEP, "AIRPLAY_DYN", "Connecting dynamic AirPlay RTSP $targetHost:$rtspPort (hap=$preferHapTransient encVid=$encryptVideo)...")
@@ -104,7 +115,8 @@ class AirPlayDynamicClient(
                 sock = ns
                 controlSocket = ns
                 controlWire = nw
-                cseq = 1
+                cseq.set(1)
+                rtspSession = "" // fresh TCP connection = fresh RTSP session
                 return ns to nw
             }
             var wire = openFreshControl().second
@@ -299,6 +311,7 @@ class AirPlayDynamicClient(
 
             // --- Stage 6: Open raw TCP mirroring data socket to host:dataPort ---
             val dataSock = Socket()
+            dataSocket = dataSock // track before connect so failure paths close it (M-6)
             dataSock.tcpNoDelay = true
             dataSock.connect(InetSocketAddress(targetHost, dataPort), 3_000)
             dataSock.soTimeout = 0
@@ -336,6 +349,8 @@ class AirPlayDynamicClient(
             )
         } catch (t: Throwable) {
             failDynamic(sock, "Dynamic AirPlay error: ${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            ioInFlight.set(false)
         }
     }
 
@@ -347,18 +362,23 @@ class AirPlayDynamicClient(
             if (!connected.get()) {
                 false
             } else {
-                runCatching {
-                    val resp = sendRtsp(wire, "POST", "/feedback", null, ByteArray(0), devHex)
-                        ?: return@runCatching false
-                    if (resp.statusCode in 200..299) {
-                        true
-                    } else if (resp.statusCode == 404 || resp.statusCode == 405 || resp.statusCode == 501) {
-                        val opt = sendRtsp(wire, "OPTIONS", "*", null, ByteArray(0), devHex)
-                        opt != null && opt.statusCode in 200..299
-                    } else {
-                        false
-                    }
-                }.getOrDefault(false)
+                ioInFlight.set(true) // M-6: keep disconnect() from splicing TEARDOWN into this exchange
+                try {
+                    runCatching {
+                        val resp = sendRtsp(wire, "POST", "/feedback", null, ByteArray(0), devHex)
+                            ?: return@runCatching false
+                        if (resp.statusCode in 200..299) {
+                            true
+                        } else if (resp.statusCode == 404 || resp.statusCode == 405 || resp.statusCode == 501) {
+                            val opt = sendRtsp(wire, "OPTIONS", "*", null, ByteArray(0), devHex)
+                            opt != null && opt.statusCode in 200..299
+                        } else {
+                            false
+                        }
+                    }.getOrDefault(false)
+                } finally {
+                    ioInFlight.set(false)
+                }
             }
         }
     }
@@ -369,10 +389,17 @@ class AirPlayDynamicClient(
         val wire = controlWire
         val uri = rtspUri
         val devHex = deviceMac.replace(":", "")
+        val dataSock = dataSocket
         controlSocket = null
         controlWire = null
+        dataSocket = null
+        // M-6: the data socket is a teardown path too; close is idempotent with the
+        // session's own MirrorLink close.
+        runCatching { dataSock?.close() }
         if (!wasConn && sock == null) return
-        if (wire != null && sock != null && !sock.isClosed) {
+        // M-6: while a negotiation/keepalive owns the wire, skip TEARDOWN entirely -
+        // closing the control socket below aborts the in-flight exchange instead.
+        if (wire != null && sock != null && !sock.isClosed && !ioInFlight.get()) {
             Thread({
                 synchronized(wire) {
                     try {
@@ -442,7 +469,11 @@ class AirPlayDynamicClient(
 
         val serverDhPub = pv1Resp.body.copyOfRange(0, 32)
         val encServerSig = pv1Resp.body.copyOfRange(32, 96)
-        val sharedSecret = AirPlayOpenCrypto.x25519(clientDhPriv, serverDhPub)
+        // L-14: x25519 aborts on an all-zero shared secret (RFC 7748 6.1, small-order
+        // peer point) - treat that as a pair-verify negotiation failure, never
+        // derive keys from it.
+        val sharedSecret = runCatching { AirPlayOpenCrypto.x25519(clientDhPriv, serverDhPub) }
+            .getOrElse { return PairingOutcome(false, detail = "pair-verify aborted: ${it.message}") }
         val aes = AirPlayOpenCrypto.derivePairVerifyAes(sharedSecret)
         val ctr = AirPlayOpenCrypto.newAesCtrCipher(aes.key16, aes.iv16, encrypt = true)
 
@@ -572,11 +603,20 @@ class AirPlayDynamicClient(
     ): RtspResp? {
         val sb = StringBuilder(256)
         sb.append("$method $target RTSP/1.0\r\n")
-        sb.append("CSeq: ${cseq++}\r\n")
+        sb.append("CSeq: ${cseq.getAndIncrement()}\r\n")
         sb.append("X-Apple-Device-ID: 0x$devHex\r\n")
         sb.append("DACP-ID: $dacpId\r\n")
         sb.append("Active-Remote: $activeRemote\r\n")
         sb.append("User-Agent: AirPlay/320.20\r\n")
+        // M-5: echo the receiver-assigned session id on the requests that carry one
+        // (mirrors AirPlayRtspClient's RECORD/TEARDOWN handling).
+        val session = rtspSession
+        if (session.isNotEmpty() &&
+            (method == "RECORD" || method == "TEARDOWN" || method == "SET_PARAMETER" ||
+                (method == "POST" && target == "/feedback"))
+        ) {
+            sb.append("Session: $session\r\n")
+        }
         if (!contentType.isNullOrBlank()) {
             sb.append("Content-Type: $contentType\r\n")
         }
@@ -586,10 +626,10 @@ class AirPlayDynamicClient(
         System.arraycopy(headBytes, 0, full, 0, headBytes.size)
         if (body.isNotEmpty()) System.arraycopy(body, 0, full, headBytes.size, body.size)
         wire.write(full)
-        return readRtspResponse(wire)
+        return readRtspResponse(wire, method)
     }
 
-    private fun readRtspResponse(wire: ControlWire): RtspResp? {
+    private fun readRtspResponse(wire: ControlWire, method: String): RtspResp? {
         var statusLine = ""
         var blanks = 0
         while (true) {
@@ -611,8 +651,17 @@ class AirPlayDynamicClient(
                 headers[line.substring(0, idx).trim().lowercase(Locale.ROOT)] = line.substring(idx + 1).trim()
             }
         }
-        val contentLen = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 262_144) ?: 0
+        val declaredLen = headers["content-length"]?.toIntOrNull() ?: 0
+        if (declaredLen > MAX_BODY_BYTES) {
+            // L-13: cap raised to 1 MiB (matches AirPlayRtspClient) and truncation is loud.
+            log(ProbeLevel.WARN, "AIRPLAY_DYN", "Response Content-Length $declaredLen exceeds ${MAX_BODY_BYTES}B cap; truncating body")
+        }
+        val contentLen = declaredLen.coerceIn(0, MAX_BODY_BYTES)
         val body = if (contentLen > 0) wire.readExact(contentLen) ?: return null else ByteArray(0)
+        // M-5: SETUP establishes the RTSP session id echoed on RECORD/feedback/SET_PARAMETER/TEARDOWN.
+        if (method == "SETUP") {
+            rtspSession = headers["session"]?.substringBefore(';')?.trim().orEmpty()
+        }
         return RtspResp(code, statusLine, headers, body)
     }
 
@@ -683,6 +732,31 @@ class AirPlayDynamicClient(
         Thread({
             val buf = ByteArray(1024)
             var reason: String? = null
+            // L-15: cap wire dumps at a 64-byte prefix and ~30 timeline lines/s;
+            // surplus chunks collapse into a single count line per one-second window.
+            var dumpWindowStartMs = 0L
+            var dumpsThisWindow = 0
+            var suppressedDumps = 0
+            fun flushSuppressedDumps() {
+                if (suppressedDumps > 0) {
+                    SessionTimeline.rx("AIRPLAY_DYN_RX", "...(+$suppressedDumps more chunks, hex dump suppressed)", connId)
+                    suppressedDumps = 0
+                }
+            }
+            fun dumpChunk(len: Int) {
+                val nowMs = System.currentTimeMillis()
+                if (dumpWindowStartMs == 0L || nowMs - dumpWindowStartMs >= 1000L) {
+                    flushSuppressedDumps()
+                    dumpWindowStartMs = nowMs
+                    dumpsThisWindow = 0
+                }
+                if (dumpsThisWindow < MAX_WIRE_DUMPS_PER_SECOND) {
+                    dumpsThisWindow++
+                    SessionTimeline.rx("AIRPLAY_DYN_RX", SessionTimeline.formatHexAndText(buf, 0, len, 64), connId)
+                } else {
+                    suppressedDumps++
+                }
+            }
             try {
                 val inp = sock.getInputStream()
                 while (!sock.isClosed) {
@@ -693,7 +767,7 @@ class AirPlayDynamicClient(
                         break
                     }
                     if (n > 0) {
-                        SessionTimeline.rx("AIRPLAY_DYN_RX", SessionTimeline.formatHexAndText(buf, 0, n), connId)
+                        dumpChunk(n)
                     }
                 }
             } catch (t: Throwable) {
@@ -702,6 +776,7 @@ class AirPlayDynamicClient(
                     reason = "AirPlay dataPort $port error: ${t.message}"
                 }
             }
+            flushSuppressedDumps()
             if (reason != null && !sock.isClosed) {
                 runCatching { sock.close() }
                 onClosed?.invoke(reason)
@@ -713,7 +788,10 @@ class AirPlayDynamicClient(
         connected.set(false)
         controlSocket = null
         controlWire = null
+        val ds = dataSocket
+        dataSocket = null
         runCatching { sock?.close() }
+        runCatching { ds?.close() } // M-6: the data socket leaks otherwise; close is idempotent
         log(if (drmWall) ProbeLevel.WARN else ProbeLevel.FAIL, "AIRPLAY_DYN", msg)
         return DynamicSessionResult(false, drmWall = drmWall, summary = msg)
     }
@@ -724,5 +802,11 @@ class AirPlayDynamicClient(
 
     companion object {
         private val STATUS_RX = Regex("^(?:RTSP|HTTP)/\\d+\\.\\d+\\s+(\\d{3})", RegexOption.IGNORE_CASE)
+
+        /** Response body cap (L-13): 1 MiB, matching AirPlayRtspClient's sane maximum. */
+        private const val MAX_BODY_BYTES = 1_048_576
+
+        /** Timeline hex-dump budget per monitor site (L-15). */
+        private const val MAX_WIRE_DUMPS_PER_SECOND = 30
     }
 }
