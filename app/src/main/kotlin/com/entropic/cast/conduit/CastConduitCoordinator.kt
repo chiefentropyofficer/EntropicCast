@@ -120,6 +120,9 @@ class CastConduitCoordinator(
     private val triedIrHashes = LinkedHashSet<String>()
     private val attemptLedger = ArrayList<AttemptRecord>()
     private var sessionHealPass: Int = 0
+
+    /** Monotonic per-target sequence for attempt feedback commits (lost-update guard). */
+    private var feedbackSeq: Long = 0L
     private var lastHealBanner: String = ""
     private var lastBlockerReason: String = ""
     private var captureSourceMode: CaptureSource = CaptureSource.LIVE_SCREEN
@@ -146,7 +149,19 @@ class CastConduitCoordinator(
      */
     fun onProbeSnapshot(snap: SinkProbeSnapshot, link: ActiveWifiLink): ConduitUiSnapshot {
         val myGen = synchronized(lock) { ++targetGen }
-        val fp = SinkFingerprint.compute(snap)
+        var fp = SinkFingerprint.compute(snap)
+        // Fingerprint stability: a flaky probe that loses the device's stable identity
+        // (SSDP/UDN and mDNS both unanswered) would re-key all per-sink persistence to a
+        // host-IP fingerprint — silently orphaning the sealed Primary, Elimination Chamber
+        // history, and glovebox of the same physical receiver. Reconcile to the persisted
+        // identity for this host when one exists.
+        if (SinkFingerprint.isHostFallback(snap)) {
+            val stableFp = CastAdapterStore.findStableFingerprintByHost(context, snap.targetHost)
+            if (stableFp != null && stableFp != fp) {
+                log(ProbeLevel.INFO, "CONDUIT_PROBE", "Fingerprint reconciled to persisted identity for ${snap.targetHost} (host-IP fallback avoided)")
+                fp = stableFp
+            }
+        }
         val enc = CodecToolbox.discoverVideoEncoders(CodecToolbox.MIME_AVC, 1280, 720).firstOrNull()
         val label = snap.upnpFriendlyName
             .ifBlank { snap.tizenModel }
@@ -636,6 +651,7 @@ class CastConduitCoordinator(
         detail: String = ""
     ): FeedbackOutcome {
         val myGen: Long
+        val myFeedbackSeq: Long
         val vec: SinkVector
         val chamber: CastEliminationChamberState
         val glovebox: SinkGlovebox
@@ -644,6 +660,7 @@ class CastConduitCoordinator(
             vec = lastVector ?: return FeedbackOutcome.NoActive
             if (vec.fingerprint != launch.ir.fingerprint) return FeedbackOutcome.NoActive
             myGen = targetGen
+            myFeedbackSeq = ++feedbackSeq
             chamber = lastChamber ?: CastEliminationChamber.load(context, vec.fingerprint)
             glovebox = lastGlovebox ?: SinkGloveboxStore.load(context, vec.fingerprint)
             capSrc = captureSourceMode
@@ -714,9 +731,29 @@ class CastConduitCoordinator(
         val triedHashesSnapshot: Set<String>
         val nextHealPass: Int
         val shouldExpandFastPath: Boolean
+        var chamberCommitted = updatedChamber
+        var chamberNeedsResave = false
         synchronized(lock) {
             if (targetGen != myGen) return FeedbackOutcome.NoActive
-            lastChamber = updatedChamber
+            if (feedbackSeq != myFeedbackSeq) {
+                // Lost-update guard: a concurrent feedback for this SAME target committed
+                // between our snapshot and this commit. Re-apply this attempt's failure on
+                // top of the newer chamber instead of clobbering its quarantines.
+                val latest = lastChamber
+                if (latest != null) {
+                    val reapplied = CastEliminationChamber.recordFailure(
+                        state = latest,
+                        adapter = launch.adapter,
+                        vec = vec,
+                        feedback = feedback,
+                        detail = detail.ifBlank { analysis.summary },
+                        causalSlots = analysis.causalSlots
+                    )
+                    chamberCommitted = reapplied.first
+                    chamberNeedsResave = true
+                }
+            }
+            lastChamber = chamberCommitted
             triedIrHashes += launch.ir.irHash
             attemptLedger += record
             activeDeck = activeDeck.mapIndexed { idx, e ->
@@ -733,6 +770,10 @@ class CastConduitCoordinator(
             currentLedgerSnapshot = attemptLedger.toList()
             triedHashesSnapshot = triedIrHashes.toSet()
             nextHealPass = sessionHealPass + 1
+        }
+        if (chamberNeedsResave) {
+            CastEliminationChamber.save(context, chamberCommitted)
+            SessionTimeline.state("CONDUIT_AUDIT", "Chamber re-merged after concurrent feedback (lost-update guard)")
         }
 
         if (shouldExpandFastPath) {
@@ -772,7 +813,7 @@ class CastConduitCoordinator(
 
         val healResult = MasterLogSelfHealer.heal(
             vec = vec,
-            chamber = updatedChamber,
+            chamber = chamberCommitted,
             glovebox = glovebox,
             attempts = currentLedgerSnapshot,
             healPass = nextHealPass,
@@ -948,8 +989,14 @@ class CastConduitCoordinator(
 
     fun saveCustomCastAppId(appId: String): ConduitUiSnapshot {
         val clean = appId.trim()
-        val vec = synchronized(lock) { lastVector } ?: return snapshot()
-        val existing = synchronized(lock) { lastGlovebox } ?: SinkGloveboxStore.load(context, vec.fingerprint)
+        val myGen: Long
+        val vec: SinkVector
+        val existing: SinkGlovebox
+        synchronized(lock) {
+            vec = lastVector ?: return snapshot()
+            myGen = targetGen
+            existing = lastGlovebox ?: SinkGloveboxStore.load(context, vec.fingerprint)
+        }
         val updated = existing.copy(
             castCustomAppId = clean,
             updatedAtMs = System.currentTimeMillis()
@@ -957,9 +1004,12 @@ class CastConduitCoordinator(
         SinkGloveboxStore.save(context, updated)
         val shouldResolve: Boolean
         synchronized(lock) {
-            if (lastVector?.fingerprint == vec.fingerprint) {
+            // Generation guard (not just fingerprint): if this sink was re-probed while the
+            // settings pane was open, do NOT overwrite the fresh probe vector with our stale
+            // snapshot — only patch the single field we own.
+            if (targetGen == myGen && lastVector?.fingerprint == vec.fingerprint) {
                 lastGlovebox = updated
-                lastVector = vec.copy(customCastAppId = clean)
+                lastVector = lastVector?.copy(customCastAppId = clean) ?: vec.copy(customCastAppId = clean)
                 shouldResolve = solvedForCurrentTarget
             } else {
                 shouldResolve = false
@@ -980,6 +1030,18 @@ class CastConduitCoordinator(
         capSrc: CaptureSource
     ): List<CompiledCastAdapter> {
         if (sealed == null || !sealed.scorecard.sightGatePassed || sealed.chosenRecipeIds.isEmpty()) {
+            return compiledCandidates
+        }
+        // Chamber reconciliation: a sealed Primary whose own recipes were later quarantined
+        // or whose adapter was marked failed must NOT be re-pinned ahead of healthy
+        // candidates — otherwise a permanently broken sealed lane (firmware/network change)
+        // is re-proposed at rank #1 forever, with no escape short of an app-data wipe.
+        val sealedRecipeEliminated = sealed.chosenRecipeIds.any { (slot, id) ->
+            slot != CastSlot.LINK && chamber.isQuarantined(slot, id)
+        }
+        if (sealedRecipeEliminated || chamber.isAdapterFailed(sealed.adapterKey)) {
+            SessionTimeline.state("CONDUIT_SEALED", "Sealed Primary skipped: its lane is quarantined/failed in the Elimination Chamber")
+            log(ProbeLevel.WARN, "CONDUIT_SEALED", "Sealed Primary not promoted (eliminated by chamber) — re-verify via Sight Gate to re-seal")
             return compiledCandidates
         }
         val existingIdx = compiledCandidates.indexOfFirst { isSealedAdapterMatch(it, sealed) }

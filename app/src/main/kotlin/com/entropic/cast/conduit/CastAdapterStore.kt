@@ -55,9 +55,33 @@ object CastAdapterStore {
         return f.isFile && f.length() >= 16L
     }
 
-    fun needsBuild(context: Context, fingerprint: String): Boolean {
-        val primary = loadPrimary(context, fingerprint) ?: return true
-        return !primary.scorecard.sightGatePassed
+    /**
+     * Fingerprint reconciliation: returns the persisted sink fingerprint whose stored
+     * [SinkVector] lives at [host] AND carries a stable device identity (UDN / mDNS deviceid /
+     * ATV cert CN). Called only when a fresh probe fell back to host-IP keying
+     * ([SinkFingerprint.isHostFallback]) so one flaky probe cannot silently orphan the sealed
+     * Primary, Elimination Chamber history, and glovebox of the same physical receiver.
+     */
+    fun findStableFingerprintByHost(context: Context, host: String): String? = synchronized(storeLock) {
+        if (host.isBlank()) return null
+        val sinksRoot = File(File(rootDir(context), SINKS_DIR), "")
+        val dirs = runCatching { sinksRoot.listFiles()?.toList() }.getOrNull() ?: return null
+        for (d in dirs) {
+            val f = File(d, PRIMARY_FILE)
+            if (!f.isFile || f.length() < 16L) continue
+            val adapter = runCatching {
+                ResolvedCastAdapter.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+            }.getOrNull() ?: continue
+            val sink = adapter.sink
+            if (!sink.targetHost.trim().equals(host.trim(), ignoreCase = true)) continue
+            val mdnsDeviceId = sink.mdnsTxt["deviceid"]?.trim().orEmpty()
+                .ifBlank { sink.mdnsReplies.firstOrNull { it.contains("deviceid=", ignoreCase = true) }.orEmpty() }
+            val hasStrongIdentity = sink.upnpUdn.isNotBlank() ||
+                mdnsDeviceId.isNotBlank() ||
+                sink.androidTvCertCn.isNotBlank()
+            if (hasStrongIdentity) return adapter.fingerprint
+        }
+        return null
     }
 
     /** Atomically rotates any existing Primary -> .prev, writes the new Primary, and updates Blueprint if verified. */
@@ -69,9 +93,11 @@ object CastAdapterStore {
             primary.parentFile?.mkdirs()
             if (primary.isFile && primary.length() >= 16L) {
                 val prevText = primary.readText(Charsets.UTF_8)
-                if (atomicWriteText(prev, prevText)) {
-                    rotated = true
-                }
+                // Never destroy the only known-good Primary: if the .prev rotation fails
+                // (disk-full, transient IO error), abort the whole save so the existing
+                // sealed adapter and its rollback path stay intact.
+                if (!atomicWriteText(prev, prevText)) return@runCatching false
+                rotated = true
             }
             atomicWriteText(primary, adapter.toJson().toString(2))
         }.getOrDefault(false)

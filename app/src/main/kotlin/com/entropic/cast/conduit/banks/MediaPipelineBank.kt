@@ -506,6 +506,10 @@ object MediaPipelineBank : FeatureConstructorBank {
             requires = { _, caps ->
                 CastCapToken.SURFACE_MEDIA_URL_PULL in caps &&
                     CastCapToken.CONSTR_SUPPORTS_HLS in caps &&
+                    // Same legacy-single-stream guard as CONT_HLS_FAST_1S: MicroStack-era
+                    // NuPlayer freezes on HLS and was deliberately eliminated via this token —
+                    // the cushioned variant must never re-enter for those stacks either.
+                    CastCapToken.CONSTR_LEGACY_SINGLE_STREAM !in caps &&
                     CastCapToken.ENC_H264_HLS in caps
             },
             provides = setOf(CastCapToken.CONT_HLS_LIVE),

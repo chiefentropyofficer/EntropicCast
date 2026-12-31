@@ -192,7 +192,6 @@ data class SinkProbeSnapshot(
     val airPlayServerHeader: String = "",
     val airPlayStreamWidth: Int = 0,
     val airPlayStreamHeight: Int = 0,
-    val airPlayRefreshRate: Double = 0.0,
     val airPlayFeaturesHex: String = "",
     val airPlayRequiresFairPlay: Boolean = false,
     val airPlayHapPairable: Boolean = false,
@@ -233,6 +232,21 @@ object SinkFingerprint {
             else -> "host:${snap.targetHost.trim().lowercase(Locale.ROOT)}"
         }
         return "sink_${sha256Hex(keyMaterial).take(16)}"
+    }
+
+    /**
+     * True when [compute] would fall back to host-IP key material — i.e. this probe lost the
+     * device's stable identity (SSDP/UDN and mDNS both failed to answer). Used by the
+     * coordinator to reconcile against a persisted stronger identity for the same host so a
+     * single flaky probe cannot orphan the sealed Primary, chamber, and glovebox.
+     */
+    fun isHostFallback(snap: SinkProbeSnapshot): Boolean {
+        val udn = snap.upnpUdn.removePrefix("uuid:").substringBefore("::").trim()
+        if (udn.isNotEmpty()) return false
+        val mdnsDeviceId = snap.mdnsTxt["deviceid"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            .ifBlank { extractMdnsDeviceId(snap.mdnsReplies) }
+        if (mdnsDeviceId.isNotEmpty()) return false
+        return snap.androidTvCertCn.isBlank()
     }
 
     /**
@@ -332,7 +346,6 @@ data class SinkVector(
     val androidTvCertCn: String = "",
     val msMice7250Open: Boolean = false,
     val wfdMiracastPeerFound: Boolean = false,
-    val rtsp7000HardRefused: Boolean = false,
     val hostUnreachable: Boolean = false,
     // Local hardware encoder facts
     val hasHwAvcEncoder: Boolean = true,
@@ -419,9 +432,6 @@ data class SinkVector(
     /** True strictly when W1 verified `:36669` MQTT CONNACK succeeded (OPEN_TLS or OPEN_PLAIN; eliminates VIDAA U4+ mTLS wall at build time!). */
     val hasVidaaOpenMqtt: Boolean
         get() = (vidaaDetected || 36669 in openPorts) && parsedVidaaMqttState.isLaunchableWithoutCert
-
-    val hasHisenseVidaa: Boolean
-        get() = hasVidaaOpenMqtt
 
     val hasRokuEcp: Boolean
         get() = 8060 in openPorts || rokuModel.isNotBlank()
@@ -528,6 +538,7 @@ data class SinkVector(
         put("port_7100_direct_xml_ok", port7100DirectXmlOk)
         put("cast_tls_8009_open", castTls8009Open)
         put("cast_available_apps", JSONObject().apply { castAvailableApps.forEach { (k, v) -> put(k, v) } })
+        put("custom_cast_app_id", customCastAppId)
         put("tizen_os", tizenOs)
         put("tizen_model", tizenModel)
         put("tizen_token_auth", tizenTokenAuth)
@@ -539,7 +550,6 @@ data class SinkVector(
         put("atv_cert_cn", androidTvCertCn)
         put("ms_mice_7250_open", msMice7250Open)
         put("wfd_miracast_peer", wfdMiracastPeerFound)
-        put("rtsp_7000_hard_refused", rtsp7000HardRefused)
         put("host_unreachable", hostUnreachable)
         put("has_hw_avc_encoder", hasHwAvcEncoder)
         put("encoder_name", encoderName)
@@ -612,6 +622,7 @@ data class SinkVector(
                 port7100DirectXmlOk = o.optBoolean("port_7100_direct_xml_ok", false),
                 castTls8009Open = o.optBoolean("cast_tls_8009_open", false),
                 castAvailableApps = castApps,
+                customCastAppId = o.optString("custom_cast_app_id", ""),
                 tizenOs = o.optString("tizen_os", ""),
                 tizenModel = o.optString("tizen_model", ""),
                 tizenTokenAuth = o.optBoolean("tizen_token_auth", false),
@@ -623,7 +634,6 @@ data class SinkVector(
                 androidTvCertCn = o.optString("atv_cert_cn", ""),
                 msMice7250Open = o.optBoolean("ms_mice_7250_open", false),
                 wfdMiracastPeerFound = o.optBoolean("wfd_miracast_peer", false),
-                rtsp7000HardRefused = o.optBoolean("rtsp_7000_hard_refused", false),
                 hostUnreachable = o.optBoolean("host_unreachable", false),
                 hasHwAvcEncoder = o.optBoolean("has_hw_avc_encoder", true),
                 encoderName = o.optString("encoder_name", ""),

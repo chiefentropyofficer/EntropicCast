@@ -1,6 +1,7 @@
 package com.entropic.cast.conduit
 
 import com.entropic.cast.log.SessionTimeline
+import com.entropic.cast.stream.MuxProfile
 import java.util.Locale
 
 /**
@@ -129,6 +130,26 @@ object LogCausalAnalyzer {
     private val upnpErrTagRegex = Regex("""<errorCode>\s*(\d+)\s*</errorCode>""", RegexOption.IGNORE_CASE)
     private val totalBytesRegex = Regex("""totalBytes=(\d+)""")
 
+    /**
+     * Structured carrier-grade NAT range (RFC 6598 100.64.0.0/10, which includes the
+     * Tailscale-style 100.100.* overlay). Anchored on octet boundaries so a URL/model/
+     * friendly-name that merely contains "100.100." never trips the VPN wall.
+     */
+    private val cgnatIpRegex = Regex("""\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b""")
+
+    /**
+     * A real seek storm is a LOOP: several far-from-EOF seeks and/or 416 responses in one
+     * session. The verified Andowl/Q-713 sized-TS baseline instead issues exactly one or two
+     * legal tail probes (EOF-188KB / EOF-512KB) per session, which must never count.
+     */
+    private const val TAIL_RANGE_STORM_THRESHOLD = 3
+
+    /** Tail probes legally land within 512 KiB + alignment of the declared sized-TS EOF. */
+    private const val TAIL_PROBE_WINDOW_BYTES = 600_000L
+
+    /** RTSP wire tags actually emitted by the classic/dynamic AirPlay clients (the receiver's RTSP). */
+    private val rtspWireTags = setOf("RTSP", "RTSP_CONN", "RTSP_TX")
+
     fun analyze(
         events: List<SessionTimeline.TimelineEvent>,
         ir: CastPipelineIR,
@@ -140,6 +161,7 @@ object LogCausalAnalyzer {
 
         var httpReqCount = 0
         var nonZeroRangeCount = 0
+        var stormRangeCount = 0
         var soapPlayOk = false
         var soap404OrRefused = false
         var sawNoFetch = false
@@ -163,10 +185,10 @@ object LogCausalAnalyzer {
             val dl = d.lowercase(Locale.ROOT)
             val tag = e.tag
 
-            if ("100.100." in d || "vpnintercept=true" in dl || "rethink" in dl) {
+            if (cgnatIpRegex.containsMatchIn(d) || "vpnintercept=true" in dl) {
                 sawVpnIntercept = true
             }
-            if ("fairplay" in dl || "drm_wall" in dl || (tag == "RTSP" && ("403" in d || "470" in d))) {
+            if ("fairplay" in dl || "drm_wall" in dl || (tag in rtspWireTags && ("403" in d || "470" in d))) {
                 sawFairPlay = true
             }
             if ("did not connect to rtsp://" in dl || "rejected rtsp://" in dl) {
@@ -178,7 +200,14 @@ object LogCausalAnalyzer {
                     httpReqCount++
                     val m = rangeRegex.find(d)
                     val startByte = m?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-                    if (startByte > 0L) nonZeroRangeCount++
+                    if (startByte > 0L) {
+                        nonZeroRangeCount++
+                        // The sized-TS baseline's legal tail duration probe (one seek near EOF)
+                        // must never count toward a storm; only far-from-EOF seeks do.
+                        val isBaselineTailProbe = ir.pack.container == PackContainer.MPEG_TS_SIZED_1H &&
+                            startByte >= (MuxProfile.MPEG_TS.declaredContentLengthBytes ?: 0L) - TAIL_PROBE_WINDOW_BYTES
+                        if (!isBaselineTailProbe) stormRangeCount++
+                    }
                 }
                 "HTTP_RESP" -> {
                     if ("playlist withheld" in dl || "503 " in d) {
@@ -186,6 +215,7 @@ object LogCausalAnalyzer {
                     }
                     if ("416 " in d) {
                         nonZeroRangeCount++
+                        stormRangeCount++
                     }
                 }
                 "RTSP_NO_CLIENT" -> {
@@ -198,7 +228,7 @@ object LogCausalAnalyzer {
                         sawCastStreamingFailed = true
                     }
                 }
-                "CASTV2_ERR", "CASTV2", "CASTV2_RX", "CASTV2_LAUNCH" -> {
+                "CASTV2_AUTH", "CASTV2", "CASTV2_RX", "CASTV2_LAUNCH" -> {
                     if (ir.talk.protocol == TalkProtocol.GOOGLE_CAST_STREAMING &&
                         (e.dir == SessionTimeline.Dir.ERR || "launch_error" in dl || "launch failed" in dl)
                     ) {
@@ -250,7 +280,7 @@ object LogCausalAnalyzer {
                 "AIRPLAY_DRM_GATE" -> {
                     sawFairPlay = true
                 }
-                "CONDUIT_TRANSIENT", "RTSP", "AIRMIRROR", "AIRPLAY_DYN" -> {
+                "CONDUIT_TRANSIENT", "RTSP", "RTSP_CONN", "RTSP_TX", "AIRMIRROR", "AIRPLAY_DYN", "AIRPLAY_DYN_RX", "AIRPLAY_DYN_INFO" -> {
                     if ("econnrefused" in dl || "connection refused" in dl || "cooldown" in dl) {
                         sawRtspRefused = true
                     }
@@ -260,7 +290,7 @@ object LogCausalAnalyzer {
                         sawBrowserDirectFailed = true
                     }
                 }
-                "HLS", "MPEG_TS", "CAPTURE", "WS_MSE", "RTSP_SRV" -> {
+                "HLS", "HLS_ENC_FMT", "MPEG_TS", "CAPTURE", "CAPTURE_HUB", "CAPTURE_SVC", "EGL_PACER", "ENC_CFG", "ENC_FMT", "WS_MSE" -> {
                     if (e.dir == SessionTimeline.Dir.ERR) {
                         sawEncoderErr = true
                     }
@@ -318,7 +348,11 @@ object LogCausalAnalyzer {
         ) {
             symptoms += WireSymptom.BROWSER_DIRECT_FAILED
         }
-        if (nonZeroRangeCount > 0) symptoms += WireSymptom.TAIL_RANGE_SEEK_STORM
+        // A single non-zero Range is NOT a storm: the verified sized-TS baseline legally
+        // tail-probes once per session. Require a real loop (repeated far-from-EOF seeks
+        // and/or 416s) before the symptom — and the permanent sized-TS quarantine it triggers —
+        // can ever fire (protects the "preserve verified baselines" wall).
+        if (stormRangeCount >= TAIL_RANGE_STORM_THRESHOLD) symptoms += WireSymptom.TAIL_RANGE_SEEK_STORM
         if ("714" in soapErrors || "402" in soapErrors || "704" in soapErrors) {
             symptoms += WireSymptom.UPNP_714_OR_402
         }
@@ -368,6 +402,7 @@ object LogCausalAnalyzer {
             if (soapErrors.isNotEmpty()) append(" soapErr=$soapErrors")
             if (httpReqCount > 0) append(" httpReqs=$httpReqCount")
             if (nonZeroRangeCount > 0) append(" rangeSeeks=$nonZeroRangeCount")
+            if (stormRangeCount > 0) append(" stormSeeks=$stormRangeCount")
             if (sawTcpClose || maxTcpBytes > 0L) append(" txBytes=$maxTcpBytes")
         }
 
@@ -422,9 +457,9 @@ object MasterLogSelfHealer {
 
         val allSymptoms = attempts.flatMap { it.analysis.symptoms }.toSet()
 
-        // Hard wall #1: local VPN/firewall intercept (e.g. Rethink intercepting RFC1918 LAN)
+        // Hard wall #1: local VPN/firewall intercept (structured 100.64.0.0/10 CGNAT detection)
         if (vec.proxyIntercepted || WireSymptom.VPN_INTERCEPT in allSymptoms) {
-            val reason = "Local VPN/firewall intercepted LAN traffic to ${vec.targetHost} (proxy/100.100.* detected). Disable or bypass local LAN/RFC1918 in your VPN app, then re-probe."
+            val reason = "Local VPN/firewall intercepted LAN traffic to ${vec.targetHost} (proxy/100.64.0.0/10 CGNAT detected). Disable or bypass local LAN/RFC1918 in your VPN app, then re-probe."
             return HealResult(
                 status = HealStatus.HARD_BLOCKED,
                 healPass = healPass,
@@ -569,7 +604,12 @@ object MasterLogSelfHealer {
                 )
                 mutations += "CTRL quarantined CTRL_UPNP_AVTRANSPORT (UPnP control URL refused/404 across passes)"
             } else {
-                if (box.avTransportControlUrl.isNotBlank() && box.avTransportControlUrl != vec.avTransportControlUrl) {
+                // Only reset the glovebox's cached control URL when the fresh probe actually
+                // discovered one — copying a blank URL over the last-known-good endpoint would
+                // leave the UPnP lane unresolvable (CastPipelineIR treats "" as dead).
+                if (box.avTransportControlUrl.isNotBlank() && vec.avTransportControlUrl.isNotBlank() &&
+                    box.avTransportControlUrl != vec.avTransportControlUrl
+                ) {
                     box = box.copy(avTransportControlUrl = vec.avTransportControlUrl)
                     mutations += "TALK.controlUrl -> reset to probed UPnP endpoint"
                     slotsPatchedByGlovebox += CastSlot.TALK

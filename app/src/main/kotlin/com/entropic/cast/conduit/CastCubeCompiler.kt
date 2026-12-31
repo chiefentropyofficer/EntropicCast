@@ -135,8 +135,18 @@ object CastCubeCompiler {
             }
         }
 
+        var nodeCapRecorded = false
         fun dfs(depth: Int, activeCaps: Set<CastCapToken>) {
-            if (visited >= MAX_VISITED_NODES) return
+            if (visited >= MAX_VISITED_NODES) {
+                // Surface the truncation instead of silently dropping the tail of the
+                // candidate space (exploration order is deterministic, so results stay
+                // reproducible — but the caller should know the cap was hit).
+                if (!nodeCapRecorded) {
+                    nodeCapRecorded = true
+                    rejected += "truncated_by_node_cap:$MAX_VISITED_NODES"
+                }
+                return
+            }
             visited++
 
             if (depth == CastSlot.ordered.size) {
