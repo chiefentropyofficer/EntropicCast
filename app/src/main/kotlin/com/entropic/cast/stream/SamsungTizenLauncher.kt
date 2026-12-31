@@ -95,7 +95,7 @@ object SamsungTizenLauncher {
                 var connected = false
                 while (System.currentTimeMillis() < deadline) {
                     val frame = try {
-                        WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144) ?: break
+                        WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: break
                     } catch (_: SocketTimeoutException) {
                         continue
                     } catch (_: EOFException) {
@@ -170,7 +170,7 @@ object SamsungTizenLauncher {
 
                 while (System.currentTimeMillis() < connectDeadline && isStillValid()) {
                     val frame = try {
-                        WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144) ?: break
+                        WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: break
                     } catch (_: SocketTimeoutException) {
                         continue
                     } catch (_: EOFException) {
@@ -258,7 +258,7 @@ object SamsungTizenLauncher {
                 var retryDeepLink = false
                 while (System.currentTimeMillis() < ackDeadline && isStillValid()) {
                     val frame = try {
-                        WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144) ?: break
+                        WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: break
                     } catch (_: SocketTimeoutException) {
                         continue
                     } catch (_: Throwable) {

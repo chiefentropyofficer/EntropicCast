@@ -231,7 +231,7 @@ object LgWebOsLauncher {
     private fun readNextTextFrame(input: InputStream, out: OutputStream): String? {
         while (true) {
             val frame = try {
-                WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144) ?: return null
+                WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: return null
             } catch (_: EOFException) {
                 return null
             }

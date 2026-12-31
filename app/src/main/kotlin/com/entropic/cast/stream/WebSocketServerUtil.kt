@@ -59,12 +59,24 @@ object WebSocketServerUtil {
 
     /** Writes a close frame carrying a status code (RFC 6455 §7.4.1) plus optional UTF-8 reason. */
     fun writeCloseFrame(out: OutputStream, status: Int, reason: String) {
-        val reasonBytes = reason.toByteArray(Charsets.UTF_8)
+        var reasonBytes = reason.toByteArray(Charsets.UTF_8)
         // Control frames cap at 125 payload bytes: 2-byte status + at most 123 reason bytes.
-        val payload = ByteArray(2 + reasonBytes.size.coerceAtMost(123))
+        if (reasonBytes.size > 123) {
+            // Truncate on a UTF-8 character boundary (RFC 6455 §5.6: the reason must be
+            // valid UTF-8): strip any trailing continuation bytes (10xxxxxx) and then the
+            // orphaned leading byte of the split sequence.
+            reasonBytes = reasonBytes.copyOf(123)
+            while (reasonBytes.isNotEmpty() && (reasonBytes[reasonBytes.size - 1].toInt() and 0xC0) == 0x80) {
+                reasonBytes = reasonBytes.copyOf(reasonBytes.size - 1)
+            }
+            if (reasonBytes.isNotEmpty() && (reasonBytes[reasonBytes.size - 1].toInt() and 0xC0) == 0xC0) {
+                reasonBytes = reasonBytes.copyOf(reasonBytes.size - 1)
+            }
+        }
+        val payload = ByteArray(2 + reasonBytes.size)
         payload[0] = ((status shr 8) and 0xFF).toByte()
         payload[1] = (status and 0xFF).toByte()
-        if (payload.size > 2) System.arraycopy(reasonBytes, 0, payload, 2, payload.size - 2)
+        if (reasonBytes.isNotEmpty()) System.arraycopy(reasonBytes, 0, payload, 2, reasonBytes.size)
         writeServerFrame(out, OPCODE_CLOSE, payload)
     }
 
@@ -105,9 +117,18 @@ object WebSocketServerUtil {
 
     /**
      * Reads one RFC 6455 frame from [input]. Returns null on clean EOF.
-     * Caps incoming client payload at [maxPayloadBytes] (1 MB default) to prevent OOM.
+     * Caps incoming payload at [maxPayloadBytes] (1 MB default) to prevent OOM.
+     *
+     * [requireMasked] selects the direction: this helper is used BOTH as a server (our own
+     * WS servers reading browser clients, which MUST mask per RFC 6455 §5.1) and as a client
+     * (the Tizen/webOS launchers reading the TV's WS server, whose frames MUST be UNMASKED
+     * per the same rule). The masking check is therefore direction-aware: `true` (default,
+     * server) fails the session on an unmasked frame; `false` (client) accepts the peer's
+     * frames leniently — matching the pre-batch behavior toward TVs — because rejecting a
+     * quirky receiver buys nothing (it is the device the user chose to cast to). Control-frame
+     * rules (§5.5) apply in both directions.
      */
-    fun readFrame(input: InputStream, maxPayloadBytes: Int = 1_048_576): Frame? {
+    fun readFrame(input: InputStream, maxPayloadBytes: Int = 1_048_576, requireMasked: Boolean = true): Frame? {
         val b0 = input.read()
         if (b0 < 0) return null
         val b1 = input.read()
@@ -115,8 +136,10 @@ object WebSocketServerUtil {
         val fin = (b0 and 0x80) != 0
         val opcode = b0 and 0x0F
         val masked = (b1 and 0x80) != 0
-        // RFC 6455 §5.1: client -> server frames MUST be masked; fail the session otherwise.
-        if (!masked) throw IOException("Unmasked client frame (RFC 6455 §5.1)")
+        // RFC 6455 §5.1: client -> server frames MUST be masked. Server-side readers
+        // (requireMasked, the default) fail the session on an unmasked frame; client-side
+        // readers (launchers talking to the TV's WS server) stay lenient toward the receiver.
+        if (requireMasked && !masked) throw IOException("Unmasked client frame (RFC 6455 §5.1)")
         // RFC 6455 §5.5: control frames must set FIN and carry at most 125 payload bytes.
         if (opcode >= 0x8 && (!fin || (b1 and 0x7F) > 125)) {
             throw IOException("Invalid control frame (RFC 6455 §5.5): opcode=$opcode fin=$fin len=${b1 and 0x7F}")
