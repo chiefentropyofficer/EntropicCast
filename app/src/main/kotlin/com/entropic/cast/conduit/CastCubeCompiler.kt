@@ -304,11 +304,13 @@ object CastCubeCompiler {
                 CastSlot.TALK -> when (recipe.talkProtocol) {
                     TalkProtocol.GOOGLE_CAST_STREAMING ->
                         if (!vec.hasCastStreaming0F5096E8) "0F5096E8 unavailable on :8009" else null
-                    TalkProtocol.GOOGLE_CAST_V2 -> when (recipe.params["castAppId"]) {
-                        CastV2Protocol.APP_DEFAULT_MEDIA_RECEIVER ->
+                    TalkProtocol.GOOGLE_CAST_V2 -> when {
+                        recipe.id == "CTRL_CAST_WEB_RECEIVER" ->
+                            if (!vec.hasCastWebReceiverOption) "DashCast 84912283 unavailable and no custom Cast App ID configured" else null
+                        recipe.params["castAppId"] == CastV2Protocol.APP_DEFAULT_MEDIA_RECEIVER ->
                             if (!vec.hasCastMediaCC1AD845) "CC1AD845 unavailable on :8009" else null
-                        CastV2Protocol.APP_DASHCAST ->
-                            if (!vec.hasCastDashcastConfirmed) "DashCast 84912283 not available" else null
+                        recipe.params["castAppId"] == CastV2Protocol.APP_DASHCAST ->
+                            if (!vec.hasCastWebReceiverOption) "DashCast 84912283 not available" else null
                         else -> if (!vec.hasGoogleCast) "Google Cast :8009 not open" else null
                     }
                     TalkProtocol.AIRPLAY_CLASSIC ->

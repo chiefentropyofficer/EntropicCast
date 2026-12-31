@@ -279,8 +279,16 @@ object CastRtcpCodec {
         return out
     }
 
-    /** Parses a compound RTCP datagram from a Cast Streaming receiver (`CAST` PSFB, `PLI`, and `RR`). */
-    fun parseFeedbackCompound(data: ByteArray, length: Int = data.size): CastRtcpFeedback {
+    /**
+     * Parses a compound RTCP datagram from a Cast Streaming receiver (`CAST` PSFB, `PLI`, and `RR`).
+     * When [expectedMediaSsrc] != 0, filters each RTCP sub-packet individually so an unrelated audio
+     * PSFB/RR in the same compound packet never drops or overwrites video feedback.
+     */
+    fun parseFeedbackCompound(
+        data: ByteArray,
+        length: Int = data.size,
+        expectedMediaSsrc: Int = 0
+    ): CastRtcpFeedback {
         var pos = 0
         var hasCast = false
         var hasRr = false
@@ -300,33 +308,55 @@ object CastRtcpCodec {
             if (pktBytes <= 0 || pos + pktBytes > length) break
 
             when (pt) {
-                201 -> hasRr = true
+                201 -> { // Receiver Report: header 8B (V/P/RC, PT, len, sender_ssrc) + RC * 24B report blocks
+                    val rc = fmt
+                    if (expectedMediaSsrc == 0 || rc == 0) {
+                        hasRr = true
+                    } else {
+                        var rbPos = pos + 8
+                        val pktEnd = pos + pktBytes
+                        for (i in 0 until rc) {
+                            if (rbPos + 24 > pktEnd) break
+                            val reportedSsrc = readBe32(data, rbPos)
+                            if (reportedSsrc == expectedMediaSsrc) {
+                                hasRr = true
+                                mediaSsrc = reportedSsrc
+                                break
+                            }
+                            rbPos += 24
+                        }
+                    }
+                }
                 206 -> { // PSFB (Payload-Specific Feedback): bytes 4..7 = sender/rx SSRC, 8..11 = media source SSRC
                     if (pktBytes >= 12) {
-                        mediaSsrc = readBe32(data, pos + 8)
-                    }
-                    if (fmt == 1) {
-                        pli = true
-                    } else if (fmt == 15 && pktBytes >= 20) {
-                        // FCI starts at pos + 12; verify ASCII "CAST"
-                        if (data[pos + 12] == 'C'.code.toByte() &&
-                            data[pos + 13] == 'A'.code.toByte() &&
-                            data[pos + 14] == 'S'.code.toByte() &&
-                            data[pos + 15] == 'T'.code.toByte()
-                        ) {
-                            hasCast = true
-                            ackFrame = data[pos + 16].toInt() and 0xFF
-                            val lossCount = data[pos + 17].toInt() and 0xFF
-                            targetDelay = ((data[pos + 18].toInt() and 0xFF) shl 8) or (data[pos + 19].toInt() and 0xFF)
-                            var fciPos = pos + 20
-                            val pktEnd = pos + pktBytes
-                            for (i in 0 until lossCount) {
-                                if (fciPos + 4 > pktEnd) break
-                                val fid = data[fciPos].toInt() and 0xFF
-                                val pid = ((data[fciPos + 1].toInt() and 0xFF) shl 8) or (data[fciPos + 2].toInt() and 0xFF)
-                                val mask = data[fciPos + 3].toInt() and 0xFF
-                                nacks += CastNackTuple(fid, pid, mask)
-                                fciPos += 4
+                        val subMediaSsrc = readBe32(data, pos + 8)
+                        val matches = expectedMediaSsrc == 0 || subMediaSsrc == expectedMediaSsrc
+                        if (matches) {
+                            mediaSsrc = subMediaSsrc
+                            if (fmt == 1) {
+                                pli = true
+                            } else if (fmt == 15 && pktBytes >= 20) {
+                                // FCI starts at pos + 12; verify ASCII "CAST"
+                                if (data[pos + 12] == 'C'.code.toByte() &&
+                                    data[pos + 13] == 'A'.code.toByte() &&
+                                    data[pos + 14] == 'S'.code.toByte() &&
+                                    data[pos + 15] == 'T'.code.toByte()
+                                ) {
+                                    hasCast = true
+                                    ackFrame = data[pos + 16].toInt() and 0xFF
+                                    val lossCount = data[pos + 17].toInt() and 0xFF
+                                    targetDelay = ((data[pos + 18].toInt() and 0xFF) shl 8) or (data[pos + 19].toInt() and 0xFF)
+                                    var fciPos = pos + 20
+                                    val pktEnd = pos + pktBytes
+                                    for (i in 0 until lossCount) {
+                                        if (fciPos + 4 > pktEnd) break
+                                        val fid = data[fciPos].toInt() and 0xFF
+                                        val pid = ((data[fciPos + 1].toInt() and 0xFF) shl 8) or (data[fciPos + 2].toInt() and 0xFF)
+                                        val mask = data[fciPos + 3].toInt() and 0xFF
+                                        nacks += CastNackTuple(fid, pid, mask)
+                                        fciPos += 4
+                                    }
+                                }
                             }
                         }
                     }
@@ -334,7 +364,6 @@ object CastRtcpCodec {
             }
             pos += pktBytes
         }
-
         return CastRtcpFeedback(
             hasCastFeedback = hasCast,
             hasReceiverReport = hasRr,

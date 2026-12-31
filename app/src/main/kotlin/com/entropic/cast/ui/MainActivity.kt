@@ -693,6 +693,16 @@ class MainActivity : Activity() {
                             onShowCandidates = {
                                 homeStage = HomeStage.DECK
                                 refreshHomeStage()
+                                if (lastConduitUi.deck.size < 2) {
+                                    Thread({
+                                        val expanded = conduit.ensureFullDeckSolved(3)
+                                        postUi {
+                                            lastConduitUi = expanded
+                                            refreshWorkbench()
+                                            refreshHomeStage()
+                                        }
+                                    }, "conduit-deck-expand").apply { isDaemon = true; start() }
+                                }
                             },
                             onStop = { stopCastingCompletely("user stopped sealed cast") }
                         )
@@ -761,7 +771,23 @@ class MainActivity : Activity() {
         // Non-blocking read-only Wi-Fi Direct / Miracast peer scan (spots Kindlink / Miracast TVs nearby)
         com.entropic.cast.probe.WifiP2pMiracastScanner.scanOnce(
             context = this,
-            onSinksFound = { conduit.markWfdPeerFound() },
+            onSinksFound = {
+                val shouldRefresh = conduit.markWfdPeerFound()
+                if (shouldRefresh) {
+                    postUi {
+                        if (!castHandler.isBusy() && homeStage == HomeStage.DECK) {
+                            Thread({
+                                val refreshed = conduit.solveTopCandidates(3)
+                                postUi {
+                                    lastConduitUi = refreshed
+                                    refreshWorkbench()
+                                    refreshHomeStage()
+                                }
+                            }, "conduit-wfd-refresh").apply { isDaemon = true; start() }
+                        }
+                    }
+                }
+            },
             onLog = { entry -> postUi { appendLog(entry) } }
         )
 
@@ -872,6 +898,9 @@ class MainActivity : Activity() {
         if (clean.isEmpty() || clean == "0.0.0.0" || clean == "255.255.255.255" || clean.any { it.isWhitespace() }) {
             Toast.makeText(this, "Enter or pick a valid display IP first", Toast.LENGTH_SHORT).show()
             return
+        }
+        if (castHandler.isBusy()) {
+            castHandler.stopAll("re-probing $label")
         }
         wifiManager.bindToActiveWifiForLan()
         probingNow = true

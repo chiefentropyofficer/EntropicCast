@@ -66,7 +66,7 @@ object LiveFmp4HttpRunner {
         val iFrameSec = (videoPlan?.iFrameIntervalSec ?: 1).coerceIn(1, 2)
         val wantScreen = (videoPlan == null || videoPlan.captureSource == CaptureSource.LIVE_SCREEN) &&
             captureHub?.isActive() == true
-        val frameTicks = (Fmp4Muxer.TIMESCALE / fps).coerceAtLeast(1)
+        val timeline = Fmp4Muxer.ContiguousTimeline(fps = fps, maxDurationTicks = Fmp4Muxer.TIMESCALE / 2)
 
         val bufferedOut = BufferedOutputStream(out, 32 * 1024)
         var codec: MediaCodec? = null
@@ -167,8 +167,6 @@ object LiveFmp4HttpRunner {
             var pps: ByteArray? = null
             var initSent = false
             var fragSeq = 0
-            var firstPtsUs = -1L
-            var lastDecodeTicks = -1L
 
             fun tryWriteInit() {
                 val s = sps ?: return
@@ -226,24 +224,11 @@ object LiveFmp4HttpRunner {
                                     val avcc = Fmp4Muxer.annexBToAvccSample(raw)
                                     if (avcc.isNotEmpty()) {
                                         fragSeq++
-                                        val decodeTicks = if (useRealScreen) {
-                                            if (firstPtsUs < 0L) firstPtsUs = bufInfo.presentationTimeUs
-                                            val relUs = (bufInfo.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
-                                            val rawTicks = (relUs * Fmp4Muxer.TIMESCALE.toLong()) / 1_000_000L
-                                            if (lastDecodeTicks >= 0L && rawTicks <= lastDecodeTicks) lastDecodeTicks + 1L else rawTicks
-                                        } else {
-                                            emittedFrames * frameTicks.toLong()
-                                        }
-                                        val dur = if (lastDecodeTicks >= 0L && useRealScreen) {
-                                            (decodeTicks - lastDecodeTicks).toInt().coerceIn(frameTicks / 2, Fmp4Muxer.TIMESCALE / 2)
-                                        } else {
-                                            frameTicks
-                                        }
-                                        lastDecodeTicks = decodeTicks
+                                        val timing = timeline.next(bufInfo.presentationTimeUs, useWallPts = useRealScreen)
                                         val frag = Fmp4Muxer.buildMediaFragment(
                                             seqNumber = fragSeq,
-                                            decodeTimeTicks = decodeTicks,
-                                            sampleDurationTicks = dur,
+                                            decodeTimeTicks = timing.decodeTimeTicks,
+                                            sampleDurationTicks = timing.durationTicks,
                                             avccSampleBytes = avcc,
                                             isKeyframe = isKey
                                         )

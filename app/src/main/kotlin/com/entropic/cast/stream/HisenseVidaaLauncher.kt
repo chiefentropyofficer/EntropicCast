@@ -97,7 +97,7 @@ object HisenseVidaaLauncher {
             }
         }
         val msg = "Hisense VIDAA MQTT :$port did not accept Browser launch (TV may require pairing PIN or use DLNA/Universal Browser)"
-        SessionTimeline.state("VIDAA_MQTT", msg, connId)
+        SessionTimeline.err("VIDAA_MQTT", msg, connId = connId)
         onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "VIDAA", msg))
         return VidaaResult(false, msg)
     }

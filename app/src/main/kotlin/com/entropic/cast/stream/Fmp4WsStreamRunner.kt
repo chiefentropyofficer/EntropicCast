@@ -72,7 +72,8 @@ object Fmp4WsStreamRunner {
         val iFrameSec = videoPlan?.iFrameIntervalSec ?: 2
         val wantScreen = (videoPlan == null || videoPlan.captureSource == CaptureSource.LIVE_SCREEN) &&
             captureHub?.isActive() == true
-        val frameTicks = (Fmp4Muxer.TIMESCALE / fps).coerceAtLeast(1)
+        val defaultFrameTicks = (Fmp4Muxer.TIMESCALE / fps).coerceAtLeast(1)
+        val timeline = Fmp4Muxer.ContiguousTimeline(fps = fps, maxDurationTicks = defaultFrameTicks * 4)
 
         val defaultProfile = videoPlan?.avcProfile ?: MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
         val defaultLevel = videoPlan?.avcLevel ?: if (width > 1280 || height > 720) {
@@ -212,7 +213,10 @@ object Fmp4WsStreamRunner {
                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                     }
                     if (wantScreen) {
-                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L)
+                        setLong(
+                            MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,
+                            videoPlan?.repeatPreviousFrameAfterUs ?: 100_000L
+                        )
                         setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                     }
                 }
@@ -276,8 +280,6 @@ object Fmp4WsStreamRunner {
             var initSent = false
             var fragSeq = 0
             var emittedFrames = 0L
-            var firstPtsUs = -1L
-            var lastDecodeTicks = -1L
 
             fun trySendInit() {
                 val curSps = sps ?: return
@@ -308,67 +310,57 @@ object Fmp4WsStreamRunner {
                     runCatching { enc.setParameters(syncReqBundle) }
                 }
 
-                val outIndex = enc.dequeueOutputBuffer(bufferInfo, 20_000L)
-                when {
-                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val fmt = enc.outputFormat
-                        SessionTimeline.state("WS_MSE_FMT", "$fmt", connId)
-                        AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-0")?.let { sps = it }
-                        AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-1")?.let { pps = it }
-                        trySendInit()
-                    }
-                    outIndex >= 0 -> {
-                        val outBuf = enc.getOutputBuffer(outIndex)
-                        if (outBuf != null && bufferInfo.size > 0) {
-                            val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                            val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                            outBuf.position(bufferInfo.offset)
-                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            val raw = ByteArray(bufferInfo.size)
-                            outBuf.get(raw)
+                // Drain ALL ready codec output buffers so CSD/FORMAT_CHANGED never stalls queued frames
+                var pollTimeoutUs = 20_000L
+                while (!stopped.get() && isServerRunning() && !sock.isClosed) {
+                    val outIndex = enc.dequeueOutputBuffer(bufferInfo, pollTimeoutUs)
+                    pollTimeoutUs = 0L
+                    when {
+                        outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                        outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val fmt = enc.outputFormat
+                            SessionTimeline.state("WS_MSE_FMT", "$fmt", connId)
+                            AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-0")?.let { sps = it }
+                            AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-1")?.let { pps = it }
+                            trySendInit()
+                        }
+                        outIndex >= 0 -> {
+                            val outBuf = enc.getOutputBuffer(outIndex)
+                            if (outBuf != null && bufferInfo.size > 0) {
+                                val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                outBuf.position(bufferInfo.offset)
+                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                val raw = ByteArray(bufferInfo.size)
+                                outBuf.get(raw)
 
-                            if (isConfig || isKey) {
-                                val (foundSps, foundPps) = Fmp4Muxer.extractSpsPps(raw)
-                                if (foundSps != null) sps = foundSps
-                                if (foundPps != null) pps = foundPps
-                                trySendInit()
-                            }
+                                if (isConfig || isKey) {
+                                    val (foundSps, foundPps) = Fmp4Muxer.extractSpsPps(raw)
+                                    if (foundSps != null) sps = foundSps
+                                    if (foundPps != null) pps = foundPps
+                                    trySendInit()
+                                }
 
-                            if (!isConfig && initSent && (emittedFrames > 0L || isKey)) {
-                                val avcc = Fmp4Muxer.annexBToAvccSample(raw)
-                                if (avcc.isNotEmpty()) {
-                                    fragSeq++
-                                    val decodeTicks = if (useRealScreen) {
-                                        if (firstPtsUs < 0L) firstPtsUs = bufferInfo.presentationTimeUs
-                                        val relUs = (bufferInfo.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
-                                        val rawTicks = (relUs * Fmp4Muxer.TIMESCALE.toLong()) / 1_000_000L
-                                        if (lastDecodeTicks >= 0L && rawTicks <= lastDecodeTicks) {
-                                            lastDecodeTicks + 1L
-                                        } else {
-                                            rawTicks
-                                        }
-                                    } else {
-                                        emittedFrames * frameTicks.toLong()
+                                if (!isConfig && initSent && (emittedFrames > 0L || isKey)) {
+                                    val avcc = Fmp4Muxer.annexBToAvccSample(raw)
+                                    if (avcc.isNotEmpty()) {
+                                        fragSeq++
+                                        val timing = timeline.next(bufferInfo.presentationTimeUs, useWallPts = useRealScreen)
+                                        val frag = Fmp4Muxer.buildMediaFragment(
+                                            seqNumber = fragSeq,
+                                            decodeTimeTicks = timing.decodeTimeTicks,
+                                            sampleDurationTicks = timing.durationTicks,
+                                            avccSampleBytes = avcc,
+                                            isKeyframe = isKey
+                                        )
+                                        enqueue(WsChunk(isText = false, bytes = frag, isKeyframe = isKey))
+                                        emittedFrames++
                                     }
-                                    val sampleDur = if (lastDecodeTicks >= 0L && useRealScreen) {
-                                        (decodeTicks - lastDecodeTicks).toInt().coerceIn(frameTicks / 2, frameTicks * 4)
-                                    } else {
-                                        frameTicks
-                                    }
-                                    lastDecodeTicks = decodeTicks
-                                    val frag = Fmp4Muxer.buildMediaFragment(
-                                        seqNumber = fragSeq,
-                                        decodeTimeTicks = decodeTicks,
-                                        sampleDurationTicks = sampleDur,
-                                        avccSampleBytes = avcc,
-                                        isKeyframe = isKey
-                                    )
-                                    enqueue(WsChunk(isText = false, bytes = frag, isKeyframe = isKey))
-                                    emittedFrames++
                                 }
                             }
+                            enc.releaseOutputBuffer(outIndex, false)
                         }
-                        enc.releaseOutputBuffer(outIndex, false)
+                        else -> break
                     }
                 }
 

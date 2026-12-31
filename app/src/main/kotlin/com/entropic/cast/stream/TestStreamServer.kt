@@ -84,7 +84,10 @@ class TestStreamServer(
             if (latch != null) {
                 runCatching { latch.await(2_000, TimeUnit.MILLISECONDS) }
             }
+            serverGen.get()
         },
+        stopServerIfGen = { gen -> stopServerIfGen(gen) },
+        getServerGen = { serverGen.get() },
         getLocalPort = { localPort },
         getLocalIpForTarget = { target -> getLocalIpAddressForTarget(target) },
         getClientFetchCount = { clientFetchCount.get() },
@@ -276,11 +279,12 @@ class TestStreamServer(
     fun pushPipelineCast(
         ir: CastPipelineIR,
         captureHub: ScreenCaptureHub?,
+        onServerGenOwned: ((Long) -> Unit)? = null,
         onDone: (Boolean, String) -> Unit
     ) {
         activePipelineIr = ir
         activeCaptureHub = captureHub
-        dlna.pushPipelineCast(ir, captureHub, onDone)
+        dlna.pushPipelineCast(ir, captureHub, onServerGenOwned, onDone)
     }
 
     fun pushDlnaTestCast(

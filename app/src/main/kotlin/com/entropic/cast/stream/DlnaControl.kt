@@ -16,7 +16,9 @@ import java.util.concurrent.ExecutorService
 class DlnaControl(
     private val executor: ExecutorService,
     private val isServerRunning: () -> Boolean,
-    private val ensureServerRunning: (Int) -> Unit,
+    private val ensureServerRunning: (Int) -> Long,
+    private val stopServerIfGen: (Long) -> Unit = {},
+    private val getServerGen: () -> Long = { 0L },
     private val getLocalPort: () -> Int,
     private val getLocalIpForTarget: (String) -> String,
     private val getClientFetchCount: () -> Long,
@@ -78,6 +80,7 @@ class DlnaControl(
     fun pushPipelineCast(
         ir: CastPipelineIR,
         captureHub: ScreenCaptureHub?,
+        onServerGenOwned: ((Long) -> Unit)? = null,
         onDone: (Boolean, String) -> Unit
     ) {
         val targetHost = ir.link.targetHost
@@ -108,6 +111,7 @@ class DlnaControl(
                         onDone(false, "RTSP server failed to start")
                         return@execute
                     }
+                    onServerGenOwned?.invoke(getServerGen())
                     if (!isMine()) {
                         stopRtspServer()
                         onDone(false, "RTSP session superseded")
@@ -115,8 +119,10 @@ class DlnaControl(
                     }
                 } else {
                     log(ProbeLevel.INFO, "DLNA_CAST", "URL host $phoneIp picked for target $targetHost (httpPort=${ir.send.httpPort})")
-                    ensureServerRunning(ir.send.httpPort)
+                    val ownedHttpGen = ensureServerRunning(ir.send.httpPort)
+                    onServerGenOwned?.invoke(ownedHttpGen)
                     if (!isMine()) {
+                        stopServerIfGen(ownedHttpGen)
                         onDone(false, "Stream server failed to start or superseded")
                         return@execute
                     }
@@ -130,6 +136,7 @@ class DlnaControl(
                         )
                         hls.waitForLiveStartWindow()
                         if (!isMine()) {
+                            stopServerIfGen(ownedHttpGen)
                             onDone(false, "Cast stopped during HLS warm-up")
                             return@execute
                         }

@@ -133,7 +133,9 @@ object LgWebOsLauncher {
                 val input = BufferedInputStream(sock.getInputStream(), 8192)
                 val out = sock.getOutputStream()
                 if (!performWsHandshake(host, port, input, out)) {
-                    return WebOsResult(false, savedKey, "LG webOS WS handshake failed on :$port", useTls)
+                    val msg = "LG webOS WS handshake failed on :$port"
+                    SessionTimeline.err("WEBOS_SSAP", msg, connId = connId)
+                    return WebOsResult(false, savedKey, msg, useTls)
                 }
                 writeMaskedText(out, buildRegisterJson(savedKey))
                 if (savedKey.isBlank()) {
@@ -161,11 +163,15 @@ object LgWebOsLauncher {
                         break
                     } else if (type == "error") {
                         val err = obj.optString("error", "pairing rejected")
-                        return WebOsResult(false, learnedKey, "LG webOS rejected pairing: $err", useTls)
+                        val msg = "LG webOS rejected pairing: $err"
+                        SessionTimeline.err("WEBOS_SSAP", msg, connId = connId)
+                        return WebOsResult(false, learnedKey, msg, useTls)
                     }
                 }
                 if (!registered) {
-                    return WebOsResult(false, learnedKey, "Timed out waiting for LG webOS Allow prompt on :$port", useTls)
+                    val msg = "Timed out waiting for LG webOS Allow prompt on :$port"
+                    SessionTimeline.err("WEBOS_SSAP", msg, connId = connId)
+                    return WebOsResult(false, learnedKey, msg, useTls)
                 }
                 writeMaskedText(out, buildOpenBrowserJson(castUrl))
                 SessionTimeline.tx("WEBOS_SSAP", "Sent ssap://system.launcher/open -> $castUrl", connId)
@@ -186,7 +192,7 @@ object LgWebOsLauncher {
             }
         } catch (t: Throwable) {
             val msg = "LG webOS $scheme://$host:$port error: ${t.javaClass.simpleName}: ${t.message}"
-            SessionTimeline.state("WEBOS_SSAP", msg, connId)
+            SessionTimeline.err("WEBOS_SSAP", msg, t, connId)
             WebOsResult(false, savedKey, msg, useTls)
         }
     }

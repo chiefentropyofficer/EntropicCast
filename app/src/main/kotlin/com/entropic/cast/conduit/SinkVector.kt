@@ -320,6 +320,7 @@ data class SinkVector(
     val port7100DirectXmlOk: Boolean = false,
     val castTls8009Open: Boolean = false,
     val castAvailableApps: Map<String, Boolean> = emptyMap(),
+    val customCastAppId: String = "",
     val tizenOs: String = "",
     val tizenModel: String = "",
     val tizenTokenAuth: Boolean = false,
@@ -400,6 +401,14 @@ data class SinkVector(
     /** True when `:8009` is open and W1 explicitly confirmed DashCast (`84912283`) is available. */
     val hasCastDashcastConfirmed: Boolean
         get() = hasGoogleCast && (castAvailableApps[CastV2Protocol.APP_DASHCAST] == true)
+
+    /** True when `:8009` is open and the user supplied a custom Cast Web Receiver App ID in Settings. */
+    val hasCustomCastWebApp: Boolean
+        get() = hasGoogleCast && customCastAppId.trim().isNotBlank()
+
+    /** True when either stock DashCast (`84912283`) is W1-confirmed OR the user configured a custom Cast Web Receiver ID. */
+    val hasCastWebReceiverOption: Boolean
+        get() = hasCastDashcastConfirmed || hasCustomCastWebApp
 
     val hasWebOsSsap: Boolean
         get() = webOsDetected || 3000 in openPorts || 3001 in openPorts

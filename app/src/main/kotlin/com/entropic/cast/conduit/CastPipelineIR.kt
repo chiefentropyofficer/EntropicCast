@@ -235,7 +235,11 @@ object CastPipelineIrCompiler {
         }
         val resolvedCm = glovebox.connectionManagerControlUrl.ifBlank { vec.connectionManagerControlUrl }
         val resolvedEv = glovebox.avTransportEventSubUrl.ifBlank { vec.avTransportEventSubUrl }
-        val stopFirst = glovebox.dlnaStopBeforeSetUri || talkR?.params?.get("stopFirst") == "true"
+        val stopFirst = when (glovebox.dlnaStopFirstMode) {
+            "FORCE_OFF" -> false
+            "FORCE_ON" -> true
+            else -> glovebox.dlnaStopBeforeSetUri || talkR?.params?.get("stopFirst") == "true"
+        }
         val settleMs = when {
             !vec.hasLegacyMicroStack -> 700L
             stopFirst -> 450L

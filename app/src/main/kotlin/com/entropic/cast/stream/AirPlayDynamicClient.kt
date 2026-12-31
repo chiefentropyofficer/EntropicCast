@@ -201,6 +201,16 @@ class AirPlayDynamicClient(
             }
 
             // --- Stage 3: SETUP #1 (Session + Timing/Event setup, bplist) ---
+            // Only activate AES-128-CTR stream encryption when BOTH requested AND negotiated via HAP transient pairing (et=32).
+            // Never encrypt TCP video payload when SETUP #1 tells the receiver et=0 (plaintext).
+            val useStreamAesCipher = encryptVideo && sharedSecret != null && pairingMode == "hap_transient_3939"
+            if (encryptVideo && !useStreamAesCipher) {
+                SessionTimeline.state(
+                    "AIRPLAY_DYN_CRYPTO",
+                    "Requested encryptVideo=true but pairingMode=$pairingMode uses et=0 clear video stream",
+                    connId
+                )
+            }
             val setup1Entries = ArrayList<Pair<String, BinaryPlist.Value>>().apply {
                 add("deviceID" to BinaryPlist.Value.Str(macStr))
                 add("macAddress" to BinaryPlist.Value.Str(macStr))
@@ -213,7 +223,7 @@ class AirPlayDynamicClient(
                 add("sourceVersion" to BinaryPlist.Value.Str("320.20"))
                 add("timingPort" to BinaryPlist.Value.Num(AirPlayPorts.MIRROR_TIMING.toLong()))
                 add("timingProtocol" to BinaryPlist.Value.Str("NTP"))
-                if (encryptVideo && sharedSecret != null && pairingMode == "hap_transient_3939") {
+                if (useStreamAesCipher) {
                     add("et" to BinaryPlist.Value.Num(32L))
                 } else {
                     add("et" to BinaryPlist.Value.Num(0L))
@@ -295,10 +305,10 @@ class AirPlayDynamicClient(
             val dataConnId = SessionTimeline.nextConnId()
             startDataRxMonitor(dataSock, targetHost, dataPort, dataConnId, onDataClosed)
 
-            val payloadCipher: ((ByteArray, Int, Int) -> Unit)? = if (encryptVideo && sharedSecret != null) {
+            val payloadCipher: ((ByteArray, Int, Int) -> Unit)? = if (useStreamAesCipher && sharedSecret != null) {
                 val aes = AirPlayOpenCrypto.deriveMirrorStreamAes(streamConnId, sharedSecret)
                 val ctr: Cipher = AirPlayOpenCrypto.newAesCtrCipher(aes.key16, aes.iv16, encrypt = true)
-                SessionTimeline.state("AIRPLAY_DYN_CRYPTO", "AES-128-CTR stream cipher active (mode=$pairingMode)", dataConnId)
+                SessionTimeline.state("AIRPLAY_DYN_CRYPTO", "AES-128-CTR stream cipher active (et=32, mode=$pairingMode)", dataConnId)
                 val encFn: (ByteArray, Int, Int) -> Unit = { buf, off, len ->
                     if (len > 0) {
                         val enc = ctr.update(buf, off, len)
@@ -333,18 +343,24 @@ class AirPlayDynamicClient(
         val wire = controlWire ?: return@synchronized false
         if (!connected.get()) return@synchronized false
         val devHex = deviceMac.replace(":", "")
-        return@synchronized runCatching {
-            val resp = sendRtsp(wire, "POST", "/feedback", null, ByteArray(0), devHex)
-                ?: return@runCatching false
-            if (resp.statusCode in 200..299) {
-                true
-            } else if (resp.statusCode == 404 || resp.statusCode == 405 || resp.statusCode == 501) {
-                val opt = sendRtsp(wire, "OPTIONS", "*", null, ByteArray(0), devHex)
-                opt != null && opt.statusCode in 200..299
-            } else {
+        synchronized(wire) {
+            if (!connected.get()) {
                 false
+            } else {
+                runCatching {
+                    val resp = sendRtsp(wire, "POST", "/feedback", null, ByteArray(0), devHex)
+                        ?: return@runCatching false
+                    if (resp.statusCode in 200..299) {
+                        true
+                    } else if (resp.statusCode == 404 || resp.statusCode == 405 || resp.statusCode == 501) {
+                        val opt = sendRtsp(wire, "OPTIONS", "*", null, ByteArray(0), devHex)
+                        opt != null && opt.statusCode in 200..299
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
             }
-        }.getOrDefault(false)
+        }
     }
 
     fun disconnect() {
@@ -358,13 +374,15 @@ class AirPlayDynamicClient(
         if (!wasConn && sock == null) return
         if (wire != null && sock != null && !sock.isClosed) {
             Thread({
-                try {
-                    runCatching {
-                        sock.soTimeout = 400
-                        sendRtsp(wire, "TEARDOWN", uri.ifBlank { "/stream" }, null, ByteArray(0), devHex)
+                synchronized(wire) {
+                    try {
+                        runCatching {
+                            sock.soTimeout = 400
+                            sendRtsp(wire, "TEARDOWN", uri.ifBlank { "/stream" }, null, ByteArray(0), devHex)
+                        }
+                    } finally {
+                        runCatching { sock.close() }
                     }
-                } finally {
-                    runCatching { sock.close() }
                 }
             }, "airplay-dyn-teardown").apply { isDaemon = true; start() }
         } else {

@@ -269,18 +269,20 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
             )
         }
-        if (vec.hasCastDashcastConfirmed) {
+        if (vec.hasCastWebReceiverOption) {
+            val effectiveAppId = vec.customCastAppId.trim().ifBlank { CastV2Protocol.APP_DASHCAST }
+            val isCustom = vec.hasCustomCastWebApp
             out += CastRecipe(
                 id = "CTRL_CAST_WEB_RECEIVER",
                 slot = CastSlot.TALK,
                 bankId = bankId,
-                title = "Google Cast Web Receiver (DashCast)",
-                shortLabelTag = "Cast Web",
-                description = "Launches confirmed Cast Web Receiver (84912283 or custom App ID) into browser DOM.",
+                title = if (isCustom) "Google Cast Web Receiver ($effectiveAppId)" else "Google Cast Web Receiver (DashCast)",
+                shortLabelTag = if (isCustom) "Cast Web ($effectiveAppId)" else "Cast Web",
+                description = "Launches Cast Web Receiver ($effectiveAppId) into browser DOM.",
                 orderHint = 86,
-                requires = { v, caps -> CastCapToken.AUTH_CAST_TLS in caps && v.hasCastDashcastConfirmed },
+                requires = { v, caps -> CastCapToken.AUTH_CAST_TLS in caps && v.hasCastWebReceiverOption },
                 provides = setOf(CastCapToken.CTRL_CAST_CUSTOM_WEB),
-                params = mapOf("castAppId" to CastV2Protocol.APP_DASHCAST),
+                params = mapOf("castAppId" to effectiveAppId),
                 talkProtocol = TalkProtocol.GOOGLE_CAST_V2,
                 automationTier = AutomationTier.ZERO_TOUCH,
                 probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
@@ -611,11 +613,30 @@ object ControlSurfaceBank : FeatureConstructorBank {
     /**
      * Distinguishes true AirPlay 2 HAP Transient receivers (feature bit 48 = `0x10000` in upper 32-bit word
      * or `srcvers >= 366`) from legacy AirTunes 320.20 (Kindlink / UxPlay legacy Curve25519).
+     *
+     * Handles all three wire encodings of `features`:
+     *  - mDNS split pair `"0xLO,0xHI"`
+     *  - bplist `GET /info` 64-bit hex `"0x100005a7ffff7"`
+     *  - XML `/server-info` base-10 `<integer>...</integer>`
      */
     fun supportsHapTransient(featuresHex: String, srcVers: String): Boolean {
-        val parts = featuresHex.split(',').map { it.trim().removePrefix("0x").removePrefix("0X") }
-        val hi = parts.getOrNull(1)?.toLongOrNull(16) ?: 0L
-        if ((hi and (1L shl 16)) != 0L) return true
+        val raw = featuresHex.trim()
+        if (raw.isNotEmpty()) {
+            if (',' in raw) {
+                val parts = raw.split(',').map { it.trim().removePrefix("0x").removePrefix("0X") }
+                val hi = parts.getOrNull(1)?.let { runCatching { java.lang.Long.parseUnsignedLong(it, 16) }.getOrNull() } ?: 0L
+                if ((hi and (1L shl 16)) != 0L) return true
+            } else {
+                val full64 = if (raw.startsWith("0x", ignoreCase = true)) {
+                    runCatching { java.lang.Long.parseUnsignedLong(raw.substring(2), 16) }.getOrNull()
+                } else if (raw.all { it.isDigit() }) {
+                    runCatching { java.lang.Long.parseUnsignedLong(raw, 10) }.getOrNull()
+                } else {
+                    runCatching { java.lang.Long.parseUnsignedLong(raw, 16) }.getOrNull()
+                }
+                if (full64 != null && ((full64 ushr 48) and 1L) != 0L) return true
+            }
+        }
         val major = Regex("""(\d+)""").find(srcVers)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
         return major >= 366
     }

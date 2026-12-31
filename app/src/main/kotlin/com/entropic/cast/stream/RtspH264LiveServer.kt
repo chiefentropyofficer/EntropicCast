@@ -90,7 +90,7 @@ class RtspH264LiveServer(
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var encoderThread: Thread? = null
     @Volatile private var acceptThread: Thread? = null
-    @Volatile private var activeCodec: MediaCodec? = null
+    private val syncFrameRequested = AtomicBoolean(false)
     @Volatile private var cachedSps: ByteArray? = null
     @Volatile private var cachedPps: ByteArray? = null
     @Volatile private var csdLatch: CountDownLatch = CountDownLatch(1)
@@ -135,6 +135,7 @@ class RtspH264LiveServer(
             cachedSps = null
             cachedPps = null
             csdLatch = CountDownLatch(1)
+            syncFrameRequested.set(false)
             clientConnectCounter.set(0)
             clientPlayCounter.set(0)
             activeWidth = (videoPlan?.width ?: 1280).coerceIn(640, 1920)
@@ -177,6 +178,7 @@ class RtspH264LiveServer(
             ss = serverSocket
             serverSocket = null
         }
+        syncFrameRequested.set(false)
         runCatching { ss?.close() }
         for (c in clients) c.closeQuietly()
         clients.clear()
@@ -187,12 +189,9 @@ class RtspH264LiveServer(
         }
     }
 
+    /** Thread-safe IDR request consumed strictly on the owning `rtsp-h264-enc` encoder thread. */
     private fun requestSyncFrame() {
-        val enc = activeCodec ?: return
-        runCatching {
-            val b = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
-            enc.setParameters(b)
-        }
+        syncFrameRequested.set(true)
     }
 
     private fun runEncoderLoop(myGen: Long, videoPlan: VideoPlan?, captureHub: ScreenCaptureHub?) {
@@ -239,7 +238,10 @@ class RtspH264LiveServer(
                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                     }
                     if (wantScreen) {
-                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                        setLong(
+                            MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,
+                            videoPlan?.repeatPreviousFrameAfterUs ?: 100_000L
+                        )
                         setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                     }
                 }
@@ -257,7 +259,6 @@ class RtspH264LiveServer(
             val surf = enc.createInputSurface()
             inputSurface = surf
             enc.start()
-            activeCodec = enc
 
             val useRealScreen = if (wantScreen && captureHub != null) {
                 val ok = captureHub.attachOutputSurface(
@@ -273,6 +274,7 @@ class RtspH264LiveServer(
             } else false
 
             val info = MediaCodec.BufferInfo()
+            val syncReqBundle = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
             val paint = Paint(Paint.ANTI_ALIAS_FLAG)
             val t0 = SystemClock.elapsedRealtime()
             var patternSeq = 0L
@@ -292,43 +294,54 @@ class RtspH264LiveServer(
                     surf.unlockCanvasAndPost(canvas)
                 }
 
-                val outIdx = enc.dequeueOutputBuffer(info, 20_000L)
-                when {
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val fmt = enc.outputFormat
-                        SessionTimeline.state("RTSP_ENC_FMT", "$fmt", connId)
-                        AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-0")?.let { cachedSps = it }
-                        AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-1")?.let { cachedPps = it }
-                        if (cachedSps != null && cachedPps != null) csdLatch.countDown()
-                    }
-                    outIdx >= 0 -> {
-                        val buf = enc.getOutputBuffer(outIdx)
-                        if (buf != null && info.size > 0) {
-                            val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                            val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                            buf.position(info.offset)
-                            buf.limit(info.offset + info.size)
-                            val raw = ByteArray(info.size)
-                            buf.get(raw)
-                            val nalus = RtpH264Packetizer.extractAnnexBNalus(raw)
-                            for (n in nalus) {
-                                if (n.isEmpty()) continue
-                                when (n[0].toInt() and 0x1F) {
-                                    7 -> cachedSps = n
-                                    8 -> cachedPps = n
+                if (syncFrameRequested.compareAndSet(true, false)) {
+                    runCatching { enc.setParameters(syncReqBundle) }
+                }
+
+                // Drain ALL ready codec output buffers on the owning encoder thread
+                var pollTimeoutUs = 20_000L
+                while (running.get() && gen.get() == myGen) {
+                    val outIdx = enc.dequeueOutputBuffer(info, pollTimeoutUs)
+                    pollTimeoutUs = 0L
+                    when {
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val fmt = enc.outputFormat
+                            SessionTimeline.state("RTSP_ENC_FMT", "$fmt", connId)
+                            AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-0")?.let { cachedSps = it }
+                            AirPlayPacketFramer.extractNalFromCsd(fmt, "csd-1")?.let { cachedPps = it }
+                            if (cachedSps != null && cachedPps != null) csdLatch.countDown()
+                        }
+                        outIdx >= 0 -> {
+                            val buf = enc.getOutputBuffer(outIdx)
+                            if (buf != null && info.size > 0) {
+                                val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                buf.position(info.offset)
+                                buf.limit(info.offset + info.size)
+                                val raw = ByteArray(info.size)
+                                buf.get(raw)
+                                val nalus = RtpH264Packetizer.extractAnnexBNalus(raw)
+                                for (n in nalus) {
+                                    if (n.isEmpty()) continue
+                                    when (n[0].toInt() and 0x1F) {
+                                        7 -> cachedSps = n
+                                        8 -> cachedPps = n
+                                    }
+                                }
+                                if (cachedSps != null && cachedPps != null) csdLatch.countDown()
+
+                                if (!isConfig && nalus.isNotEmpty() && clients.isNotEmpty()) {
+                                    if (firstPtsUs < 0L) firstPtsUs = info.presentationTimeUs
+                                    val relUs = (info.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
+                                    val relTs90k = (relUs * 90L) / 1000L
+                                    dispatchAccessUnit(nalus, isKey, relTs90k)
+                                    framesSinceStat++
                                 }
                             }
-                            if (cachedSps != null && cachedPps != null) csdLatch.countDown()
-
-                            if (!isConfig && nalus.isNotEmpty() && clients.isNotEmpty()) {
-                                if (firstPtsUs < 0L) firstPtsUs = info.presentationTimeUs
-                                val relUs = (info.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
-                                val relTs90k = (relUs * 90L) / 1000L
-                                dispatchAccessUnit(nalus, isKey, relTs90k)
-                                framesSinceStat++
-                            }
+                            enc.releaseOutputBuffer(outIdx, false)
                         }
-                        enc.releaseOutputBuffer(outIdx, false)
+                        else -> break
                     }
                 }
 
@@ -353,7 +366,7 @@ class RtspH264LiveServer(
                 SessionTimeline.err("RTSP_ENC", "RTSP encoder error", t, connId)
             }
         } finally {
-            activeCodec = null
+            syncFrameRequested.set(false)
             if (attachedToHub) {
                 runCatching { captureHub?.detachOutputSurface(inputSurface, connId) }
             }

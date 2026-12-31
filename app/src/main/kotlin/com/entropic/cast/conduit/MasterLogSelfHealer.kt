@@ -266,7 +266,15 @@ object LogCausalAnalyzer {
                     }
                 }
                 "TIZEN_WS", "WEBOS_SSAP", "VIDAA_MQTT", "ROKU_ECP" -> {
-                    if (e.dir == SessionTimeline.Dir.ERR || "unauthorized" in dl || "fail:" in dl || "rejected" in dl || "timed out" in dl) {
+                    if (e.dir == SessionTimeline.Dir.ERR ||
+                        "unauthorized" in dl ||
+                        "fail:" in dl ||
+                        "failed" in dl ||
+                        "rejected" in dl ||
+                        "did not accept" in dl ||
+                        "error:" in dl ||
+                        "timed out" in dl
+                    ) {
                         sawControlLaunchFailed = true
                     }
                 }
@@ -292,12 +300,13 @@ object LogCausalAnalyzer {
         if (sawCastDashcastFailed) {
             symptoms += WireSymptom.CAST_DASHCAST_FAILED
         }
-        val isAutomatedBrowserLaunch = ir.talk.protocol == TalkProtocol.TIZEN_BROWSER_MSE ||
+        val isAutomatedControlLaunch = ir.talk.protocol == TalkProtocol.TIZEN_BROWSER_MSE ||
             ir.talk.protocol == TalkProtocol.LG_WEBOS_SSAP ||
-            ir.talk.protocol == TalkProtocol.HISENSE_VIDAA_MQTT
+            ir.talk.protocol == TalkProtocol.HISENSE_VIDAA_MQTT ||
+            ir.talk.protocol == TalkProtocol.ROKU_ECP
         if (sawControlLaunchFailed ||
-            (isAutomatedBrowserLaunch && httpReqCount == 0 && !sawBrowserDirectFailed &&
-                feedback in setOf(VisualFeedback.BLACK_SCREEN, VisualFeedback.NO_DISPLAY, VisualFeedback.ERROR))
+            (isAutomatedControlLaunch && httpReqCount == 0 && !sawBrowserDirectFailed &&
+                feedback in setOf(VisualFeedback.BLACK_SCREEN, VisualFeedback.LOADING, VisualFeedback.NO_DISPLAY, VisualFeedback.ERROR))
         ) {
             symptoms += WireSymptom.CONTROL_LAUNCH_FAILED
         }
@@ -546,13 +555,13 @@ object MasterLogSelfHealer {
         }
 
         // 3. UPnP 701/716 busy transition -> issue Stop() before SetAVTransportURI
-        if (WireSymptom.UPNP_701_BUSY in allSymptoms && !box.dlnaStopBeforeSetUri) {
-            box = box.copy(dlnaStopBeforeSetUri = true)
+        if (WireSymptom.UPNP_701_BUSY in allSymptoms && box.dlnaStopFirstMode != "FORCE_ON") {
+            box = box.copy(dlnaStopBeforeSetUri = true, dlnaStopFirstMode = "FORCE_ON")
             mutations += "TALK.stopBeforeSetUri -> true (UPnP 701/716 busy state)"
             slotsPatchedByGlovebox += CastSlot.TALK
         }
 
-        // 3b. UPnP control URL returned 404 or refused connection -> reset control URL / toggle stopFirst, or quarantine UPnP on pass 2
+        // 3b. UPnP control URL returned 404 or refused connection -> reset control URL / force skip Stop(), or quarantine UPnP on pass 2
         if (WireSymptom.UPNP_CONTROL_404_OR_REFUSED in allSymptoms) {
             if (healPass >= 2) {
                 nextChamber = CastEliminationChamber.quarantineSlotRecipe(
@@ -565,8 +574,13 @@ object MasterLogSelfHealer {
                     mutations += "TALK.controlUrl -> reset to probed UPnP endpoint"
                     slotsPatchedByGlovebox += CastSlot.TALK
                 }
-                if (box.dlnaStopBeforeSetUri) {
-                    box = box.copy(dlnaStopBeforeSetUri = false)
+                val effectiveStopFirst = when (box.dlnaStopFirstMode) {
+                    "FORCE_OFF" -> false
+                    "FORCE_ON" -> true
+                    else -> box.dlnaStopBeforeSetUri || !vec.hasLegacyMicroStack
+                }
+                if (effectiveStopFirst) {
+                    box = box.copy(dlnaStopBeforeSetUri = false, dlnaStopFirstMode = "FORCE_OFF")
                     mutations += "TALK.stopBeforeSetUri -> false (skip rejected Stop call)"
                     slotsPatchedByGlovebox += CastSlot.TALK
                 }
@@ -580,8 +594,8 @@ object MasterLogSelfHealer {
 
         // 4. Play 200 but receiver never fetched HTTP stream -> stopFirst + empty DIDL + rotate HTTP port
         if (WireSymptom.ZERO_HTTP_FETCH_AFTER_PLAY in allSymptoms) {
-            if (!box.dlnaStopBeforeSetUri) {
-                box = box.copy(dlnaStopBeforeSetUri = true)
+            if (box.dlnaStopFirstMode != "FORCE_ON") {
+                box = box.copy(dlnaStopBeforeSetUri = true, dlnaStopFirstMode = "FORCE_ON")
                 mutations += "TALK.stopBeforeSetUri -> true (reset stuck AVTransport before Play)"
                 slotsPatchedByGlovebox += CastSlot.TALK
             }
@@ -674,6 +688,7 @@ object MasterLogSelfHealer {
             if (healPass == 1) {
                 box = box.copy(
                     dlnaStopBeforeSetUri = true,
+                    dlnaStopFirstMode = "FORCE_ON",
                     dlnaOmitOrgPn = true,
                     dlnaRangePolicy = "200_IGNORE",
                     videoForceBaseline = true,
@@ -684,6 +699,7 @@ object MasterLogSelfHealer {
             } else {
                 box = box.copy(
                     dlnaStopBeforeSetUri = true,
+                    dlnaStopFirstMode = "FORCE_ON",
                     dlnaEmptyDidl = true,
                     dlnaRangePolicy = "200_IGNORE",
                     dlnaHttpPortOverride = if (box.dlnaHttpPortOverride == 8099) 8188 else 8099,

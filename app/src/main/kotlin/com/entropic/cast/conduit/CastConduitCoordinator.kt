@@ -115,6 +115,7 @@ class CastConduitCoordinator(
 
     // Home top-3 candidate deck & self-heal session state
     private var solvedForCurrentTarget: Boolean = false
+    private var deckFromSealedFastPath: Boolean = false
     private var activeDeck: List<CandidateDeckEntry> = emptyList()
     private val triedIrHashes = LinkedHashSet<String>()
     private val attemptLedger = ArrayList<AttemptRecord>()
@@ -152,6 +153,26 @@ class CastConduitCoordinator(
             .ifBlank { snap.rokuModel }
             .ifBlank { snap.upnpModelName }
             .ifBlank { "Receiver $fp" }
+
+        val chamber = CastEliminationChamber.load(context, fp)
+        var glovebox = SinkGloveboxStore.load(context, fp)
+        var boxDirty = false
+        if (snap.avTransportControlUrl.isNotBlank() && glovebox.avTransportControlUrl != snap.avTransportControlUrl) {
+            glovebox = glovebox.copy(avTransportControlUrl = snap.avTransportControlUrl)
+            boxDirty = true
+        }
+        if (snap.connectionManagerControlUrl.isNotBlank() && glovebox.connectionManagerControlUrl != snap.connectionManagerControlUrl) {
+            glovebox = glovebox.copy(connectionManagerControlUrl = snap.connectionManagerControlUrl)
+            boxDirty = true
+        }
+        if (snap.avTransportEventSubUrl.isNotBlank() && glovebox.avTransportEventSubUrl != snap.avTransportEventSubUrl) {
+            glovebox = glovebox.copy(avTransportEventSubUrl = snap.avTransportEventSubUrl)
+            boxDirty = true
+        }
+        if (boxDirty) {
+            glovebox = glovebox.copy(updatedAtMs = System.currentTimeMillis())
+            SinkGloveboxStore.save(context, glovebox)
+        }
 
         val vec = SinkVector(
             fingerprint = fp,
@@ -191,6 +212,7 @@ class CastConduitCoordinator(
             port7100DirectXmlOk = snap.port7100DirectXmlOk,
             castTls8009Open = snap.castTls8009Open,
             castAvailableApps = snap.castAvailableApps,
+            customCastAppId = glovebox.castCustomAppId,
             tizenOs = snap.tizenOs,
             tizenModel = snap.tizenModel,
             tizenTokenAuth = snap.tizenTokenAuth,
@@ -210,25 +232,6 @@ class CastConduitCoordinator(
             encoderMaxBitrateBps = enc?.maxBitrateBps ?: 8_000_000
         )
 
-        val chamber = CastEliminationChamber.load(context, fp)
-        var glovebox = SinkGloveboxStore.load(context, fp)
-        var boxDirty = false
-        if (snap.avTransportControlUrl.isNotBlank() && glovebox.avTransportControlUrl != snap.avTransportControlUrl) {
-            glovebox = glovebox.copy(avTransportControlUrl = snap.avTransportControlUrl)
-            boxDirty = true
-        }
-        if (snap.connectionManagerControlUrl.isNotBlank() && glovebox.connectionManagerControlUrl != snap.connectionManagerControlUrl) {
-            glovebox = glovebox.copy(connectionManagerControlUrl = snap.connectionManagerControlUrl)
-            boxDirty = true
-        }
-        if (snap.avTransportEventSubUrl.isNotBlank() && glovebox.avTransportEventSubUrl != snap.avTransportEventSubUrl) {
-            glovebox = glovebox.copy(avTransportEventSubUrl = snap.avTransportEventSubUrl)
-            boxDirty = true
-        }
-        if (boxDirty) {
-            glovebox = glovebox.copy(updatedAtMs = System.currentTimeMillis())
-            SinkGloveboxStore.save(context, glovebox)
-        }
         val sealed = CastAdapterStore.loadPrimary(context, fp)
         val hasPrev = CastAdapterStore.hasPrevious(context, fp)
 
@@ -247,6 +250,7 @@ class CastConduitCoordinator(
             selectedIndex = 0
             lastBlockedByDrm = vec.drmWallDetected
             solvedForCurrentTarget = false
+            deckFromSealedFastPath = false
             activeDeck = emptyList()
             triedIrHashes.clear()
             attemptLedger.clear()
@@ -276,6 +280,7 @@ class CastConduitCoordinator(
             lastHasPrev = false
             lastBlockedByDrm = false
             solvedForCurrentTarget = false
+            deckFromSealedFastPath = false
             activeDeck = emptyList()
             triedIrHashes.clear()
             attemptLedger.clear()
@@ -368,7 +373,7 @@ class CastConduitCoordinator(
         val topDistinct = CastCubeCompiler.pickTopDistinct(ordered, maxCount = maxCount)
         val deck = topDistinct.mapIndexed { idx, adapter ->
             val ir = CastPipelineIrCompiler.compileIr(adapter, vec, glovebox, capSrc)
-            val isSealedMatch = sealed != null && adapter.adapterKey == sealed.adapterKey
+            val isSealedMatch = isSealedAdapterMatch(adapter, sealed)
             CandidateDeckEntry(
                 index = idx,
                 adapter = adapter,
@@ -393,6 +398,7 @@ class CastConduitCoordinator(
                 selectedIndex = 0
                 activeDeck = deck
                 solvedForCurrentTarget = true
+                deckFromSealedFastPath = false
                 lastBlueprintMatched = blueprintCloned
                 lastBlockedByDrm = compiled.blockedByDrmWall && deck.isEmpty()
                 lastBlockerReason = blocker
@@ -425,14 +431,17 @@ class CastConduitCoordinator(
     /** Legacy alias kept for Settings workbench "Re-solve" button. */
     fun resolveForCurrent(): ConduitUiSnapshot = solveTopCandidates(3)
 
-    /** Records an asynchronous Wi-Fi P2P WFD Miracast peer discovery onto the active SinkVector. */
-    fun markWfdPeerFound() {
-        synchronized(lock) {
-            val vec = lastVector ?: return
-            if (!vec.wfdMiracastPeerFound) {
-                lastVector = vec.copy(wfdMiracastPeerFound = true)
-            }
+    /**
+     * Records an asynchronous Wi-Fi P2P WFD Miracast peer discovery onto the active SinkVector.
+     * Returns true when the flag flipped from false -> true on an already-solved target so UI can refresh.
+     */
+    fun markWfdPeerFound(): Boolean = synchronized(lock) {
+        val vec = lastVector ?: return@synchronized false
+        if (!vec.wfdMiracastPeerFound) {
+            lastVector = vec.copy(wfdMiracastPeerFound = true)
+            return@synchronized solvedForCurrentTarget
         }
+        false
     }
 
     /** Returns true when the sealed Primary adapter targets Android OS Wireless Display handoff (no MediaProjection needed). */
@@ -488,6 +497,7 @@ class CastConduitCoordinator(
             selectedIndex = 0
             activeDeck = listOf(entry)
             solvedForCurrentTarget = true
+            deckFromSealedFastPath = true
             PreparedLaunch(0, cloned, ir, box, startSeq)
         }
         if (fastDirect != null) {
@@ -501,6 +511,82 @@ class CastConduitCoordinator(
             if (idx >= 0) idx else if (activeDeck.isNotEmpty()) 0 else -1
         }
         return if (sealedIdx >= 0) prepareDeckLaunch(sealedIdx) else null
+    }
+
+    /**
+     * Expands a 1-card sealed fast-path deck into up to [maxCount] distinct candidates while preserving
+     * current entry statuses (e.g. CASTING / FAILED_*) and tried IR hashes.
+     */
+    fun ensureFullDeckSolved(maxCount: Int = 3): ConduitUiSnapshot {
+        val myGen: Long
+        val vec: SinkVector
+        val chamber: CastEliminationChamberState
+        val glovebox: SinkGlovebox
+        val sealed: ResolvedCastAdapter?
+        val capSrc: CaptureSource
+        val existingEntries: List<CandidateDeckEntry>
+        synchronized(lock) {
+            if (!deckFromSealedFastPath && activeDeck.size >= maxCount) return uiSnapshotLocked()
+            vec = lastVector ?: return uiSnapshotLocked()
+            myGen = targetGen
+            chamber = lastChamber ?: CastEliminationChamber.load(context, vec.fingerprint)
+            glovebox = lastGlovebox ?: SinkGloveboxStore.load(context, vec.fingerprint)
+            sealed = lastSealed ?: CastAdapterStore.loadPrimary(context, vec.fingerprint)
+            capSrc = captureSourceMode
+            existingEntries = activeDeck.toList()
+        }
+        if (vec.proxyIntercepted) return synchronized(lock) { uiSnapshotLocked() }
+
+        val compiled = CastCubeCompiler.compile(
+            CompileRequest(
+                vector = vec,
+                chamber = chamber,
+                glovebox = glovebox,
+                captureSource = capSrc,
+                maxCandidates = 64
+            )
+        )
+        val ordered = promoteSealed(vec, chamber, glovebox, compiled.candidates, sealed, capSrc)
+        val existingByKey = existingEntries.associateBy { it.adapter.adapterKey }
+        val existingByIr = existingEntries.associateBy { it.ir.irHash }
+        val mergedAdapters = ArrayList<CompiledCastAdapter>(maxCount)
+        for (e in existingEntries) mergedAdapters += e.adapter
+        val extra = CastCubeCompiler.pickTopDistinct(
+            ordered.filterNot { cand ->
+                cand.adapterKey in existingByKey ||
+                    existingEntries.any { it.adapter.diversityGroupKey() == cand.diversityGroupKey() }
+            },
+            maxCount = (maxCount - mergedAdapters.size).coerceAtLeast(0)
+        )
+        mergedAdapters += extra
+
+        val expandedDeck = mergedAdapters.take(maxCount).mapIndexed { idx, adapter ->
+            val ir = CastPipelineIrCompiler.compileIr(adapter, vec, glovebox, capSrc)
+            val prev = existingByKey[adapter.adapterKey] ?: existingByIr[ir.irHash]
+            if (prev != null) {
+                prev.copy(index = idx, adapter = adapter, ir = ir)
+            } else {
+                val isSealedMatch = isSealedAdapterMatch(adapter, sealed)
+                CandidateDeckEntry(
+                    index = idx,
+                    adapter = adapter,
+                    ir = ir,
+                    status = if (isSealedMatch) CandidateStatus.SEALED else CandidateStatus.READY,
+                    isSealed = isSealedMatch,
+                    isHealed = glovebox.healPassCount > 0
+                )
+            }
+        }
+
+        synchronized(lock) {
+            if (targetGen == myGen) {
+                lastCandidates = ordered
+                activeDeck = expandedDeck
+                deckFromSealedFastPath = false
+                solvedForCurrentTarget = true
+            }
+            return uiSnapshotLocked()
+        }
     }
 
     /** Prepares whichever candidate is currently selected in the Settings workbench. */
@@ -623,10 +709,11 @@ class CastConduitCoordinator(
             else -> CandidateStatus.FAILED_OTHER
         }
 
-        val nextCandidate: CandidateDeckEntry?
+        var nextCandidate: CandidateDeckEntry?
         val currentLedgerSnapshot: List<AttemptRecord>
         val triedHashesSnapshot: Set<String>
         val nextHealPass: Int
+        val shouldExpandFastPath: Boolean
         synchronized(lock) {
             if (targetGen != myGen) return FeedbackOutcome.NoActive
             lastChamber = updatedChamber
@@ -642,21 +729,35 @@ class CastConduitCoordinator(
                     it.status == CandidateStatus.HEALED ||
                     (it.status == CandidateStatus.SEALED && it.ir.irHash !in triedIrHashes)
             }
+            shouldExpandFastPath = (nextCandidate == null && deckFromSealedFastPath)
             currentLedgerSnapshot = attemptLedger.toList()
             triedHashesSnapshot = triedIrHashes.toSet()
             nextHealPass = sessionHealPass + 1
         }
 
+        if (shouldExpandFastPath) {
+            ensureFullDeckSolved(3)
+            nextCandidate = synchronized(lock) {
+                if (targetGen != myGen) return FeedbackOutcome.NoActive
+                activeDeck.firstOrNull {
+                    it.status == CandidateStatus.READY ||
+                        it.status == CandidateStatus.HEALED ||
+                        (it.status == CandidateStatus.SEALED && it.ir.irHash !in triedIrHashes)
+                }
+            }
+        }
+
         if (nextCandidate != null) {
+            val chosen = nextCandidate!!
             log(
                 ProbeLevel.STEP,
                 "CONDUIT_NEXT",
-                "Advancing to #${nextCandidate.index + 1} ${nextCandidate.adapter.displayTitle()} (${nextCandidate.adapter.displaySubtitle()})"
+                "Advancing to #${chosen.index + 1} ${chosen.adapter.displayTitle()} (${chosen.adapter.displaySubtitle()})"
             )
             return FeedbackOutcome.AdvanceToCandidate(
                 snapshot = snapshot(),
-                nextIndex = nextCandidate.index,
-                nextEntry = nextCandidate,
+                nextIndex = chosen.index,
+                nextEntry = chosen,
                 diagnosis = analysis.summary
             )
         }
@@ -854,20 +955,20 @@ class CastConduitCoordinator(
             updatedAtMs = System.currentTimeMillis()
         )
         SinkGloveboxStore.save(context, updated)
+        val shouldResolve: Boolean
         synchronized(lock) {
             if (lastVector?.fingerprint == vec.fingerprint) {
                 lastGlovebox = updated
-                if (activeDeck.isNotEmpty()) {
-                    activeDeck = activeDeck.map { entry ->
-                        entry.copy(ir = CastPipelineIrCompiler.compileIr(entry.adapter, vec, updated, captureSourceMode))
-                    }
-                }
+                lastVector = vec.copy(customCastAppId = clean)
+                shouldResolve = solvedForCurrentTarget
+            } else {
+                shouldResolve = false
             }
         }
         val msg = if (clean.isNotBlank()) "Custom Cast Web Receiver App ID set to $clean" else "Reset Cast Web Receiver App ID to default (DashCast)"
         SessionTimeline.state("CAST_APP_ID", msg)
         log(ProbeLevel.OK, "CAST_APP_ID", msg)
-        return snapshot()
+        return if (shouldResolve) solveTopCandidates(3) else snapshot()
     }
 
     private fun promoteSealed(
@@ -881,7 +982,7 @@ class CastConduitCoordinator(
         if (sealed == null || !sealed.scorecard.sightGatePassed || sealed.chosenRecipeIds.isEmpty()) {
             return compiledCandidates
         }
-        val existingIdx = compiledCandidates.indexOfFirst { it.adapterKey == sealed.adapterKey }
+        val existingIdx = compiledCandidates.indexOfFirst { isSealedAdapterMatch(it, sealed) }
         val target: CompiledCastAdapter = if (existingIdx >= 0) {
             compiledCandidates[existingIdx]
         } else {
@@ -901,6 +1002,21 @@ class CastConduitCoordinator(
         val fasterTier = others.filter { it.deliveryTier.rank < target.deliveryTier.rank }
         val sameOrSlower = others.filter { it.deliveryTier.rank >= target.deliveryTier.rank }
         return fasterTier + listOf(target) + sameOrSlower
+    }
+
+    companion object {
+        /**
+         * Returns true when [adapter] matches the receiver's sight-gate-verified [sealed] Primary,
+         * including when Slot 0 (`LINK`) was rebound across Wi-Fi bands (e.g. 5 GHz <-> 2.4 GHz).
+         */
+        fun isSealedAdapterMatch(adapter: CompiledCastAdapter, sealed: ResolvedCastAdapter?): Boolean {
+            if (sealed == null || !sealed.scorecard.sightGatePassed) return false
+            if (adapter.adapterKey == sealed.adapterKey) return true
+            if (sealed.chosenRecipeIds.isEmpty()) return false
+            return CastSlot.ordered.all { slot ->
+                slot == CastSlot.LINK || adapter.chosenRecipeIds[slot] == sealed.chosenRecipeIds[slot]
+            }
+        }
     }
 
     private fun sealCandidate(

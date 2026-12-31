@@ -153,8 +153,8 @@ class CastStreamingEngine(
                 try {
                     val dp = DatagramPacket(buf, buf.size)
                     sock.receive(dp)
-                    val fb = CastRtcpCodec.parseFeedbackCompound(dp.data, dp.length)
-                    if (fb.mediaSsrc != 0 && fb.mediaSsrc != videoSsrc) continue
+                    val fb = CastRtcpCodec.parseFeedbackCompound(dp.data, dp.length, expectedMediaSsrc = videoSsrc)
+                    if (!fb.hasCastFeedback && !fb.hasReceiverReport && !fb.requestPli && fb.nacks.isEmpty()) continue
                     if (fb.hasCastFeedback || fb.hasReceiverReport) {
                         val first = receivedAckOrRr.compareAndSet(false, true)
                         if (first) {
@@ -343,6 +343,9 @@ class CastStreamingEngine(
             var basePtsUs = -1L
             val baseRtpTs = Random.nextInt(10_000, 900_000).toLong()
             var sentFirstKey = false
+            var firstVideoTxMs = 0L
+            var sentNoAckNudge = false
+            var warnedNoAck = false
 
             while (running.get() && castClient.isConnected() && !revoked.get()) {
                 if (!useRealScreen) {
@@ -419,6 +422,7 @@ class CastStreamingEngine(
                                     ring.storeFrame(frameId, packets)
 
                                     val nowMs = SystemClock.elapsedRealtime()
+                                    if (firstVideoTxMs == 0L) firstVideoTxMs = nowMs
                                     if (nowMs - lastSrMs >= 500L) {
                                         val monoUnixMs = anchorUnixMs + (nowMs - t0)
                                         val sr = CastRtcpCodec.buildSenderReport(
@@ -448,6 +452,22 @@ class CastStreamingEngine(
                 }
 
                 val now = SystemClock.elapsedRealtime()
+                // Receiver-ACK watchdog: at 2.5s nudge with an IDR + SR; at 5s log CAST_STREAM_ERR so Master Log Self-Heal diagnoses silent failure
+                if (firstVideoTxMs > 0L && !receivedAckOrRr.get()) {
+                    val sinceFirstTx = now - firstVideoTxMs
+                    if (!sentNoAckNudge && sinceFirstTx >= 2_500L) {
+                        sentNoAckNudge = true
+                        pliRequested.set(true)
+                        lastSrMs = 0L
+                        SessionTimeline.state("CAST_RTP_WATCHDOG", "No RTCP ACK after 2.5s — forcing IDR + SR nudge", connId)
+                    } else if (!warnedNoAck && sinceFirstTx >= 5_000L) {
+                        warnedNoAck = true
+                        val msg = "No RTCP ACK/RR from receiver after 5s (sent=${txFrames.get()} frames -> target=${ir.link.targetHost}); receiver may have rejected stream/crypto"
+                        SessionTimeline.err("CAST_RTP", msg, connId = connId)
+                        log(ProbeLevel.WARN, "CAST_RTP", msg)
+                    }
+                }
+
                 val dt = now - lastStatMs
                 if (dt >= 2_000L) {
                     val deltaB = txOctets.get() - lastOctetsStat

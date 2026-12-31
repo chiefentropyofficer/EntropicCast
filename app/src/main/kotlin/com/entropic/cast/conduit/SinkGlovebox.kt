@@ -19,6 +19,7 @@ data class SinkGlovebox(
     val connectionManagerControlUrl: String = "",
     val avTransportEventSubUrl: String = "",
     val dlnaStopBeforeSetUri: Boolean = false,
+    val dlnaStopFirstMode: String = "AUTO", // AUTO | FORCE_ON | FORCE_OFF
     val dlnaOmitOrgPn: Boolean = false,
     val dlnaEmptyDidl: Boolean = false,
     val dlnaMimeOverride: String = "",
@@ -40,7 +41,10 @@ data class SinkGlovebox(
 ) {
     fun summaryText(): String = buildString {
         append("rtspRetry=$rtspMaxAttempts cooldown=${rtspCooldownMs}ms lat=${mirrorLatencyMs}ms")
-        if (dlnaStopBeforeSetUri) append(" stopFirst")
+        when {
+            dlnaStopFirstMode == "FORCE_OFF" -> append(" skipStopFirst")
+            dlnaStopFirstMode == "FORCE_ON" || dlnaStopBeforeSetUri -> append(" stopFirst")
+        }
         if (dlnaOmitOrgPn) append(" omitPN")
         if (dlnaEmptyDidl) append(" emptyDIDL")
         if (dlnaMimeOverride.isNotBlank()) append(" mime=$dlnaMimeOverride")
@@ -68,6 +72,7 @@ data class SinkGlovebox(
         put("conn_mgr_control_url", connectionManagerControlUrl)
         put("av_transport_event_url", avTransportEventSubUrl)
         put("dlna_stop_before_set_uri", dlnaStopBeforeSetUri)
+        put("dlna_stop_first_mode", dlnaStopFirstMode)
         put("dlna_omit_org_pn", dlnaOmitOrgPn)
         put("dlna_empty_didl", dlnaEmptyDidl)
         put("dlna_mime_override", dlnaMimeOverride)
@@ -106,6 +111,12 @@ data class SinkGlovebox(
                     updatedAtMs = System.currentTimeMillis()
                 )
             }
+            val legacyStopFirst = o.optBoolean("dlna_stop_before_set_uri", false)
+            val rawStopMode = o.optString("dlna_stop_first_mode", "").uppercase(java.util.Locale.ROOT)
+            val stopMode = when (rawStopMode) {
+                "FORCE_ON", "FORCE_OFF", "AUTO" -> rawStopMode
+                else -> if (legacyStopFirst) "FORCE_ON" else "AUTO"
+            }
             return SinkGlovebox(
                 fingerprint = fp,
                 rtspCooldownMs = o.optLong("rtsp_cooldown_ms", 5_000L).coerceIn(1_000L, 60_000L),
@@ -116,7 +127,8 @@ data class SinkGlovebox(
                 avTransportControlUrl = o.optString("av_transport_control_url", ""),
                 connectionManagerControlUrl = o.optString("conn_mgr_control_url", ""),
                 avTransportEventSubUrl = o.optString("av_transport_event_url", ""),
-                dlnaStopBeforeSetUri = o.optBoolean("dlna_stop_before_set_uri", false),
+                dlnaStopBeforeSetUri = legacyStopFirst,
+                dlnaStopFirstMode = stopMode,
                 dlnaOmitOrgPn = o.optBoolean("dlna_omit_org_pn", false),
                 dlnaEmptyDidl = o.optBoolean("dlna_empty_didl", false),
                 dlnaMimeOverride = o.optString("dlna_mime_override", ""),

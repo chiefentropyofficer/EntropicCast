@@ -17,6 +17,47 @@ object Fmp4Muxer {
 
     const val TIMESCALE = 90_000
 
+    /**
+     * Enforces ISO BMFF / W3C MSE timeline conservation across single-frame fragments:
+     * `tfdt[k+1] == tfdt[k] + dur[k]` with `dur[k] >= 1` for EVERY input PTS sequence
+     * (including jitter, duplicate/regressing timestamps, GC pauses, and static screens).
+     */
+    class ContiguousTimeline(
+        fps: Int,
+        private val maxDurationTicks: Int = TIMESCALE / 2
+    ) {
+        val defaultFrameTicks: Int = (TIMESCALE / fps.coerceIn(1, 120)).coerceAtLeast(1)
+        private val minDurationTicks: Int = (defaultFrameTicks / 2).coerceAtLeast(1)
+        private val clampedMaxTicks: Int = maxDurationTicks.coerceAtLeast(defaultFrameTicks)
+
+        private var cursorTicks: Long = 0L
+        private var firstPtsUs: Long = -1L
+        private var lastRealTicks: Long = 0L
+        private var emittedCount: Long = 0L
+
+        data class SampleTiming(val decodeTimeTicks: Long, val durationTicks: Int)
+
+        fun next(presentationTimeUs: Long, useWallPts: Boolean): SampleTiming {
+            val tfdt = cursorTicks
+            val dur = if (!useWallPts) {
+                defaultFrameTicks
+            } else if (emittedCount == 0L) {
+                firstPtsUs = presentationTimeUs
+                lastRealTicks = 0L
+                defaultFrameTicks
+            } else {
+                val relUs = (presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
+                val realTicks = (relUs * TIMESCALE.toLong()) / 1_000_000L
+                val deltaTicks = (realTicks - lastRealTicks).coerceAtLeast(0L)
+                if (realTicks > lastRealTicks) lastRealTicks = realTicks
+                deltaTicks.coerceIn(minDurationTicks.toLong(), clampedMaxTicks.toLong()).toInt()
+            }
+            cursorTicks = tfdt + dur.toLong()
+            emittedCount++
+            return SampleTiming(decodeTimeTicks = tfdt, durationTicks = dur)
+        }
+    }
+
     /** Computes RFC 6381 MSE codec string from raw SPS NAL bytes (e.g. "avc1.640028"). */
     fun codecStringFromSps(sps: ByteArray): String {
         if (sps.size < 4) return "avc1.640028"

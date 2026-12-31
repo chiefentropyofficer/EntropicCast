@@ -330,7 +330,7 @@ class CastLauncher(
                 handler.emit(ProbeLevel.INFO, driver.tag, "Local stream ready at $streamUrl")
                 val (ok, detail) = driver.open(streamUrl) { !session.wasKilled() }
                 if (session.wasKilled()) {
-                    runCatching { driver.close() }
+                    if (ok) runCatching { driver.close() }
                     return@Thread
                 }
                 onMasterLog(driver.tag, detail)
@@ -341,8 +341,8 @@ class CastLauncher(
                 } else {
                     if (driver.stopServerOnOpenFailure) {
                         handler.emit(ProbeLevel.FAIL, driver.tag, detail)
-                        onStartOutcome?.invoke(false, detail)
                         handler.stopMode(driver.mode, "${driver.tag} launch failed: $detail")
+                        onStartOutcome?.invoke(false, detail)
                     } else {
                         handler.emit(ProbeLevel.WARN, driver.tag, "$detail (server stays up at $streamUrl)")
                         onStartOutcome?.invoke(false, detail)
@@ -396,8 +396,8 @@ class CastLauncher(
                     onStartOutcome?.invoke(true, detail)
                 } else {
                     handler.emit(ProbeLevel.FAIL, "CAST_RTP", detail)
-                    onStartOutcome?.invoke(false, detail)
                     handler.stopMode(CastStreamHandler.Mode.GOOGLE_CAST, "Cast Streaming failed: $detail")
+                    onStartOutcome?.invoke(false, detail)
                 }
             } catch (t: Throwable) {
                 engine.stop()
@@ -670,8 +670,8 @@ class CastLauncher(
                         else -> "DLNA_MPEGTS"
                     }
                     onMasterLog(logTag, msg)
-                    onStartOutcome?.invoke(ok, msg)
                     if (!ok) handler.stopMode(mode, "cast start failed: $msg")
+                    onStartOutcome?.invoke(ok, msg)
                 }
             } catch (t: Throwable) {
                 handler.abandon(ticket, "${mode.label} start error: ${t.message}")
@@ -1024,23 +1024,30 @@ private class DlnaSession(
 ) : CastStreamHandler.ManagedStream {
     private val killed = AtomicBoolean(false)
     private val abortSent = AtomicBoolean(false)
+    private val ownedServerGen = java.util.concurrent.atomic.AtomicLong(-1L)
     private val startDeadlineMs = System.currentTimeMillis() + START_GRACE_MS
 
     fun wasKilled(): Boolean = killed.get()
 
     fun startPipeline(ir: CastPipelineIR, captureHub: ScreenCaptureHub?, onDone: (Boolean, String) -> Unit) {
         if (killed.get()) return
-        server.pushPipelineCast(ir, captureHub, onDone)
+        server.pushPipelineCast(
+            ir = ir,
+            captureHub = captureHub,
+            onServerGenOwned = { gen -> ownedServerGen.set(gen) },
+            onDone = onDone
+        )
     }
 
     fun start(modeKey: String, onDone: (Boolean, String) -> Unit) {
         if (killed.get()) return
+        ownedServerGen.set(server.currentServerGen())
         server.pushDlnaTestCast(targetHost, mode = modeKey, controlUrlOverride = controlUrlOverride, onDone = onDone)
     }
 
     override fun stop() {
         if (!killed.compareAndSet(false, true)) return
-        val stopGen = server.currentServerGen()
+        val preGen = ownedServerGen.get().let { if (it >= 0L) it else server.currentServerGen() }
         server.stopDlnaMonitoringOnly()
         val doStopSoap = abortSent.compareAndSet(false, true)
         Thread({
@@ -1048,7 +1055,8 @@ private class DlnaSession(
                 runCatching { server.sendDlnaStopSync(targetHost, controlUrlOverride = controlUrlOverride) }
                 runCatching { Thread.sleep(120L) }
             }
-            server.stopServerIfGen(stopGen)
+            val finalGen = ownedServerGen.get().let { if (it >= 0L) it else preGen }
+            server.stopServerIfGen(finalGen)
         }, "dlna-graceful-stop").apply { isDaemon = true; start() }
     }
 
