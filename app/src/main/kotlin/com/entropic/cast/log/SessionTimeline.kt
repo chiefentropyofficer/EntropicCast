@@ -66,9 +66,6 @@ object SessionTimeline {
     @Volatile var activeButton: String = "IDLE"
     @Volatile private var monoOriginMs: Long = 0L
 
-    /** Optional hook invoked on the caller thread for raw line UI mirroring. */
-    @Volatile var onEventForUi: ((String) -> Unit)? = null
-
     /** Optional structured hook for selective live console mirroring (wire/heal events). */
     @Volatile var onTimelineEventForUi: ((TimelineEvent) -> Unit)? = null
 
@@ -135,7 +132,6 @@ object SessionTimeline {
         if (started.get() && !queue.offer(line)) {
             droppedEvents.incrementAndGet()
         }
-        onEventForUi?.let { cb -> runCatching { cb(line) } }
         onTimelineEventForUi?.let { cb -> runCatching { cb(evt) } }
     }
 
@@ -239,7 +235,10 @@ object SessionTimeline {
                         }
                     }
                     if (!LogManager.appendRawBatch(ctx, text)) {
-                        droppedEvents.addAndGet(batch.size.toLong() + dropped)
+                        // Re-queue only the batch lines: `dropped` was already consumed and
+                        // embedded in the failed text above, so adding it back would report
+                        // those events a second time on the next flush.
+                        droppedEvents.addAndGet(batch.size.toLong())
                     }
                 }
                 batch.clear()

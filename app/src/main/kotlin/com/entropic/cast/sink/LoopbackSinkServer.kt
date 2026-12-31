@@ -18,6 +18,10 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Pure Android-Native UDP H.264 Receiver & Decoder (Loopback / Phone-to-Phone Sink).
  * When [surface] is null, runs in monitor-only mode (counts datagrams without decoding).
+ *
+ * Counters report UDP datagrams ("packets"), not decoded video frames. The reported lag is
+ * same-device-only: senders prefix datagrams with their own elapsedRealtimeNanos boot clock,
+ * which is only comparable on the sending device itself, so it stays 0 for remote senders.
  */
 class LoopbackSinkServer(
     private val context: Context,
@@ -33,11 +37,15 @@ class LoopbackSinkServer(
     @Volatile var localPort: Int = 5004
         private set
 
-    @Volatile private var receivedFrames = 0L
+    @Volatile private var receivedPackets = 0L
     @Volatile private var lastLatencyMs = 0L
 
     fun isRunning(): Boolean = running.get()
-    fun frameCount(): Long = receivedFrames
+
+    /** UDP datagrams received since [startReceiver] (not decoded video frames). */
+    fun packetCount(): Long = receivedPackets
+
+    /** Same-device-only send-to-receive lag; 0 for remote senders (different boot clocks). */
     fun latestLatencyMs(): Long = lastLatencyMs
 
     fun startReceiver(
@@ -51,7 +59,7 @@ class LoopbackSinkServer(
             running.set(true)
             myGen = sessionGen.incrementAndGet()
             localPort = port
-            receivedFrames = 0L
+            receivedPackets = 0L
             lastLatencyMs = 0L
         }
 
@@ -86,6 +94,19 @@ class LoopbackSinkServer(
                         log(ProbeLevel.OK, "SINK", "MediaCodec H.264 decoder active (720p Surface)")
                     }
 
+                    // Same-device detection: elapsedRealtimeNanos is a per-boot clock, so the
+                    // sender's timestamp prefix is only comparable when the sender is this device
+                    // (loopback source or one of this device's own interface addresses).
+                    val localAddrs = hashSetOf("127.0.0.1", "::1")
+                    runCatching {
+                        val nifs = java.net.NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+                        for (nif in java.util.Collections.list(nifs)) {
+                            for (addr in java.util.Collections.list(nif.inetAddresses)) {
+                                addr.hostAddress?.let { localAddrs.add(it) }
+                            }
+                        }
+                    }
+
                     val buf = ByteArray(65535)
                     val bufferInfo = MediaCodec.BufferInfo()
 
@@ -93,27 +114,33 @@ class LoopbackSinkServer(
                         val pkt = DatagramPacket(buf, buf.size)
                         try {
                             bound.receive(pkt)
-                            receivedFrames++
+                            receivedPackets++
 
                             val baseOff = pkt.offset
                             val dataLen = pkt.length
                             val srcIp = pkt.address?.hostAddress ?: "unknown"
+                            val sameDevice = pkt.address?.let { it.isLoopbackAddress || localAddrs.contains(srcIp) } ?: false
 
                             // Strip 8-byte elapsedRealtimeNanos prefix only when followed by Annex-B start code.
                             var payloadOff = baseOff
                             var payloadLen = dataLen
                             if (dataLen > 12 && hasAnnexBStart(buf, baseOff + 8, dataLen - 8)) {
-                                val timestampNs = ByteBuffer.wrap(buf, baseOff, 8).long
-                                val nowNs = SystemClock.elapsedRealtimeNanos()
-                                if (timestampNs in 100_000L..nowNs) {
-                                    lastLatencyMs = (nowNs - timestampNs) / 1_000_000L
+                                if (sameDevice) {
+                                    // Only meaningful when the sender shares this device's boot
+                                    // clock; from another device the prefix is a different boot
+                                    // clock and any "latency" derived from it is garbage.
+                                    val timestampNs = ByteBuffer.wrap(buf, baseOff, 8).long
+                                    val nowNs = SystemClock.elapsedRealtimeNanos()
+                                    if (timestampNs in 100_000L..nowNs) {
+                                        lastLatencyMs = (nowNs - timestampNs) / 1_000_000L
+                                    }
                                 }
                                 payloadOff = baseOff + 8
                                 payloadLen = dataLen - 8
                             }
 
-                            if (receivedFrames % 30L == 0L) {
-                                log(ProbeLevel.INFO, "SINK", "RX pkt #$receivedFrames from $srcIp (${dataLen}B, lag=${lastLatencyMs}ms)")
+                            if (receivedPackets % 30L == 0L) {
+                                log(ProbeLevel.INFO, "SINK", "RX packet #$receivedPackets from $srcIp (${dataLen}B, sameDeviceLag=${lastLatencyMs}ms)")
                             }
 
                             codec?.let { dec ->

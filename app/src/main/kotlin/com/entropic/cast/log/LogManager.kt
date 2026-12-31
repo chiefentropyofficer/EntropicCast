@@ -2,6 +2,7 @@ package com.entropic.cast.log
 
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
@@ -22,15 +23,18 @@ import java.util.concurrent.Executors
  *
  * Features:
  *  - Appends to existing master file (never overwrites).
+ *  - Rotates the master log once it exceeds ~2 MiB: deletes the Downloads row so the next
+ *    append recreates a fresh file (prevents unbounded append-forever growth).
  *  - Includes timestamped section banners (`=== LOG ENTRY [2026-12-26 02:00:15] - AIRPLAY_RTSP ===`).
  *  - Runs banner appends on a dedicated single daemon thread so UI callers never block on MediaStore I/O.
- *  - Fallback error logging: If MediaStore fails, appends to app-private storage or legacy Downloads.
+ *  - Fallback error logging: If MediaStore fails, appends to app-private storage.
  *  - Internal error log file (`EntropicCast_Save_Errors.log`) for debugging save issues.
  */
 object LogManager {
 
     private const val MASTER_LOG_FILENAME = "EntropicCast_Master_Log.txt"
     private const val SAVE_ERROR_FILENAME = "EntropicCast_Save_Errors.log"
+    private const val MASTER_LOG_MAX_BYTES = 2L * 1024L * 1024L // ~2 MiB rotation cap
     private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
     private val fileLock = Any()
     private val writerExecutor = Executors.newSingleThreadExecutor { r ->
@@ -83,17 +87,6 @@ object LogManager {
 
             if (!success) {
                 try {
-                    success = appendViaLegacyFile(MASTER_LOG_FILENAME, entryText)
-                    if (success) {
-                        logMsg = "Appended via direct file to /Downloads/$MASTER_LOG_FILENAME"
-                    }
-                } catch (t: Throwable) {
-                    logSaveError(context, "Legacy file append error: ${t.message}")
-                }
-            }
-
-            if (!success) {
-                try {
                     success = appendToInternalFile(context, MASTER_LOG_FILENAME, entryText)
                     if (success) {
                         logMsg = "Saved to internal app storage (Downloads inaccessible)"
@@ -123,13 +116,6 @@ object LogManager {
             }
             if (!success) {
                 try {
-                    success = appendViaLegacyFile(MASTER_LOG_FILENAME, rawText)
-                } catch (t: Throwable) {
-                    logSaveError(appCtx, "Legacy raw batch error: ${t.message}")
-                }
-            }
-            if (!success) {
-                try {
                     success = appendToInternalFile(appCtx, MASTER_LOG_FILENAME, rawText)
                 } catch (t: Throwable) {
                     logSaveError(appCtx, "Internal raw batch error: ${t.message}")
@@ -141,6 +127,29 @@ object LogManager {
 
     private val cachedMediaStoreUris = java.util.concurrent.ConcurrentHashMap<String, Uri>()
 
+    /** Returns MediaStore's SIZE for [rowUri], or -1 when the row or its size is unavailable. */
+    private fun queryDownloadsSize(resolver: ContentResolver, rowUri: Uri): Long {
+        return runCatching {
+            var size = -1L
+            resolver.query(rowUri, arrayOf(MediaStore.Downloads.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val sizeIdx = cursor.getColumnIndex(MediaStore.Downloads.SIZE)
+                    if (sizeIdx >= 0) {
+                        // getLong() yields 0 for NULL, which simply reads as "not oversized".
+                        size = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+            size
+        }.getOrDefault(-1L)
+    }
+
+    /** Deletes the oversized master-log row so the next append recreates a fresh file. */
+    private fun rotateMasterLog(resolver: ContentResolver, rowUri: Uri) {
+        runCatching { resolver.delete(rowUri, null, null) }
+        runCatching { SessionTimeline.state("LOG_ROTATION", "master log rotated at ~2 MiB") }
+    }
+
     private fun appendViaMediaStore(context: Context, fileName: String, text: ByteArray): Boolean {
         val resolver = context.contentResolver
         val uri = MediaStore.Downloads.EXTERNAL_CONTENT_URI
@@ -149,37 +158,54 @@ object LogManager {
 
         val cached = cachedMediaStoreUris[fileName]
         if (cached != null) {
-            val ok = try {
-                resolver.openOutputStream(cached, "wa")?.use { out ->
-                    out.write(text)
-                    out.flush()
-                    true
-                } ?: false
-            } catch (t: Throwable) {
-                logSaveError(context, "MediaStore cached write failed ($fileName): ${t.message}")
-                false
+            if (queryDownloadsSize(resolver, cached) > MASTER_LOG_MAX_BYTES) {
+                rotateMasterLog(resolver, cached)
+                cachedMediaStoreUris.remove(fileName)
+            } else {
+                val ok = try {
+                    resolver.openOutputStream(cached, "wa")?.use { out ->
+                        out.write(text)
+                        out.flush()
+                        true
+                    } ?: false
+                } catch (t: Throwable) {
+                    logSaveError(context, "MediaStore cached write failed ($fileName): ${t.message}")
+                    false
+                }
+                if (ok) return true
+                cachedMediaStoreUris.remove(fileName)
             }
-            if (ok) return true
-            cachedMediaStoreUris.remove(fileName)
         }
 
-        val projection = arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.RELATIVE_PATH)
+        val projection = arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.RELATIVE_PATH, MediaStore.Downloads.SIZE)
         val selection = "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
         val selectionArgs = arrayOf(fileName, "$downloadsRel%")
 
         var existingUri: Uri? = null
+        var existingSize: Long = -1L
         runCatching {
             resolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
                 val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
                 val relIdx = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.Downloads.SIZE)
                 while (cursor.moveToNext()) {
                     val rel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty() else downloadsRelSlash
                     if (rel == downloadsRel || rel == downloadsRelSlash) {
                         existingUri = ContentUris.withAppendedId(uri, cursor.getLong(idIdx))
+                        if (sizeIdx >= 0) {
+                            // getLong() yields 0 for NULL, which simply reads as "not oversized".
+                            existingSize = cursor.getLong(sizeIdx)
+                        }
                         break
                     }
                 }
             }
+        }
+
+        // Rotation cap: delete the oversized row so the append below recreates a fresh file.
+        if (existingUri != null && existingSize > MASTER_LOG_MAX_BYTES) {
+            rotateMasterLog(resolver, existingUri)
+            existingUri = null
         }
 
         var insertedNew = false
@@ -218,17 +244,6 @@ object LogManager {
     private fun appendViaMediaStore(context: Context, fileName: String, text: String): Boolean =
         appendViaMediaStore(context, fileName, text.toByteArray(Charsets.UTF_8))
 
-    private fun appendViaLegacyFile(fileName: String, text: String): Boolean {
-        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        if (!downloadsDir.exists()) downloadsDir.mkdirs()
-        val file = File(downloadsDir, fileName)
-        FileOutputStream(file, true).use { out ->
-            out.write(text.toByteArray(Charsets.UTF_8))
-            out.flush()
-        }
-        return true
-    }
-
     private fun appendToInternalFile(context: Context, fileName: String, text: String): Boolean {
         val file = File(context.filesDir, fileName)
         FileOutputStream(file, true).use { out ->
@@ -247,19 +262,4 @@ object LogManager {
         }
     }
 
-    fun readMasterLogSnippet(context: Context, maxLines: Int = 100): String {
-        return runCatching {
-            val file = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), MASTER_LOG_FILENAME)
-            val target = if (file.exists() && file.canRead()) file else File(context.filesDir, MASTER_LOG_FILENAME)
-            if (!target.exists()) return@runCatching "No master log file found yet."
-            java.io.RandomAccessFile(target, "r").use { raf ->
-                val len = raf.length()
-                val start = (len - 65_536L).coerceAtLeast(0L)
-                raf.seek(start)
-                val buf = ByteArray((len - start).toInt())
-                raf.readFully(buf)
-                String(buf, Charsets.UTF_8).lineSequence().toList().takeLast(maxLines).joinToString("\n")
-            }
-        }.getOrDefault("Error reading master log snippet.")
-    }
 }
