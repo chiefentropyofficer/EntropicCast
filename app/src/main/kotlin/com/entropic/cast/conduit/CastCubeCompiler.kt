@@ -271,9 +271,20 @@ object CastCubeCompiler {
                 .thenBy { it.automationTier.rank }
         ).take(req.maxCandidates)
 
+        // The node-cap truncation reason is appended once (flag-guarded) deep in the DFS;
+        // on busy solves distinct().take(16) over insertion order could evict it, so pin
+        // it first whenever it was recorded.
+        val distinct = rejected.distinct()
+        val surfacedReasons =
+            if (nodeCapRecorded)
+                (listOf("truncated_by_node_cap:$MAX_VISITED_NODES") +
+                    distinct.filterNot { it.startsWith("truncated_by_node_cap:") }).take(16)
+            else
+                distinct.take(16)
+
         return CompileResult(
             candidates = sorted,
-            rejectedReasons = rejected.distinct().take(16),
+            rejectedReasons = surfacedReasons,
             blockedByDrmWall = drmBlocked && sorted.isEmpty(),
             elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
         )

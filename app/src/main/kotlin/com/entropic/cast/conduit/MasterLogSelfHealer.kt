@@ -132,10 +132,13 @@ object LogCausalAnalyzer {
 
     /**
      * Structured carrier-grade NAT range (RFC 6598 100.64.0.0/10, which includes the
-     * Tailscale-style 100.100.* overlay). Anchored on octet boundaries so a URL/model/
-     * friendly-name that merely contains "100.100." never trips the VPN wall.
+     * Tailscale-style 100.100.* overlay). Anchored on true octet boundaries, not word
+     * boundaries: the left lookbehind (?<![\d.]) rejects any quad preceded by a digit OR
+     * a dot, so version strings ("fw 4.100.100.5", "1.100.64.1.2") never trip; the right
+     * lookahead (?!\.?\d) rejects a following fifth octet ("100.64.1.2.5") while still
+     * allowing ":41641", "/", ")", sentence periods before non-digits, and end-of-string.
      */
-    private val cgnatIpRegex = Regex("""\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b""")
+    private val cgnatIpRegex = Regex("""(?<![\d.])100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?!\.?\d)""")
 
     /**
      * A real seek storm is a LOOP: several far-from-EOF seeks and/or 416 responses in one
@@ -228,7 +231,7 @@ object LogCausalAnalyzer {
                         sawCastStreamingFailed = true
                     }
                 }
-                "CASTV2_AUTH", "CASTV2", "CASTV2_RX", "CASTV2_LAUNCH" -> {
+                "CASTV2_AUTH", "CASTV2", "CASTV2_RX", "CASTV2_LAUNCH", "CASTV2_HB" -> {
                     if (ir.talk.protocol == TalkProtocol.GOOGLE_CAST_STREAMING &&
                         (e.dir == SessionTimeline.Dir.ERR || "launch_error" in dl || "launch failed" in dl)
                     ) {

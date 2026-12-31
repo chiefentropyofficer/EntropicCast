@@ -155,11 +155,13 @@ class CastConduitCoordinator(
         // host-IP fingerprint — silently orphaning the sealed Primary, Elimination Chamber
         // history, and glovebox of the same physical receiver. Reconcile to the persisted
         // identity for this host when one exists.
+        var hostReconciled = false
         if (SinkFingerprint.isHostFallback(snap)) {
             val stableFp = CastAdapterStore.findStableFingerprintByHost(context, snap.targetHost)
             if (stableFp != null && stableFp != fp) {
                 log(ProbeLevel.INFO, "CONDUIT_PROBE", "Fingerprint reconciled to persisted identity for ${snap.targetHost} (host-IP fallback avoided)")
                 fp = stableFp
+                hostReconciled = true
             }
         }
         val enc = CodecToolbox.discoverVideoEncoders(CodecToolbox.MIME_AVC, 1280, 720).firstOrNull()
@@ -247,7 +249,20 @@ class CastConduitCoordinator(
             encoderMaxBitrateBps = enc?.maxBitrateBps ?: 8_000_000
         )
 
-        val sealed = CastAdapterStore.loadPrimary(context, fp)
+        val sealedRaw = CastAdapterStore.loadPrimary(context, fp)
+        // B-16: a host-based reconcile matched by IP only — DHCP can seat a DIFFERENT receiver
+        // at a recycled address. Keep the chamber/glovebox history but re-require the Sight
+        // Gate for this session: the sealed Primary demotes to a plain candidate (no 1-tap
+        // fast path, no SEALED pin) until the user re-verifies it. In-memory only — the
+        // persisted Primary and its .prev rollback stay intact, so a re-verify re-seals
+        // cleanly if this IS the same physical receiver.
+        val sealed = if (hostReconciled && sealedRaw?.scorecard?.sightGatePassed == true) {
+            log(ProbeLevel.WARN, "CONDUIT_PROBE", "Host-based reconcile: Sight Gate re-verification required before the sealed Primary can be reused")
+            SessionTimeline.state("CONDUIT_PROBE", "sight_gate_recheck_required=true")
+            sealedRaw.copy(scorecard = sealedRaw.scorecard.copy(sightGatePassed = false))
+        } else {
+            sealedRaw
+        }
         val hasPrev = CastAdapterStore.hasPrevious(context, fp)
 
         SessionTimeline.state("CONDUIT_PROBE", vec.compactSummary())
@@ -384,7 +399,13 @@ class CastConduitCoordinator(
             )
         )
 
-        val ordered = promoteSealed(vec, chamber, glovebox, compiled.candidates, effectiveSealed, capSrc)
+        // B-14: resetChamber() during the multi-ms DFS compile replaces lastChamber without
+        // bumping targetGen — re-check under the lock so promoteSealed()'s sealed suppression
+        // never decides from a pre-reset snapshot (one-solve transient staleness otherwise).
+        val chamberNow = synchronized(lock) {
+            if (targetGen == myGen) lastChamber ?: chamber else chamber
+        }
+        val ordered = promoteSealed(vec, chamberNow, glovebox, compiled.candidates, effectiveSealed, capSrc)
         val topDistinct = CastCubeCompiler.pickTopDistinct(ordered, maxCount = maxCount)
         val deck = topDistinct.mapIndexed { idx, adapter ->
             val ir = CastPipelineIrCompiler.compileIr(adapter, vec, glovebox, capSrc)
@@ -424,7 +445,7 @@ class CastConduitCoordinator(
 
         if (deck.isNotEmpty()) {
             val bpTag = if (blueprintCloned) " blueprint=${vec.stackBlueprintKey}(${bpMs}ms)" else ""
-            val summary = "fp=${vec.fingerprint} top=${deck.size} of ${ordered.size} candidates (${compiled.elapsedMs}ms) quarantined=${chamber.quarantined.size}$bpTag"
+            val summary = "fp=${vec.fingerprint} top=${deck.size} of ${ordered.size} candidates (${compiled.elapsedMs}ms) quarantined=${chamberNow.quarantined.size}$bpTag"
             SessionTimeline.state("CONDUIT_SOLVE", summary)
             log(ProbeLevel.OK, "CONDUIT_SOLVE", summary)
             for (entry in deck) {
@@ -496,6 +517,18 @@ class CastConduitCoordinator(
             if (activeDeck.isNotEmpty()) return@synchronized null
             val vec = lastVector ?: return@synchronized null
             val sealed = lastSealed?.takeIf { it.scorecard.sightGatePassed } ?: return@synchronized null
+            // B-6: the SAME chamber reconciliation promoteSealed() enforces — a sealed Primary
+            // whose lane was later quarantined/failed must not be 1-tap launched ahead of
+            // healthy candidates. Fall through to solveTopCandidates(), whose promoteSealed()
+            // suppresses the dead lane and decks the best healthy alternative instead.
+            val chamber = lastChamber ?: CastEliminationChamber.load(context, vec.fingerprint)
+            val sealedRecipeEliminated = sealed.chosenRecipeIds.any { (slot, id) ->
+                slot != CastSlot.LINK && chamber.isQuarantined(slot, id)
+            }
+            if (sealedRecipeEliminated || chamber.isAdapterFailed(sealed.adapterKey)) {
+                SessionTimeline.state("CONDUIT_SEALED", "Sealed fast path skipped: lane quarantined/failed in the Elimination Chamber")
+                return@synchronized null
+            }
             val cloned = CastAdapterStore.cloneBlueprintForSink(sealed, vec) ?: return@synchronized null
             val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
             val ir = CastPipelineIrCompiler.compileIr(cloned, vec, box, captureSourceMode)
@@ -561,7 +594,11 @@ class CastConduitCoordinator(
                 maxCandidates = 64
             )
         )
-        val ordered = promoteSealed(vec, chamber, glovebox, compiled.candidates, sealed, capSrc)
+        // B-14: same resetChamber()-during-compile re-check as solveTopCandidates().
+        val chamberNow = synchronized(lock) {
+            if (targetGen == myGen) lastChamber ?: chamber else chamber
+        }
+        val ordered = promoteSealed(vec, chamberNow, glovebox, compiled.candidates, sealed, capSrc)
         val existingByKey = existingEntries.associateBy { it.adapter.adapterKey }
         val existingByIr = existingEntries.associateBy { it.ir.irHash }
         val mergedAdapters = ArrayList<CompiledCastAdapter>(maxCount)
@@ -709,7 +746,10 @@ class CastConduitCoordinator(
             detail = detail.ifBlank { analysis.summary },
             causalSlots = analysis.causalSlots
         )
-        CastEliminationChamber.save(context, updatedChamber)
+        // B-14: the disk persist happens INSIDE the commit lock below. Saving here (before the
+        // commit) raced last-writer-wins against concurrent feedback commits — in-memory state
+        // stayed correct via the lost-update guard, but a crash in the window could resurrect
+        // a stale persisted chamber on next launch.
 
         val auditMsg = buildString {
             append(analysis.summary)
@@ -732,9 +772,15 @@ class CastConduitCoordinator(
         val nextHealPass: Int
         val shouldExpandFastPath: Boolean
         var chamberCommitted = updatedChamber
-        var chamberNeedsResave = false
+        var chamberReMerged = false
         synchronized(lock) {
-            if (targetGen != myGen) return FeedbackOutcome.NoActive
+            if (targetGen != myGen) {
+                // Target switched mid-attempt: the failure still happened on the OLD
+                // fingerprint's chamber — persist it (under the lock, in order) before
+                // reporting NoActive.
+                CastEliminationChamber.save(context, updatedChamber)
+                return FeedbackOutcome.NoActive
+            }
             if (feedbackSeq != myFeedbackSeq) {
                 // Lost-update guard: a concurrent feedback for this SAME target committed
                 // between our snapshot and this commit. Re-apply this attempt's failure on
@@ -750,10 +796,14 @@ class CastConduitCoordinator(
                         causalSlots = analysis.causalSlots
                     )
                     chamberCommitted = reapplied.first
-                    chamberNeedsResave = true
+                    chamberReMerged = true
                 }
             }
             lastChamber = chamberCommitted
+            // B-14: persist inside the commit lock so concurrent feedbacks' disk writes
+            // serialize in commit order — the last bytes on disk are always the newest
+            // committed chamber (atomic tmp+rename per write; no callbacks, lock-safe).
+            CastEliminationChamber.save(context, chamberCommitted)
             triedIrHashes += launch.ir.irHash
             attemptLedger += record
             activeDeck = activeDeck.mapIndexed { idx, e ->
@@ -771,8 +821,7 @@ class CastConduitCoordinator(
             triedHashesSnapshot = triedIrHashes.toSet()
             nextHealPass = sessionHealPass + 1
         }
-        if (chamberNeedsResave) {
-            CastEliminationChamber.save(context, chamberCommitted)
+        if (chamberReMerged) {
             SessionTimeline.state("CONDUIT_AUDIT", "Chamber re-merged after concurrent feedback (lost-update guard)")
         }
 

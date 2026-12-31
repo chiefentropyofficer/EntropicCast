@@ -1,6 +1,7 @@
 package com.entropic.cast.conduit
 
 import android.content.Context
+import com.entropic.cast.log.SessionTimeline
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -32,8 +33,11 @@ data class SavedCastProfile(
     }
 
     companion object {
+        // 802.11 SSIDs are case-SENSITIVE ("Home" and "home" are distinct networks):
+        // only fingerprints/adapterKeys fold to lowercase, never the ssid, or two
+        // different networks collide onto one saved-cast key.
         fun buildKey(ssid: String, deviceFingerprint: String, adapterKey: String): String =
-            "${ssid.trim().lowercase()}|${deviceFingerprint.trim().lowercase()}|${adapterKey.trim().lowercase()}"
+            "${ssid.trim()}|${deviceFingerprint.trim().lowercase()}|${adapterKey.trim().lowercase()}"
 
         fun fromJson(obj: JSONObject): SavedCastProfile? {
             val ssid = obj.optString("ssid").trim()
@@ -74,10 +78,10 @@ object SavedCastStore {
     }
 
     fun findForSsid(context: Context, ssid: String): List<SavedCastProfile> = synchronized(lock) {
-        val norm = ssid.trim().lowercase()
+        val norm = ssid.trim()
         if (norm.isBlank() || norm == "(hidden/unknown)") return emptyList()
         loadAllLocked(context)
-            .filter { it.ssid.trim().lowercase() == norm }
+            .filter { it.ssid.trim() == norm }
             .sortedByDescending { it.savedAtMs }
     }
 
@@ -87,30 +91,30 @@ object SavedCastStore {
         deviceFingerprint: String,
         adapterKey: String = ""
     ): SavedCastProfile? = synchronized(lock) {
-        val normSsid = ssid.trim().lowercase()
+        val normSsid = ssid.trim()
         val normFp = deviceFingerprint.trim().lowercase()
         val normKey = adapterKey.trim().lowercase()
         val all = loadAllLocked(context)
         if (normKey.isNotBlank()) {
             all.firstOrNull {
-                it.ssid.trim().lowercase() == normSsid &&
+                it.ssid.trim() == normSsid &&
                     it.deviceFingerprint.trim().lowercase() == normFp &&
                     it.adapterKey.trim().lowercase() == normKey
             }?.let { return it }
         }
         return all.filter {
-            it.ssid.trim().lowercase() == normSsid &&
+            it.ssid.trim() == normSsid &&
                 it.deviceFingerprint.trim().lowercase() == normFp
         }.maxByOrNull { it.savedAtMs }
     }
 
     fun findByHostOnSsid(context: Context, ssid: String, hostIp: String): SavedCastProfile? = synchronized(lock) {
-        val normSsid = ssid.trim().lowercase()
+        val normSsid = ssid.trim()
         val normIp = hostIp.trim()
         if (normIp.isBlank()) return null
         return loadAllLocked(context)
             .filter {
-                (normSsid.isBlank() || it.ssid.trim().lowercase() == normSsid) &&
+                (normSsid.isBlank() || it.ssid.trim() == normSsid) &&
                     it.hostIp.trim() == normIp
             }
             .maxByOrNull { it.savedAtMs }
@@ -125,7 +129,11 @@ object SavedCastStore {
             hostIp = profile.hostIp.trim(),
             savedAtMs = System.currentTimeMillis()
         )
-        if (cleaned.deviceFingerprint.isBlank() || cleaned.adapterKey.isBlank() || cleaned.shortLabel.isBlank()) {
+        // A blank ssid (bridge state before any probe) would create an entry no consumer
+        // can ever find — findForSsid guards blank the same way.
+        if (cleaned.ssid.isBlank() ||
+            cleaned.deviceFingerprint.isBlank() || cleaned.adapterKey.isBlank() || cleaned.shortLabel.isBlank()
+        ) {
             return false
         }
         val list = loadAllLocked(context).toMutableList()
@@ -154,7 +162,7 @@ object SavedCastStore {
     private fun loadAllLocked(context: Context): List<SavedCastProfile> {
         val f = storeFile(context)
         if (!f.isFile || f.length() < 2L) return emptyList()
-        return runCatching {
+        val parsed = runCatching {
             val arr = JSONArray(f.readText(Charsets.UTF_8))
             buildList {
                 for (i in 0 until arr.length()) {
@@ -162,6 +170,31 @@ object SavedCastStore {
                     SavedCastProfile.fromJson(obj)?.let { add(it) }
                 }
             }
-        }.getOrDefault(emptyList())
+        }
+        if (parsed.isSuccess) return parsed.getOrDefault(emptyList())
+        quarantineCorruptStoreLocked(f)
+        return emptyList()
+    }
+
+    /**
+     * A corrupt store file must never be silently wiped by the next save(): move it aside
+     * (same directory, ".corrupt" suffix) so the on-disk evidence survives, and log why
+     * the saved casts vanished. A failed rename never propagates — the original file
+     * simply stays and the caller proceeds with an empty in-memory list.
+     */
+    private fun quarantineCorruptStoreLocked(f: File) {
+        val aside = File(f.parentFile, f.name + ".corrupt")
+        val moved = runCatching {
+            if (aside.isFile) aside.delete()
+            f.renameTo(aside)
+        }.getOrDefault(false)
+        SessionTimeline.state(
+            "SAVEDCAST",
+            if (moved) {
+                "${f.name} unreadable (corrupt); moved aside as ${aside.name} — existing saved casts preserved from memory only"
+            } else {
+                "${f.name} unreadable (corrupt); could not move aside — existing saved casts preserved from memory only"
+            }
+        )
     }
 }

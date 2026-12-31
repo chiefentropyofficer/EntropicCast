@@ -61,11 +61,19 @@ object CastAdapterStore {
      * ATV cert CN). Called only when a fresh probe fell back to host-IP keying
      * ([SinkFingerprint.isHostFallback]) so one flaky probe cannot silently orphan the sealed
      * Primary, Elimination Chamber history, and glovebox of the same physical receiver.
+     *
+     * B-16: when several stored fingerprints claim the same host (DHCP reassignment can seat
+     * a new receiver at a recycled IP), the MOST RECENTLY SEALED match wins instead of
+     * directory-listing order — the newest identity is the one the user last sight-verified.
+     * The caller additionally re-requires the Sight Gate after a host-based reconcile, so a
+     * wrong guess degrades to a fresh verification instead of a silent identity swap.
      */
     fun findStableFingerprintByHost(context: Context, host: String): String? = synchronized(storeLock) {
         if (host.isBlank()) return null
         val sinksRoot = File(File(rootDir(context), SINKS_DIR), "")
         val dirs = runCatching { sinksRoot.listFiles()?.toList() }.getOrNull() ?: return null
+        var bestFp: String? = null
+        var bestSealedAtMs = -1L
         for (d in dirs) {
             val f = File(d, PRIMARY_FILE)
             if (!f.isFile || f.length() < 16L) continue
@@ -79,9 +87,13 @@ object CastAdapterStore {
             val hasStrongIdentity = sink.upnpUdn.isNotBlank() ||
                 mdnsDeviceId.isNotBlank() ||
                 sink.androidTvCertCn.isNotBlank()
-            if (hasStrongIdentity) return adapter.fingerprint
+            if (!hasStrongIdentity) continue
+            if (adapter.sealedAtMs > bestSealedAtMs) {
+                bestSealedAtMs = adapter.sealedAtMs
+                bestFp = adapter.fingerprint
+            }
         }
-        return null
+        return bestFp
     }
 
     /** Atomically rotates any existing Primary -> .prev, writes the new Primary, and updates Blueprint if verified. */
