@@ -10,6 +10,8 @@ import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.Matrix
+import android.os.Handler
+import android.os.HandlerThread
 import android.view.Surface
 import com.entropic.cast.log.SessionTimeline
 import java.nio.ByteBuffer
@@ -49,6 +51,19 @@ internal class EglSurfacePacer(
     @Volatile private var inputTexture: SurfaceTexture? = null
     @Volatile private var pacerThread: Thread? = null
 
+    /**
+     * Invoked at most once when the pacer parks after repeated eglSwapBuffers failures destroy
+     * the output surface, so the hub can drop stale attach bookkeeping instead of freezing
+     * the cast silently while the pacer sits parked.
+     */
+    @Volatile var onOutputSurfaceLost: (() -> Unit)? = null
+
+    /**
+     * Generation tag for queued attach/detach commands, bumped whenever the current output is
+     * detached or the pacer released, so a stale queued Attach is skipped instead of executing.
+     */
+    @Volatile private var generation: Int = 0
+
     private var framePending = false
     private var hasReceivedFrame = false
 
@@ -62,6 +77,9 @@ internal class EglSurfacePacer(
 
     private sealed class PacerCmd(val done: CountDownLatch = CountDownLatch(1)) {
         var success: Boolean = false
+
+        /** Tagged with the pacer's generation at enqueue time; mismatch means the command is stale. */
+        var generation: Int = 0
 
         class Attach(
             val surface: Surface,
@@ -127,6 +145,7 @@ internal class EglSurfacePacer(
             if (!running.get()) {
                 false
             } else {
+                cmd.generation = generation
                 pendingCmds.addLast(cmd)
                 signalCond.signalAll()
                 true
@@ -148,6 +167,11 @@ internal class EglSurfacePacer(
             if (!running.get()) {
                 false
             } else {
+                cmd.generation = generation
+                // Bump so an Attach still queued behind this detach (e.g. a previous
+                // attachOutput that already timed out on a stalled pacer thread) is skipped
+                // as stale instead of later creating a second producer into the encoder surface.
+                generation++
                 pendingCmds.addLast(cmd)
                 signalCond.signalAll()
                 true
@@ -160,6 +184,7 @@ internal class EglSurfacePacer(
     fun release() {
         running.set(false)
         signalLock.withLock {
+            generation++
             while (pendingCmds.isNotEmpty()) {
                 val c = pendingCmds.removeFirst()
                 c.success = false
@@ -186,6 +211,7 @@ internal class EglSurfacePacer(
         var oesTexId = 0
         var st: SurfaceTexture? = null
         var inSurf: Surface? = null
+        var frameCbThread: HandlerThread? = null
 
         try {
             eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -241,14 +267,26 @@ internal class EglSurfacePacer(
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
+            // Dedicated callback thread: the pacer thread has no Looper, so the single-arg
+            // setOnFrameAvailableListener would post every frame callback onto the MAIN
+            // looper, contending UI work for signalLock on each of the 30-60 frames per second.
+            val cbThread = HandlerThread("egl-frame-callback").apply {
+                isDaemon = true
+                start()
+            }
+            frameCbThread = cbThread
+            val frameCbHandler = Handler(cbThread.looper)
             st = SurfaceTexture(oesTexId).apply {
                 setDefaultBufferSize(outWidth, outHeight)
-                setOnFrameAvailableListener {
-                    signalLock.withLock {
-                        framePending = true
-                        signalCond.signalAll()
-                    }
-                }
+                setOnFrameAvailableListener(
+                    {
+                        signalLock.withLock {
+                            framePending = true
+                            signalCond.signalAll()
+                        }
+                    },
+                    frameCbHandler
+                )
             }
             inSurf = Surface(st)
             inputTexture = st
@@ -266,6 +304,7 @@ internal class EglSurfacePacer(
             var nextTickNs = System.nanoTime()
             var attachedAtNs = 0L
             var swapErrors = 0
+            var outputSurfaceLostNotified = false
 
             while (running.get()) {
                 // 1. Drain any attach / detach commands synchronously
@@ -273,6 +312,15 @@ internal class EglSurfacePacer(
                     val cmd = signalLock.withLock {
                         if (pendingCmds.isEmpty()) null else pendingCmds.removeFirst()
                     } ?: break
+
+                    // Stale Attach: a later detach/release bumped the generation after this was
+                    // queued (e.g. attachOutput timed out on a stalled thread and the caller fell
+                    // back). Skip it so a second producer never enters the encoder surface.
+                    if (cmd is PacerCmd.Attach && cmd.generation != generation) {
+                        cmd.success = false
+                        cmd.done.countDown()
+                        continue
+                    }
 
                     when (cmd) {
                         is PacerCmd.Attach -> {
@@ -289,6 +337,7 @@ internal class EglSurfacePacer(
                             steadyPacing = cmd.steady
                             activeConnId = cmd.connId
                             swapErrors = 0
+                            outputSurfaceLostNotified = false
                             runCatching { st.setDefaultBufferSize(outWidth, outHeight) }
 
                             val cfg = eglConfig
@@ -433,6 +482,12 @@ internal class EglSurfacePacer(
                                 runCatching { EGL14.eglDestroySurface(eglDisplay, outputEglSurface) }
                                 outputEglSurface = EGL14.EGL_NO_SURFACE
                                 currentOutSurface = null
+                                if (!outputSurfaceLostNotified) {
+                                    // Tell the hub once so it drops stale attach state instead
+                                    // of the cast freezing silently while the pacer sits parked.
+                                    outputSurfaceLostNotified = true
+                                    onOutputSurfaceLost?.let { cb -> runCatching { cb() } }
+                                }
                             }
                         } else {
                             swapErrors = 0
@@ -467,8 +522,20 @@ internal class EglSurfacePacer(
         } catch (t: Throwable) {
             SessionTimeline.err("EGL_PACER", "GPU pacer initialization/runtime failed; caller will fall back", t, initConnId)
             startOk.set(false)
+            // A post-init failure leaves the render thread dead; clear `running` so callers
+            // fail fast instead of waiting out the attach/detach latch on every call.
+            running.set(false)
             ready.countDown()
         } finally {
+            // Delete GL objects FIRST, while the context is still current: after the
+            // eglMakeCurrent(EGL_NO_SURFACE, EGL_NO_CONTEXT) below, glDeleteProgram and
+            // glDeleteTextures would be silent no-ops and the handles would leak.
+            if (program != 0) {
+                runCatching { GLES20.glDeleteProgram(program) }
+            }
+            if (oesTexId != 0) {
+                runCatching { GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0) }
+            }
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
                 runCatching {
                     EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
@@ -480,12 +547,6 @@ internal class EglSurfacePacer(
             if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
                 runCatching { EGL14.eglDestroySurface(eglDisplay, pbufferSurface) }
             }
-            if (program != 0) {
-                runCatching { GLES20.glDeleteProgram(program) }
-            }
-            if (oesTexId != 0) {
-                runCatching { GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0) }
-            }
             if (eglContext != EGL14.EGL_NO_CONTEXT) {
                 runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
             }
@@ -495,6 +556,7 @@ internal class EglSurfacePacer(
             runCatching { inSurf?.release() }
             runCatching { st?.setOnFrameAvailableListener(null) }
             runCatching { st?.release() }
+            runCatching { frameCbThread?.quitSafely() }
             signalLock.withLock {
                 while (pendingCmds.isNotEmpty()) {
                     val c = pendingCmds.removeFirst()

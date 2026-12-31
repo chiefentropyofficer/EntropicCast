@@ -70,6 +70,13 @@ class ScreenCaptureHub(private val context: Context) {
             ScreenCaptureService.stop(context)
             return false
         }
+        // Locals created below are published to hub fields only at the very end; track them
+        // here so the catch can release everything even though release() still sees null fields.
+        var activePacer: EglSurfacePacer? = null
+        var tex: SurfaceTexture? = null
+        var parkSurf: Surface? = null
+        var localMp: MediaProjection? = null
+        var localCb: MediaProjection.Callback? = null
         return try {
             val dm = context.resources.displayMetrics
             if (dm.widthPixels >= 320 && dm.heightPixels >= 320) {
@@ -82,6 +89,7 @@ class ScreenCaptureHub(private val context: Context) {
                 ScreenCaptureService.stop(context)
                 return false
             }
+            localMp = mp
             val cb = object : MediaProjection.Callback() {
                 override fun onStop() {
                     SessionTimeline.state("CAPTURE_REVOKED", "Shared MediaProjection stopped by system/user", connId)
@@ -108,16 +116,34 @@ class ScreenCaptureHub(private val context: Context) {
                     SessionTimeline.state("CAPTURE_VIS", "isVisible=$isVisible", connId)
                 }
             }
+            localCb = cb
 
             val pacerCandidate = EglSurfacePacer(1280, 720)
             val pacerStarted = pacerCandidate.start(connId)
-            val activePacer = if (pacerStarted && pacerCandidate.inputSurface != null) pacerCandidate else null
+            activePacer = if (pacerStarted && pacerCandidate.inputSurface != null) pacerCandidate else null
             if (activePacer == null) {
                 pacerCandidate.release()
             }
 
-            val tex = if (activePacer == null) SurfaceTexture(0).apply { setDefaultBufferSize(16, 16) } else null
-            val parkSurf = tex?.let { Surface(it) }
+            // Surface-loss notification: the pacer parks silently after repeated swap errors;
+            // post off the pacer thread so the hub never stalls command processing on `lock`.
+            activePacer?.onOutputSurfaceLost = {
+                mainHandler.post {
+                    SessionTimeline.err(
+                        "CAPTURE_HUB",
+                        "EGL pacer lost the encoder surface after repeated swap errors",
+                        connId = connId
+                    )
+                    synchronized(lock) {
+                        // The pacer destroyed this EGL window surface itself; drop the stale
+                        // attach bookkeeping so later detach/attach calls see a clean state.
+                        currentSurface = null
+                    }
+                }
+            }
+
+            tex = if (activePacer == null) SurfaceTexture(0).apply { setDefaultBufferSize(16, 16) } else null
+            parkSurf = tex?.let { Surface(it) }
             val initialVdSurface = activePacer?.inputSurface ?: parkSurf
             if (initialVdSurface == null) {
                 runCatching { mp.stop() }
@@ -165,6 +191,18 @@ class ScreenCaptureHub(private val context: Context) {
             true
         } catch (t: Throwable) {
             SessionTimeline.err("CAPTURE_HUB", "Failed starting shared capture hub", t, connId)
+            // release() reads the hub fields, which are still null here (the locals were never
+            // published) and would early-return — so tear the locals down explicitly.
+            runCatching { activePacer?.release() }
+            runCatching { parkSurf?.release() }
+            runCatching { tex?.release() }
+            val deadMp = localMp
+            val deadCb = localCb
+            if (deadMp != null && deadCb != null) {
+                runCatching { deadMp.unregisterCallback(deadCb) }
+            }
+            runCatching { deadMp?.stop() }
+            ScreenCaptureService.stop(context)
             release(connId)
             false
         }
@@ -240,6 +278,10 @@ class ScreenCaptureHub(private val context: Context) {
                 return true
             }
             SessionTimeline.state("CAPTURE_ATTACH", "GPU pacer attach failed; falling back to direct VirtualDisplay surface", connId)
+            // Invalidate any Attach still queued in the pacer (e.g. this call timed out on a
+            // stalled pacer thread) so it cannot later create a second producer into the
+            // encoder surface we are about to wire directly to the VirtualDisplay.
+            pacer.detachOutput(null)
         }
 
         // Direct VirtualDisplay attach (requested by ImageReader or fallback when EGL is unavailable)
