@@ -30,7 +30,7 @@
 - **A/B experiment (`TS-SIZED` vs `TS-TIMED`):**
   - `TS-TIMED` (no `Content-Length`, 700 ms PTS lead, PCR every frame, codec-config filtered): **0 frames**, 5 × 3,000 KB buffering cycles; `GetPositionInfo` stuck at `0:00:00 / 0:00:00`; no `Range:` tail probe sent. **Removed.**
   - `TS-SIZED` (declared `Content-Length`, DIDL `size` & `duration`, PID `0x1FFF` null-packet CBR padding @ 4 Mbps): receiver sent head probe → tail `Range:` probe (~188 KB from EOF) → main stream, computed duration, rendered **1,000+ frames** cleanly until declared 60 s EOF.
-- **Finalized 1-hour profile (`3600 s`, `1,799,999,928` B @ 4 Mbps, multiple of `188` B, `< 2^31` B):**
+- **Finalized 1-hour profile (`3600 s`, `1,799,999,984` B @ 4 Mbps, multiple of `188` B, `< 2^31` B):**
   - Streamed **~88.3 MB** at steady **3.95–4.04 Mbps** (`nullPct ≈ 72–75%`, `maxBlockedWriteMs = 1–2 ms`).
   - Rendered **4,600+ frames (2m 30s+)** on the TV with no crash and clean `Stop -> HTTP 200`.
   - Measured receiver internal FIFO buffer floor: **~14–15 s** (matches HLS; viewing-only fallback).

@@ -50,7 +50,7 @@ Modeled directly after **EntropicLinux**'s 9-slot GPU Conduit Cube (`SiliconVect
 | **LG webOS (2015–2026)** | `:3001/:3000` SSAP + cached `client-key` | `#1` EntropicDirect v2 HD, `#2` Browser MSE, `#3` DLNA Live TS |
 | **Hisense VIDAA (2016–2026)** | `:36669` silent `W1` MQTT `CONNACK` probe | Open MQTT → `#1` EntropicDirect v2 HD, `#2` Browser MSE; VIDAA U4+ mTLS → eliminates dead MQTT cleanly, shows **`⚠ VIDAA mTLS`** warning, threads DLNA / Universal QR |
 | **Roku TVs & Players** | `:8060/query/apps` (`782875` / `883989` / `15985`) | Verified media channel → `#1` Roku ECP Fast HLS; Bare Roku → eliminates dead ECP, shows **`⚠ Roku locked`** warning, threads Universal QR + Android Miracast OS |
-| **JVC / Skyworth / Cling / Generic DLNA TVs** | `ConnectionManager#GetProtocolInfo` schemes + MIMEs | RTSP advertised → `#1` Realtime RTSP/RTP H.264 (`:8554`); HTTP-only → `#1` Endless Live MPEG-TS, `#2` Fast 1s HLS, `#3` Live fMP4 (`/live.mp4`) |
+| **JVC / Skyworth / Cling / Generic DLNA TVs** | `ConnectionManager#GetProtocolInfo` schemes + MIMEs | RTSP advertised → `#1` Realtime RTSP/RTP H.264 (`:8554`); HTTP-only → `#1` Endless Live MPEG-TS, `#2` Fast 1s HLS, `#3` Sized 1h MPEG-TS (`206` tail probe) |
 | **Any Browser / Fire TV Silk / Console / PC** | Always available (non-DRM) | Offline QR (`QrMatrixEncoder`) + LAN URL → EntropicDirect v2 HD / MSE / Zero-JS MJPEG |
 | **FairPlay-Only Apple TV / VPN Blocked** | FairPlay bitmask / `100.100.*` proxy detection | Honest refusal + prominent **`⚠ Encrypted / DRM`** or **`⚠ VPN blocked`** warning badge directly on the device row & probe card |
 
@@ -58,8 +58,8 @@ Modeled directly after **EntropicLinux**'s 9-slot GPU Conduit Cube (`SiliconVect
 
 Shared across **EntropicLinux**, **EntropicUI**, and **EntropicCast**:
 
-- **Surface palette:** `#0B0E12` (ground), `#11161C` (plate), `#080A0D` (well), `#202731` (rule), `#344052` (active rule)
-- **Accents:** `#22D3EE` (signal), `#34D399` (proven), `#FBBF24` (caution), `#F87171` (stop)
-- **Typography:** `#F1F5F9` (ink), `#94A3B8` (secondary), `#64748B` (muted)
+- **Surface palette:** `#111214` (ground), `#191B1E` (plate), `#0A0B0C` (well), `#2A2D32` (rule), `#474C54` (active rule)
+- **Accents:** `#E05A2B` (signal), `#7DA678` (proven), `#D4A14A` (caution), `#C94A4A` (stop)
+- **Typography:** `#ECEAE4` (ink), `#9E9C94` (secondary), `#63615A` (muted)
 
 Redacted field notes live in [`probes/andowl_q713_summary.md`](probes/andowl_q713_summary.md) and [`docs/ARCHITECTURE_STATE.md`](docs/ARCHITECTURE_STATE.md).
