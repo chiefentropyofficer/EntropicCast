@@ -69,21 +69,25 @@ fun main() {
     assertDirect("Large change promotes to full frame", full != null && full.isFullFrame && full.w == w && full.h == h, "$full")
 
     // --- 4. Paint-ACK PacingController ---
-    val pacer = DirectFrameProtocol.PacingController(initialQuality = 76)
+    val pacer = DirectFrameProtocol.PacingController(initialQuality = 90)
     assertDirect("Pacer initially allows send", pacer.canSendNow(1000L))
     val id1 = pacer.allocateAndMarkSent(1000L)
     val id2 = pacer.allocateAndMarkSent(1010L)
     assertDirect("Pacer blocks 3rd in-flight frame (cap=2)", !pacer.canSendNow(1020L), "inFlight=${pacer.currentInFlight()}")
     val rtt1 = pacer.onPaintAck(DirectFrameProtocol.PaintAck(id1, 14), 1025L)
     assertDirect("Pacer computes exact 25ms RTT and frees slot", rtt1 == 25L && pacer.canSendNow(1026L), "rtt=$rtt1")
-    // Simulate high RTT -> drops maxInFlight to 1 and reduces JPEG quality
+    // Simulate high RTT -> drops maxInFlight to 1 and reduces JPEG quality (never below MIN_QUALITY=82)
     var t = 2000L
     repeat(8) {
         val fid = pacer.allocateAndMarkSent(t)
         pacer.onPaintAck(DirectFrameProtocol.PaintAck(fid, 40), t + 140L)
         t += 150L
     }
-    assertDirect("High RTT tightens maxInFlight=1 and drops quality", pacer.maxInFlight == 1 && pacer.quality < 76, "max=${pacer.maxInFlight} q=${pacer.quality}")
+    assertDirect(
+        "High RTT tightens maxInFlight=1 and drops quality above crisp floor",
+        pacer.maxInFlight == 1 && pacer.quality < 90 && pacer.quality >= DirectFrameProtocol.PacingController.MIN_QUALITY,
+        "max=${pacer.maxInFlight} q=${pacer.quality}"
+    )
     // Watchdog recovery after 500ms stall
     pacer.allocateAndMarkSent(t)
     assertDirect("Watchdog recovers after 500ms missing ACK", pacer.canSendNow(t + 500L))

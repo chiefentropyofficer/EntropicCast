@@ -374,7 +374,7 @@ class TestStreamServer(
                 val ir = activePipelineIr
                 val capHub = activeCaptureHub
                 when {
-                    path == "/direct" -> serveBrowserDirectPage(out, isHead)
+                    path == "/direct" || path == "/d" -> serveBrowserDirectPage(out, isHead)
                     path == "/live.mjpeg" -> {
                         if (!isHead && !acquireTsEncoderSlot(sock, "$remote:$srcPort", path, connId)) {
                             out.write("HTTP/1.1 503 Service Unavailable\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -564,8 +564,10 @@ class TestStreamServer(
                                 }
                                 return
                             }
+                            val isSizedLiveResume = declaredLen != null && rangeStart < declaredLen
                             val rangePolicy = ir?.send?.rangePolicy ?: RangePolicy.REJECT_NONZERO_416
-                            if (rangePolicy == RangePolicy.REJECT_NONZERO_416) {
+                            val outOfBounds = declaredLen != null && rangeStart >= declaredLen
+                            if (outOfBounds || (!isSizedLiveResume && rangePolicy == RangePolicy.REJECT_NONZERO_416)) {
                                 log(ProbeLevel.INFO, "MPEG_TS", "Rejected mid-stream/seek Range bytes=$rangeStart- from $remote:$srcPort with 416 (live non-seekable stream)")
                                 val contentRange = declaredLen
                                     ?.let { "Content-Range: bytes */$it\r\n" }.orEmpty()
@@ -592,6 +594,11 @@ class TestStreamServer(
                             activeClientSockets.add(sock)
                         }
                         try {
+                            val resumeOffset = if (declaredLen != null && rangeStart > 0L && rangeStart < declaredLen) {
+                                rangeStart
+                            } else {
+                                0L
+                            }
                             TsStreamRunner.serve(
                                 sock = sock,
                                 out = out,
@@ -603,7 +610,8 @@ class TestStreamServer(
                                 drawPattern = { c, w, h, seq, p -> hls.drawLiveTestPattern(c, w, h, seq, p) },
                                 onLog = onLog,
                                 videoPlan = ir?.video,
-                                captureHub = capHub
+                                captureHub = capHub,
+                                rangeStart = resumeOffset
                             )
                         } finally {
                             if (!isHead) {

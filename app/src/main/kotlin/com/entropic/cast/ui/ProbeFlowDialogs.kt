@@ -638,7 +638,7 @@ object ProbeFlowDialogs {
                     "Starting local RTSP/RTP H.264 server (:8554) and pushing rtsp:// to DLNA renderer (~200ms)..."
                 } else null
             com.entropic.cast.conduit.TalkProtocol.UNIVERSAL_BROWSER_QR ->
-                "Open the URL or scan the QR below in ANY TV, Fire Stick Silk, or PC browser:"
+                "Type this short URL in your TV, Fire Stick Silk, or PC browser:"
             com.entropic.cast.conduit.TalkProtocol.MIRACAST_OS_HANDOFF ->
                 "Select your TV in Android's Wireless Display (Miracast) picker."
             else -> null
@@ -654,45 +654,52 @@ object ProbeFlowDialogs {
         }
 
         if (!browserQrUrl.isNullOrBlank()) {
-            val qrRow = LinearLayout(context).apply {
+            val shortUrl = if (browserQrUrl.endsWith("/direct")) {
+                "${browserQrUrl.removeSuffix("/direct")}/d"
+            } else {
+                browserQrUrl
+            }
+            val urlBox = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(context.dp(8), context.dp(8), context.dp(8), context.dp(8))
+                setPadding(context.dp(10), context.dp(8), context.dp(10), context.dp(8))
                 background = DatumDrawables.recessedWell(context)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = context.dp(8) }
-            }
-            val qrBmp = renderQrBitmap(browserQrUrl, targetPx = context.dp(104))
-            if (qrBmp != null) {
-                qrRow.addView(android.widget.ImageView(context).apply {
-                    setImageBitmap(qrBmp)
-                    layoutParams = LinearLayout.LayoutParams(context.dp(104), context.dp(104)).apply {
-                        marginEnd = context.dp(10)
-                    }
-                })
             }
             val urlCol = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             urlCol.addView(TextView(context).apply {
-                text = browserQrUrl
+                text = shortUrl
                 setTextColor(DatumTokens.PROVEN)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 typeface = Typeface.MONOSPACE
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
                 setTextIsSelectable(true)
             })
-            val mjpegUrl = "${browserQrUrl.substringBeforeLast('/')}/live.mjpeg"
+            val mjpegUrl = "${shortUrl.substringBeforeLast('/')}/live.mjpeg"
             urlCol.addView(TextView(context).apply {
-                text = "Zero-JS fallback:\n$mjpegUrl"
+                text = "Zero-JS fallback: $mjpegUrl"
                 setTextColor(DatumTokens.INK_SECONDARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
                 typeface = Typeface.MONOSPACE
-                setPadding(0, context.dp(4), 0, 0)
+                setPadding(0, context.dp(3), 0, 0)
             })
-            qrRow.addView(urlCol)
-            card.addView(qrRow)
+            urlBox.addView(urlCol)
+            urlBox.addView(
+                makeFlatBtn(context, "Copy", DatumTokens.WELL, DatumTokens.PROVEN, DatumTokens.PROVEN) {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("EntropicCast URL", shortUrl))
+                    android.widget.Toast.makeText(context, "Copied $shortUrl", android.widget.Toast.LENGTH_SHORT).show()
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = context.dp(8)
+                }
+            )
+            card.addView(urlBox)
         }
 
         val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
@@ -710,28 +717,6 @@ object ProbeFlowDialogs {
         )
         card.addView(btnRow)
         return card
-    }
-
-    private fun renderQrBitmap(url: String, targetPx: Int): android.graphics.Bitmap? {
-        val mat = QrMatrixEncoder.encode(url) ?: return null
-        val quiet = 2
-        val total = mat.size + quiet * 2
-        val scale = (targetPx / total).coerceAtLeast(2)
-        val dim = total * scale
-        val pixels = IntArray(dim * dim) { Color.WHITE }
-        for (y in 0 until mat.size) {
-            for (x in 0 until mat.size) {
-                if (mat[x, y]) {
-                    val px0 = (x + quiet) * scale
-                    val py0 = (y + quiet) * scale
-                    for (dy in 0 until scale) {
-                        val rowOff = (py0 + dy) * dim + px0
-                        for (dx in 0 until scale) pixels[rowOff + dx] = Color.BLACK
-                    }
-                }
-            }
-        }
-        return android.graphics.Bitmap.createBitmap(pixels, dim, dim, android.graphics.Bitmap.Config.ARGB_8888)
     }
 
     /** Shown once the user confirms "Casting" so they can keep casting cleanly or stop/switch anytime. */

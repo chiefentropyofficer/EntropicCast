@@ -32,6 +32,15 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object TsStreamRunner {
 
+    /**
+     * Computes the zero-byte padding (0..187) needed after a mid-stream HTTP Range offset
+     * so the next MPEG-TS 0x47 sync byte lands on an exact 188-byte packet boundary.
+     */
+    fun tsAlignmentPadBytes(rangeStart: Long): Int {
+        if (rangeStart <= 0L) return 0
+        return ((188L - (rangeStart % 188L)) % 188L).toInt()
+    }
+
     fun serve(
         sock: Socket,
         out: OutputStream,
@@ -43,21 +52,39 @@ object TsStreamRunner {
         drawPattern: (Canvas, Int, Int, Long, Paint) -> Unit,
         onLog: (ProbeLogEntry) -> Unit,
         videoPlan: VideoPlan? = null,
-        captureHub: ScreenCaptureHub? = null
+        captureHub: ScreenCaptureHub? = null,
+        rangeStart: Long = 0L
     ) {
-        val contentLengthLine = profile.declaredContentLengthBytes?.let { "Content-Length: $it\r\n" } ?: ""
-        val header = "HTTP/1.1 200 OK\r\n" +
-            "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
-            "Content-Type: ${profile.mimeType}\r\n" +
-            "Access-Control-Allow-Origin: *\r\n" +
-            "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
-            contentLengthLine +
-            "Accept-Ranges: ${profile.acceptRanges}\r\n" +
-            "TransferMode.dlna.org: Streaming\r\n" +
-            "contentFeatures.dlna.org: ${profile.dlnaContentFeatures()}\r\n" +
-            "Connection: close\r\n\r\n"
+        val declaredLen = profile.declaredContentLengthBytes
+        val isPartialResume = rangeStart > 0L && declaredLen != null && rangeStart < declaredLen
+        val header = if (isPartialResume && declaredLen != null) {
+            val remainingLen = declaredLen - rangeStart
+            "HTTP/1.1 206 Partial Content\r\n" +
+                "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
+                "Content-Type: ${profile.mimeType}\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
+                "Content-Range: bytes $rangeStart-${declaredLen - 1L}/$declaredLen\r\n" +
+                "Content-Length: $remainingLen\r\n" +
+                "Accept-Ranges: ${profile.acceptRanges}\r\n" +
+                "TransferMode.dlna.org: Streaming\r\n" +
+                "contentFeatures.dlna.org: ${profile.dlnaContentFeatures()}\r\n" +
+                "Connection: close\r\n\r\n"
+        } else {
+            val contentLengthLine = declaredLen?.let { "Content-Length: $it\r\n" } ?: ""
+            "HTTP/1.1 200 OK\r\n" +
+                "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
+                "Content-Type: ${profile.mimeType}\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
+                contentLengthLine +
+                "Accept-Ranges: ${profile.acceptRanges}\r\n" +
+                "TransferMode.dlna.org: Streaming\r\n" +
+                "contentFeatures.dlna.org: ${profile.dlnaContentFeatures()}\r\n" +
+                "Connection: close\r\n\r\n"
+        }
 
-        SessionTimeline.tx("HTTP_RESP", "profile=${profile.id} remote=$remote headers=[$header]", connId)
+        SessionTimeline.tx("HTTP_RESP", "profile=${profile.id} rangeStart=$rangeStart remote=$remote headers=[$header]", connId)
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.flush()
         if (isHeadOnly) return
@@ -97,6 +124,20 @@ object TsStreamRunner {
 
         val bufferedOut = BufferedOutputStream(out, 16 * 1024)
         val countingOut = InstrumentedOutputStream(bufferedOut, capture)
+        if (isPartialResume) {
+            val pad = tsAlignmentPadBytes(rangeStart)
+            if (pad > 0) {
+                countingOut.write(ByteArray(pad))
+            }
+            onLog(
+                ProbeLogEntry(
+                    System.currentTimeMillis(),
+                    ProbeLevel.OK,
+                    "MPEG_TS",
+                    "Resuming live MPEG-TS via 206 Partial Content @ bytes=$rangeStart- (188B sync pad=$pad B) for $remote"
+                )
+            )
+        }
         val rawWidth = videoPlan?.width ?: 1280
         val rawHeight = videoPlan?.height ?: 720
         // Keep legacy declared-length 4 Mbps CBR TS strictly at <=720p & 3 Mbps so Android 4.1 decoders never choke

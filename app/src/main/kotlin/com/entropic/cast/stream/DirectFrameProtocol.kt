@@ -209,7 +209,7 @@ object DirectFrameProtocol {
      * Enforces an absolute ceiling of 1-2 in-flight frames so receiver lag cannot accumulate.
      */
     class PacingController(
-        initialQuality: Int = 82
+        initialQuality: Int = 88
     ) {
         private val sentAtMs = LongArray(256)
         private val sentIds = IntArray(256) { -1 }
@@ -284,9 +284,9 @@ object DirectFrameProtocol {
         }
 
         companion object {
-            const val MIN_QUALITY = 70
-            const val MAX_QUALITY = 92
-            const val SETTLE_QUALITY = 94
+            const val MIN_QUALITY = 82
+            const val MAX_QUALITY = 95
+            const val SETTLE_QUALITY = 96
             const val SETTLE_IDLE_MS = 140L
             const val ACK_WATCHDOG_MS = 450L
         }

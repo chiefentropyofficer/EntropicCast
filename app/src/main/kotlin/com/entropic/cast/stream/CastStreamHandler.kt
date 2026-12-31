@@ -33,7 +33,7 @@ class CastStreamHandler(private val onLog: (ProbeLogEntry) -> Unit) {
         WEBOS("LG webOS Mirror"),
         VIDAA("Hisense VIDAA"),
         ROKU("Roku ECP"),
-        UNIVERSAL_BROWSER("Universal Browser QR"),
+        UNIVERSAL_BROWSER("Universal Browser (LAN URL)"),
         MIRACAST_OS("Miracast (OS)"),
         HLS("HLS cast"),
         MPEGTS("MPEG-TS"),

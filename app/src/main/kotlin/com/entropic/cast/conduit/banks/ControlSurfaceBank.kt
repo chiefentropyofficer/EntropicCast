@@ -349,9 +349,9 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 id = "CTRL_UNIVERSAL_BROWSER_QR",
                 slot = CastSlot.TALK,
                 bankId = bankId,
-                title = "Universal Browser (QR / LAN URL)",
-                shortLabelTag = "Universal Browser (QR)",
-                description = "Displays offline QR + LAN URL for any TV, Fire TV Silk, console, or PC browser.",
+                title = "Universal Browser (LAN URL)",
+                shortLabelTag = "Universal Browser (LAN URL)",
+                description = "Displays a short local LAN URL to open in any TV, Fire TV Silk, console, or PC browser.",
                 orderHint = 45,
                 requires = { v, caps ->
                     CastCapToken.AUTH_OPEN in caps &&

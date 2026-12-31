@@ -529,6 +529,28 @@ fun main() {
         "${lW}x${lH}"
     )
 
+    // Hardware regression HW-2: Andowl 206 live resume 188-byte TS alignment math
+    val padAligned = com.entropic.cast.stream.TsStreamRunner.tsAlignmentPadBytes(580544L) // 3088 * 188
+    val padUnaligned = com.entropic.cast.stream.TsStreamRunner.tsAlignmentPadBytes(580600L) // 580600 % 188 == 56 -> pad 132
+    assertReg(
+        "HW-2: Andowl exact 188B offset 580544 needs 0 pad bytes; unaligned 580600 needs 132 pad bytes",
+        padAligned == 0 && padUnaligned == 132 && (580600L + padUnaligned) % 188L == 0L,
+        "padAligned=$padAligned padUnaligned=$padUnaligned"
+    )
+    assertReg(
+        "HW-2: Zero and exact 188-multiple offsets need 0 pad bytes",
+        com.entropic.cast.stream.TsStreamRunner.tsAlignmentPadBytes(0L) == 0 &&
+            com.entropic.cast.stream.TsStreamRunner.tsAlignmentPadBytes(188L * 100L) == 0
+    )
+
+    // Hardware regression HW-3: EntropicDirect defaults to fast JPEG (no Tizen WebP green blocks) with crisp quality floor >= 82
+    assertReg(
+        "HW-3: EntropicDirect defaults to JPEG (PREFER_WEBP_ENCODING=false) and MIN_QUALITY >= 82",
+        !com.entropic.cast.stream.DirectFrameWsRunner.PREFER_WEBP_ENCODING &&
+            com.entropic.cast.stream.DirectFrameProtocol.PacingController.MIN_QUALITY >= 82,
+        "preferWebp=${com.entropic.cast.stream.DirectFrameWsRunner.PREFER_WEBP_ENCODING} minQ=${com.entropic.cast.stream.DirectFrameProtocol.PacingController.MIN_QUALITY}"
+    )
+
     println(if (regFailures == 0) "AUDIT_DEFECT_REGRESSION G0: ALL PASS" else "AUDIT_DEFECT_REGRESSION G0: $regFailures FAILURE(S)")
     if (regFailures > 0) kotlin.system.exitProcess(1)
 }

@@ -40,6 +40,15 @@ import kotlin.concurrent.withLock
  */
 object DirectFrameWsRunner {
 
+    /**
+     * Keep EntropicDirect on fast hardware-assisted JPEG by default:
+     *  1. Tizen 4.0 SamsungBrowser/2 (Chromium M56) exhibits green 16x16 VP8 macroblock artifacts
+     *     when decoding lossy WebP dirty-rect tiles.
+     *  2. Android's software WEBP_LOSSY encoder stalls ~180-250 ms/frame at 1536x712, driving RTT >155 ms
+     *     and pinning quality to the floor, whereas JPEG encodes in ~8-15 ms and decodes cleanly via libjpeg-turbo.
+     */
+    const val PREFER_WEBP_ENCODING: Boolean = false
+
     fun serve(
         sock: Socket,
         input: InputStream,
@@ -73,7 +82,7 @@ object DirectFrameWsRunner {
         val wakeCond = wakeLock.newCondition()
         var imageAvailable = false
 
-        val pacing = DirectFrameProtocol.PacingController(initialQuality = 82)
+        val pacing = DirectFrameProtocol.PacingController(initialQuality = 88)
         val clientSupportsWebp = AtomicBoolean(false)
         val clientViewportW = java.util.concurrent.atomic.AtomicInteger(0)
         val clientViewportH = java.util.concurrent.atomic.AtomicInteger(0)
@@ -370,7 +379,7 @@ object DirectFrameWsRunner {
                 if (dueForCrispSettle) {
                     val bmp = workBitmap
                     if (bmp != null) {
-                        val useWebp = clientSupportsWebp.get()
+                        val useWebp = (PREFER_WEBP_ENCODING && clientSupportsWebp.get())
                         compressBitmap(bmp, DirectFrameProtocol.PacingController.SETTLE_QUALITY, useWebp, encBaos)
                         val payloadBytes = encBaos.toByteArray()
                         val sendNow = SystemClock.elapsedRealtime()
@@ -461,7 +470,7 @@ object DirectFrameWsRunner {
                     dirty
                 }
 
-                val useWebp = clientSupportsWebp.get()
+                val useWebp = (PREFER_WEBP_ENCODING && clientSupportsWebp.get())
                 val quality = pacing.quality
                 if (rect.isFullFrame) {
                     compressBitmap(bmp, quality, useWebp, encBaos)
@@ -515,7 +524,7 @@ object DirectFrameWsRunner {
                     SessionTimeline.tx(
                         "WS_DIRECT_STAT",
                         "fps=${"%.1f".format(Locale.US, fps)} full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames skip=$skippedStaticFrames " +
-                            "codec=${if (clientSupportsWebp.get()) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} " +
+                            "codec=${if ((PREFER_WEBP_ENCODING && clientSupportsWebp.get())) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} " +
                             "tvDecMs=${pacing.lastTvDecodeMs} q=${pacing.quality} inFlight=${pacing.currentInFlight()}/${pacing.maxInFlight} " +
                             "mbps=${"%.2f".format(Locale.US, mbps)} dim=${capW}x${capH}",
                         connId
@@ -543,7 +552,7 @@ object DirectFrameWsRunner {
             val totalSent = txFullFrames + txTileFrames
             SessionTimeline.state(
                 "WS_DIRECT_CLOSE",
-                "remote=$remote frames=$totalSent (full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames) codec=${if (clientSupportsWebp.get()) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} bytes=$txBytesTotal",
+                "remote=$remote frames=$totalSent (full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames) codec=${if ((PREFER_WEBP_ENCODING && clientSupportsWebp.get())) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} bytes=$txBytesTotal",
                 connId
             )
             onLog(
