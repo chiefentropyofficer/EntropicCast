@@ -249,6 +249,13 @@ class MainActivity : Activity() {
         sinkServer = LoopbackSinkServer(this) { entry -> postUi { appendLog(entry) } }
 
         activeTab = if (intent?.action == ACTION_OPEN_PICKER) CastNavSlot.SETTINGS else CastNavSlot.PROBE
+
+        // targetSdk 36 enforces edge-to-edge on Android 15+ (content draws behind the status and
+        // navigation bars). The root shell's OnApplyWindowInsetsListener already pads by
+        // systemBars + displayCutout + IME; opting in explicitly makes that listener the single
+        // insets authority on every API level 30-36 instead of relying on the OS to force it.
+        // Platform Window API only — the repo wall forbids the AndroidX WindowCompat wrapper.
+        window.setDecorFitsSystemWindows(false)
         setContentView(buildRootLayout())
 
         // Mirror high-signal wire events directly into the live Home console
