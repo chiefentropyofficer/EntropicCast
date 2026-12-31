@@ -111,22 +111,24 @@ fun main() {
     val client = ClassicMirrorClient(onLog = { _: ProbeLogEntry -> })
 
     // ------------------------------------------------- 1. GET /stream.xml bytes
-    val get = client.buildGetStreamXmlRequest("192.168.203.1", 7100)
+    val get = client.buildGetStreamXmlRequest("192.0.2.1", 7100)
     val getText = String(get, Charsets.US_ASCII)
     check("GET starts with method line", getText.startsWith("GET /stream.xml HTTP/1.1\r\n"))
-    check("GET has Host header", getText.contains("Host: 192.168.203.1:7100\r\n"))
+    check("GET has Host header", getText.contains("Host: 192.0.2.1:7100\r\n"))
     check("GET carries empty body and ends with blank line", getText.endsWith("Content-Length: 0\r\n\r\n"))
 
     // ------------------------------------------------- 2. POST /stream request
     val deviceId = 0xA4D1D2800B68L
     val sessionId = -808788724L
     val plist = client.buildStreamPlist(deviceId, sessionId, 90)
-    val post = client.buildPostStreamRequest("192.168.203.1", 7100, "a4d1d2800b68", plist)
+    val post = client.buildPostStreamRequest("192.0.2.1", 7100, "a4d1d2800b68", plist)
     val postText = String(post, 0, post.size - plist.size, Charsets.US_ASCII)
     check("POST starts with method line", postText.startsWith("POST /stream HTTP/1.1\r\n"))
     check("POST has device header", postText.contains("X-Apple-Device-ID: 0xa4d1d2800b68\r\n"))
     check("POST Content-Length matches body",
         postText.contains("Content-Length: ${plist.size}\r\n"), "plist=${plist.size}B")
+    check("POST declares binary-plist Content-Type",
+        postText.contains("Content-Type: application/x-apple-binary-plist\r\n"))
     check("POST body appended verbatim",
         post.copyOfRange(post.size - plist.size, post.size).contentEquals(plist))
 
