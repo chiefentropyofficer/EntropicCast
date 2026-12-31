@@ -6,9 +6,13 @@ import com.entropic.cast.model.ProbeLogEntry
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayInputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.SecureRandom
+import java.security.Signature
+import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -74,6 +78,7 @@ class GoogleCastClient(
 
     private val authLatch = AtomicReference<CountDownLatch?>(null)
     private val authReplyRef = AtomicReference<CastV2Protocol.DeviceAuthReply?>(null)
+    private val authPayloadRef = AtomicReference<ByteArray?>(null)
 
     private val pendingLaunchAppId = AtomicReference<String?>(null)
     private val launchLatch = AtomicReference<CountDownLatch?>(null)
@@ -85,6 +90,9 @@ class GoogleCastClient(
 
     private val answerLatch = AtomicReference<CountDownLatch?>(null)
     private val answerRef = AtomicReference<CastStreamingAnswer?>(null)
+
+    /** Nanotime of the last inbound Cast message (any message, including heartbeat PING/PONG) — PONG-liveness clock (M-1). */
+    @Volatile private var lastInboundNanos: Long = 0L
 
     fun isConnected(): Boolean = alive.get() && sslSocket?.isClosed == false
 
@@ -126,7 +134,8 @@ class GoogleCastClient(
             )
         } catch (t: Throwable) {
             SessionTimeline.err("CASTV2", "URL push failed ($appId)", t, connId)
-            disconnect(stopApp = false)
+            // LAUNCH already succeeded above, so stop the launched receiver app on push failure (L-3).
+            disconnect(stopApp = true)
             LaunchOutcome(false, "Cast v2 URL push error: ${t.message}", appId = appId)
         }
     }
@@ -172,12 +181,21 @@ class GoogleCastClient(
                 log(ProbeLevel.FAIL, "CAST_V2", "Default Media Receiver rejected LOAD: ${res.second}")
                 return LaunchOutcome(false, res.second, appId = appId, sessionId = app.sessionId, transportId = app.transportId)
             }
-            val msg = res?.second ?: "Cast v2 Default Media Receiver loaded $streamUrl"
-            log(ProbeLevel.OK, "CAST_V2", msg)
+            val msg = res?.second
+                ?: "Cast v2 Default Media Receiver loaded $streamUrl (unconfirmed: no MEDIA_STATUS within 8.5s)"
+            if (res == null) {
+                // Timeout with neither confirmation nor error: slow LIVE startup is real, so keep
+                // ok=true but make the unconfirmed state explicit instead of fabricating success (M-3).
+                SessionTimeline.state("CASTV2_LOAD", "No MEDIA_STATUS within 8.5s — continuing as unconfirmed slow LIVE startup", connId)
+                log(ProbeLevel.WARN, "CAST_V2", msg)
+            } else {
+                log(ProbeLevel.OK, "CAST_V2", msg)
+            }
             LaunchOutcome(true, msg, appId = appId, sessionId = app.sessionId, transportId = app.transportId)
         } catch (t: Throwable) {
             SessionTimeline.err("CASTV2", "Media LOAD failed", t, connId)
-            disconnect(stopApp = false)
+            // LAUNCH already succeeded above, so stop the launched receiver app on LOAD failure (L-3).
+            disconnect(stopApp = true)
             LaunchOutcome(false, "Cast v2 LOAD error: ${t.message}", appId = appId)
         }
     }
@@ -250,7 +268,8 @@ class GoogleCastClient(
             )
         } catch (t: Throwable) {
             SessionTimeline.err("CASTV2_OFFER", "Cast Streaming OFFER/ANSWER error", t, connId)
-            disconnect(stopApp = false)
+            // LAUNCH already succeeded above, so stop the launched receiver app on OFFER failure (L-3).
+            disconnect(stopApp = true)
             StreamingAnswerOutcome(false, "Cast Streaming error: ${t.message}")
         }
     }
@@ -312,6 +331,10 @@ class GoogleCastClient(
             plain.tcpNoDelay = true
             val tls = sslCtx.socketFactory.createSocket(plain, host, port, true) as SSLSocket
             tls.startHandshake()
+            // Bounded read timeout (delegated to the plain socket) so a silently-dead receiver that
+            // stops PONGing becomes detectable; the reader thread treats the resulting
+            // SocketTimeoutException as non-fatal and only tears down on true PONG staleness (M-1).
+            tls.soTimeout = HEARTBEAT_TIMEOUT_MS.toInt()
             sslSocket = tls
             outStream = BufferedOutputStream(tls.outputStream, 8192)
             alive.set(true)
@@ -321,16 +344,21 @@ class GoogleCastClient(
             startReaderAndHeartbeat(tls, connId)
 
             if (sendDeviceAuth) {
-                val aLatch = CountDownLatch(1)
-                authReplyRef.set(null)
-                authLatch.set(aLatch)
-                val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
-                val authPayload = CastV2Protocol.buildDeviceAuthChallengePayload(nonce)
-                sendBinary(CastV2Protocol.NS_AUTH, CastV2Protocol.RECEIVER_DEFAULT_ID, authPayload, connId)
-                val gotAuth = aLatch.await(2_500L, TimeUnit.MILLISECONDS)
-                authLatch.set(null)
+                // M-14: challenge with SHA256; on a receiver AuthError retry ONCE with SHA1
+                // (HASH_ALG_SHA1=0 is all legacy receivers implement), then self-consistency-verify
+                // the AuthResponse signature before proceeding.
+                var authExchange = sendDeviceAuthChallenge(connId, CastV2Protocol.HASH_ALG_SHA256)
+                if (authExchange.second?.hasError == true) {
+                    SessionTimeline.state(
+                        "CASTV2_AUTH",
+                        "DeviceAuth rejected SHA256 challenge (errorType=${authExchange.second?.errorType}) — retrying once with SHA1",
+                        connId
+                    )
+                    log(ProbeLevel.STEP, "CAST_V2", "DeviceAuth SHA256 challenge rejected; retrying once with SHA1")
+                    authExchange = sendDeviceAuthChallenge(connId, CastV2Protocol.HASH_ALG_SHA1)
+                }
                 if (!isStillValid() || !isConnected()) return null
-                val authReply = authReplyRef.get()
+                val authReply = authExchange.second
                 if (authReply != null && authReply.hasError) {
                     val err = "Cast DeviceAuth rejected challenge (errorType=${authReply.errorType})"
                     launchErrorRef.set(err)
@@ -339,8 +367,17 @@ class GoogleCastClient(
                     disconnect(stopApp = false)
                     return null
                 }
-                if (!gotAuth) {
+                if (authReply == null) {
                     SessionTimeline.state("CASTV2_AUTH", "DeviceAuth reply timed out after 2.5s — continuing CONNECT", connId)
+                } else if (authReply.hasResponse) {
+                    val verifyErr = verifyDeviceAuthSignature(authPayloadRef.get(), authExchange.first, connId)
+                    if (verifyErr != null) {
+                        launchErrorRef.set(verifyErr)
+                        SessionTimeline.err("CASTV2_AUTH", verifyErr, connId = connId)
+                        log(ProbeLevel.FAIL, "CAST_V2", verifyErr)
+                        disconnect(stopApp = false)
+                        return null
+                    }
                 }
             }
 
@@ -391,13 +428,103 @@ class GoogleCastClient(
         }
     }
 
+    /** Sends one DeviceAuth challenge with the requested [hashAlgorithm] and waits up to 2.5s for the reply. */
+    private fun sendDeviceAuthChallenge(
+        connId: Int,
+        hashAlgorithm: Long
+    ): Pair<ByteArray, CastV2Protocol.DeviceAuthReply?> {
+        val aLatch = CountDownLatch(1)
+        authReplyRef.set(null)
+        authPayloadRef.set(null)
+        authLatch.set(aLatch)
+        val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        sendBinary(
+            CastV2Protocol.NS_AUTH,
+            CastV2Protocol.RECEIVER_DEFAULT_ID,
+            CastV2Protocol.buildDeviceAuthChallengePayload(nonce, hashAlgorithm),
+            connId
+        )
+        aLatch.await(2_500L, TimeUnit.MILLISECONDS)
+        authLatch.set(null)
+        return nonce to authReplyRef.get()
+    }
+
+    /**
+     * M-14 self-consistency check per Chromium `cast_auth_util.cc` (OpenScreen
+     * `cast/sender/channel/cast_auth_util.cc`): the receiver's `AuthResponse.signature` must verify
+     * with the `client_auth_certificate` public key over `sender_nonce || TLS peer cert DER`
+     * (RSASSA-PKCS1v15, digest per the response's `hash_algorithm`; an absent field is the proto2
+     * default SHA1, and a legacy receiver may leave the nonce empty and sign only the cert DER).
+     * This proves possession of the cert's private key and binds the reply to the actual TLS peer.
+     * Full chain-to-Google-CA validation is future work; the trust-all TLS manager stays (LAN design).
+     * Returns null on success or a failure description.
+     */
+    private fun verifyDeviceAuthSignature(
+        authPayload: ByteArray?,
+        challengeNonce: ByteArray,
+        connId: Int
+    ): String? {
+        val details = CastV2Protocol.parseDeviceAuthResponseDetails(authPayload)
+            ?: return "Cast DeviceAuth verification failed: reply carried no AuthResponse"
+        val peerCertDer = runCatching {
+            (sslSocket?.session?.peerCertificates?.firstOrNull() as? X509Certificate)?.encoded
+        }.getOrNull() ?: return "Cast DeviceAuth verification failed: no TLS peer certificate"
+        if (details.senderNonce.isNotEmpty() && !details.senderNonce.contentEquals(challengeNonce)) {
+            // Upstream only flags a nonce-echo mismatch (legacy-compat), never enforces it; keep that
+            // tolerance but make the anomaly visible.
+            SessionTimeline.state(
+                "CASTV2_AUTH",
+                "DeviceAuth sender_nonce echo mismatch (got ${details.senderNonce.size}B vs sent ${challengeNonce.size}B)",
+                connId
+            )
+        }
+        val clientCert = runCatching {
+            CertificateFactory.getInstance("X.509")
+                .generateCertificate(ByteArrayInputStream(details.clientAuthCertificate)) as? X509Certificate
+        }.getOrNull() ?: return "Cast DeviceAuth verification failed: client_auth_certificate unparseable"
+        val digestAlg = when (details.hashAlgorithm) {
+            null, CastV2Protocol.HASH_ALG_SHA1 -> "SHA1withRSA" // absent field = proto2 default SHA1
+            CastV2Protocol.HASH_ALG_SHA256 -> "SHA256withRSA"
+            else -> return "Cast DeviceAuth verification failed: unsupported hash_algorithm=${details.hashAlgorithm}"
+        }
+        val input = details.senderNonce + peerCertDer
+        val verified = runCatching {
+            val verifier = Signature.getInstance(digestAlg)
+            verifier.initVerify(clientCert.publicKey)
+            verifier.update(input)
+            verifier.verify(details.signature)
+        }.getOrDefault(false)
+        if (!verified) {
+            return "Cast DeviceAuth verification failed: AuthResponse signature mismatch (hash=$digestAlg)"
+        }
+        SessionTimeline.state(
+            "CASTV2_AUTH",
+            "DeviceAuth AuthResponse signature verified (self-consistency, hash=$digestAlg)",
+            connId
+        )
+        return null
+    }
+
     private fun startReaderAndHeartbeat(tls: SSLSocket, connId: Int) {
         val input = BufferedInputStream(tls.inputStream, 16 * 1024)
+        lastInboundNanos = System.nanoTime()
         readerThread = Thread({
             try {
                 while (alive.get() && !tls.isClosed) {
-                    val msg = CastV2Protocol.readFramed(input) ?: break
-                    handleIncoming(msg, connId)
+                    val msg = try {
+                        CastV2Protocol.readFramed(input) ?: break
+                    } catch (_: SocketTimeoutException) {
+                        // Read timeout: benign while messages (specifically heartbeat PONGs) keep
+                        // arriving; fatal once nothing has come inbound for HEARTBEAT_TIMEOUT (M-1).
+                        if (System.nanoTime() - lastInboundNanos >= HEARTBEAT_TIMEOUT_NANOS) {
+                            val detail = "heartbeat pong timeout: no inbound Cast message for ${HEARTBEAT_TIMEOUT_MS / 1000}s"
+                            SessionTimeline.err("CASTV2_HB", detail, connId = connId)
+                            log(ProbeLevel.FAIL, "CAST_V2", detail)
+                            runCatching { tls.close() }
+                        }
+                        null
+                    }
+                    if (msg != null) handleIncoming(msg, connId)
                 }
             } catch (t: Throwable) {
                 if (alive.get()) {
@@ -417,6 +544,17 @@ class GoogleCastClient(
                 while (alive.get() && !tls.isClosed) {
                     Thread.sleep(4_500L)
                     if (!alive.get() || tls.isClosed) break
+                    // PONG liveness (M-1): PINGs go out every 4.5s; if nothing (the PONG or any
+                    // inbound message) has come back within HEARTBEAT_TIMEOUT the receiver is
+                    // gone — tear the session down rather than pinging a dead socket forever.
+                    if (System.nanoTime() - lastInboundNanos >= HEARTBEAT_TIMEOUT_NANOS) {
+                        val detail = "heartbeat pong timeout: no inbound Cast message for ${HEARTBEAT_TIMEOUT_MS / 1000}s"
+                        SessionTimeline.err("CASTV2_HB", detail, connId = connId)
+                        log(ProbeLevel.FAIL, "CAST_V2", detail)
+                        alive.set(false)
+                        runCatching { tls.close() }
+                        break
+                    }
                     sendJson(
                         CastV2Protocol.NS_HEARTBEAT,
                         CastV2Protocol.RECEIVER_DEFAULT_ID,
@@ -434,6 +572,8 @@ class GoogleCastClient(
     }
 
     private fun handleIncoming(msg: CastV2Protocol.CastMessage, connId: Int) {
+        // Any inbound message proves the receiver TLS link is live; heartbeat PONGs ride on this clock (M-1).
+        lastInboundNanos = System.nanoTime()
         if (msg.namespace == CastV2Protocol.NS_AUTH) {
             val reply = CastV2Protocol.parseDeviceAuthReply(msg.payloadBinary)
             SessionTimeline.rx(
@@ -441,6 +581,7 @@ class GoogleCastClient(
                 "DeviceAuth reply bytes=${msg.payloadBinary?.size ?: 0} hasResp=${reply.hasResponse} hasErr=${reply.hasError} errType=${reply.errorType}",
                 connId
             )
+            authPayloadRef.set(msg.payloadBinary)
             authReplyRef.set(reply)
             authLatch.get()?.countDown()
             return
@@ -566,5 +707,11 @@ class GoogleCastClient(
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
         override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    }
+
+    companion object {
+        /** Max age of the last inbound Cast message (heartbeat PONG included) before the session is torn down (M-1). */
+        private const val HEARTBEAT_TIMEOUT_MS = 15_000L
+        private const val HEARTBEAT_TIMEOUT_NANOS = HEARTBEAT_TIMEOUT_MS * 1_000_000L
     }
 }

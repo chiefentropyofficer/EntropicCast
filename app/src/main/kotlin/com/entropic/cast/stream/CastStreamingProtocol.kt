@@ -93,8 +93,10 @@ object CastStreamingPacketizer {
      *  - RTP Marker (`M=1`) is set strictly on the final packet (`packetId == maxPacketId`).
      *  - Cast header carries `isKeyFrame` (`0x80`), `hasRefFrameId` (`0x40`), `frameIdLow8`,
      *    `packetId`, `maxPacketId`, and `refFrameIdLow8` (`frameId` for keyframe, `frameId - 1` for delta).
-     *  - When `adaptiveLatencyMs > 0` and `isKeyFrame`, packet 0 includes the 4-byte Adaptive
-     *    Latency extension (`0x04, 0x02, hi(delayMs), lo(delayMs)`).
+     *  - When `adaptiveLatencyMs > 0`, packet 0 of the frame (key OR delta) includes the 4-byte
+     *    Adaptive Latency extension (`0x04, 0x02, hi(delayMs), lo(delayMs)`), matching OpenScreen.
+     *    Key-frame-only gating is supplied by the caller (pass `adaptiveLatencyMs = 0` for
+     *    delta frames).
      */
     fun packetizeFrame(
         encryptedAccessUnit: ByteArray,

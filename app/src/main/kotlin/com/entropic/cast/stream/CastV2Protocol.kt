@@ -41,7 +41,8 @@ object CastV2Protocol {
     const val APP_DEFAULT_MEDIA_RECEIVER: String = "CC1AD845"
     const val APP_DASHCAST: String = "84912283"
 
-    private const val MAX_PACKET_BYTES: Int = 512 * 1024
+    // Cast v2 caps a single framed message at 64 KiB (65536 bytes) per the Cast platform spec.
+    private const val MAX_PACKET_BYTES: Int = 65_536
 
     data class CastMessage(
         val protocolVersion: Int = PROTOCOL_VERSION_CASTV2_1_0,
@@ -158,8 +159,10 @@ object CastV2Protocol {
                     }
                 }
                 2 -> {
-                    val len = readVarint().toInt().coerceAtLeast(0)
-                    val end = (pos + len).coerceAtMost(bytes.size)
+                    // Clamp to the remaining bytes so a corrupt/huge length varint (e.g. 0x7FFFFFFF)
+                    // can never overflow pos+len negative or throw (L-1).
+                    val len = readVarint().coerceIn(0L, (bytes.size - pos).toLong()).toInt()
+                    val end = pos + len
                     val slice = bytes.copyOfRange(pos, end)
                     pos = end
                     when (fieldNum) {
@@ -201,16 +204,23 @@ object CastV2Protocol {
      * Builds a Cast v2 `DeviceAuthMessage { challenge: AuthChallenge { signature_algorithm: RSASSA_PKCS1v15(1), sender_nonce, hash_algorithm: SHA256(1) } }`
      * payload (binary protobuf2) per Chromium `components/cast_channel/proto/cast_channel.proto`.
      */
-    fun buildDeviceAuthChallengePayload(nonce: ByteArray): ByteArray {
+    fun buildDeviceAuthChallengePayload(nonce: ByteArray): ByteArray =
+        buildDeviceAuthChallengePayload(nonce, HASH_ALG_SHA256)
+
+    /**
+     * Same challenge with an explicit [hashAlgorithm]: `HASH_ALG_SHA1` (0) is offered on retry to
+     * legacy receivers that answer the default SHA256 challenge with an AuthError (M-14).
+     */
+    fun buildDeviceAuthChallengePayload(nonce: ByteArray, hashAlgorithm: Long): ByteArray {
         val challenge = ByteArrayOutputStream(32)
         // field 1: signature_algorithm = 1 (RSASSA_PKCS1v15)
         writeTag(challenge, 1, 0)
         writeVarint(challenge, SIG_ALG_RSASSA_PKCS1V15)
         // field 2: sender_nonce (16 random bytes)
         writeLengthDelimited(challenge, 2, nonce)
-        // field 3: hash_algorithm = 1 (SHA256; SHA1=0, SHA256=1 in cast_channel.proto)
+        // field 3: hash_algorithm (SHA1=0, SHA256=1 in cast_channel.proto)
         writeTag(challenge, 3, 0)
-        writeVarint(challenge, HASH_ALG_SHA256)
+        writeVarint(challenge, hashAlgorithm)
 
         val outer = ByteArrayOutputStream(40)
         // DeviceAuthMessage.challenge = field 1 (length-delimited)
@@ -252,8 +262,9 @@ object CastV2Protocol {
                 2 -> {
                     val (lenL, np) = readVarint(bytes, pos)
                     pos = np
-                    val len = lenL.toInt().coerceAtLeast(0)
-                    val end = (pos + len).coerceAtMost(bytes.size)
+                    // Same overflow-safe clamp as decodeProtobuf: one corrupt field must never throw (L-1).
+                    val len = lenL.coerceIn(0L, (bytes.size - pos).toLong()).toInt()
+                    val end = pos + len
                     val slice = bytes.copyOfRange(pos, end)
                     pos = end
                     when (fieldNum) {
@@ -280,6 +291,106 @@ object CastV2Protocol {
             }
         }
         return DeviceAuthReply(hasResponse = hasResp, hasError = hasErr, errorType = errType)
+    }
+
+    /** Structured `AuthResponse` fields needed for sender-side challenge-reply verification (M-14). */
+    data class DeviceAuthResponseDetails(
+        val signature: ByteArray = ByteArray(0),
+        val clientAuthCertificate: ByteArray = ByteArray(0),
+        val senderNonce: ByteArray = ByteArray(0),
+        /** Wire-declared `hash_algorithm`; null when the field is absent (proto2 default = SHA1). */
+        val hashAlgorithm: Long? = null
+    )
+
+    /**
+     * Parses the `AuthResponse` (DeviceAuthMessage field 2) out of a binary DeviceAuth reply,
+     * extracting the fields Chromium `cast_auth_util.cc` verifies against per
+     * `cast_channel.proto`: `signature` (1), `client_auth_certificate` (2), `sender_nonce` (5),
+     * `hash_algorithm` (6, varint). Returns null when the reply carries no response payload.
+     */
+    fun parseDeviceAuthResponseDetails(bytes: ByteArray?): DeviceAuthResponseDetails? {
+        if (bytes == null || bytes.isEmpty()) return null
+
+        fun readVarint(buf: ByteArray, pStart: Int): Pair<Long, Int> {
+            var p = pStart
+            var res = 0L
+            var shift = 0
+            while (p < buf.size && shift < 64) {
+                val b = buf[p++].toInt() and 0xFF
+                res = res or ((b and 0x7F).toLong() shl shift)
+                if ((b and 0x80) == 0) return res to p
+                shift += 7
+            }
+            return res to p
+        }
+
+        // Locate the DeviceAuthMessage.response sub-message (field 2, length-delimited).
+        var pos = 0
+        var response: ByteArray? = null
+        while (pos < bytes.size) {
+            val (tag, tagPos) = readVarint(bytes, pos)
+            pos = tagPos
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07L).toInt()
+            when (wireType) {
+                0 -> {
+                    val (_, np) = readVarint(bytes, pos)
+                    pos = np
+                }
+                2 -> {
+                    val (lenL, np) = readVarint(bytes, pos)
+                    pos = np
+                    val len = lenL.coerceIn(0L, (bytes.size - pos).toLong()).toInt()
+                    val end = pos + len
+                    if (fieldNum == 2) response = bytes.copyOfRange(pos, end)
+                    pos = end
+                }
+                1 -> pos = (pos + 8).coerceAtMost(bytes.size)
+                5 -> pos = (pos + 4).coerceAtMost(bytes.size)
+                else -> break
+            }
+        }
+        val resp = response ?: return null
+
+        var signature = ByteArray(0)
+        var clientCert = ByteArray(0)
+        var senderNonce = ByteArray(0)
+        var hashAlg: Long? = null
+        pos = 0
+        while (pos < resp.size) {
+            val (tag, tagPos) = readVarint(resp, pos)
+            pos = tagPos
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07L).toInt()
+            when (wireType) {
+                0 -> {
+                    val (v, np) = readVarint(resp, pos)
+                    pos = np
+                    if (fieldNum == 6) hashAlg = v
+                }
+                2 -> {
+                    val (lenL, np) = readVarint(resp, pos)
+                    pos = np
+                    val len = lenL.coerceIn(0L, (resp.size - pos).toLong()).toInt()
+                    val end = pos + len
+                    when (fieldNum) {
+                        1 -> signature = resp.copyOfRange(pos, end)
+                        2 -> clientCert = resp.copyOfRange(pos, end)
+                        5 -> senderNonce = resp.copyOfRange(pos, end)
+                    }
+                    pos = end
+                }
+                1 -> pos = (pos + 8).coerceAtMost(resp.size)
+                5 -> pos = (pos + 4).coerceAtMost(resp.size)
+                else -> break
+            }
+        }
+        return DeviceAuthResponseDetails(
+            signature = signature,
+            clientAuthCertificate = clientCert,
+            senderNonce = senderNonce,
+            hashAlgorithm = hashAlg
+        )
     }
 
     // --- JSON Builders (zero android.org.json dependency in wire builders) ---
@@ -380,7 +491,11 @@ object CastV2Protocol {
                 '"' -> append("\\\"")
                 '\n' -> append("\\n")
                 '\r' -> append("\\r")
-                else -> append(c)
+                '\t' -> append("\\t")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                // RFC 8259: every remaining control char < U+0020 must be escaped too (L-2).
+                else -> if (c < ' ') append("\\u%04x".format(java.util.Locale.ROOT, c.code)) else append(c)
             }
         }
     }

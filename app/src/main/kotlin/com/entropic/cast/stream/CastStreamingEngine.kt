@@ -49,10 +49,14 @@ class CastStreamingEngine(
     private val txPackets = AtomicLong(0L)
     private val txOctets = AtomicLong(0L)
     private val txRetransmits = AtomicLong(0L)
+    private val txSendErrors = AtomicLong(0L)
 
     @Volatile private var udpSocket: DatagramSocket? = null
     @Volatile private var encoderThread: Thread? = null
     @Volatile private var rtcpRxThread: Thread? = null
+
+    /** ElapsedRealtime ms of the last received RTCP feedback of any kind (ACK/NACK/RR/PLI) — inactivity clock (M-1b). */
+    @Volatile private var lastRtcpRxMs: Long = 0L
 
     fun isRunning(): Boolean = running.get()
     fun hasReceiverAck(): Boolean = receivedAckOrRr.get()
@@ -133,16 +137,22 @@ class CastStreamingEngine(
         txPackets.set(0L)
         txOctets.set(0L)
         txRetransmits.set(0L)
+        txSendErrors.set(0L)
+        lastRtcpRxMs = SystemClock.elapsedRealtime()
 
         val ring = CastRetransmitRing(capacityFrames = 64)
         val udpSendLock = Any()
 
-        fun sendUdp(bytes: ByteArray) {
-            if (!running.get() || sock.isClosed) return
+        // Returns true only when the datagram was actually sent; failures are counted so a dead UDP
+        // path shows up in the periodic CAST_RTP_STAT line instead of being silently swallowed (M-2).
+        fun sendUdp(bytes: ByteArray): Boolean {
+            if (!running.get() || sock.isClosed) return false
             synchronized(udpSendLock) {
-                runCatching {
+                val sent = runCatching {
                     sock.send(DatagramPacket(bytes, bytes.size, targetAddr, answer.udpPort))
-                }
+                }.isSuccess
+                if (!sent) txSendErrors.incrementAndGet()
+                return sent
             }
         }
 
@@ -155,6 +165,8 @@ class CastStreamingEngine(
                     sock.receive(dp)
                     val fb = CastRtcpCodec.parseFeedbackCompound(dp.data, dp.length, expectedMediaSsrc = videoSsrc)
                     if (!fb.hasCastFeedback && !fb.hasReceiverReport && !fb.requestPli && fb.nacks.isEmpty()) continue
+                    // Any ACK/NACK/RR/PLI counts as receiver liveness for the inactivity watchdog (M-1b).
+                    lastRtcpRxMs = SystemClock.elapsedRealtime()
                     if (fb.hasCastFeedback || fb.hasReceiverReport) {
                         val first = receivedAckOrRr.compareAndSet(false, true)
                         if (first) {
@@ -176,8 +188,7 @@ class CastStreamingEngine(
                     for (nack in fb.nacks) {
                         val resend = ring.packetsForNack(nack)
                         for (pkt in resend) {
-                            sendUdp(pkt)
-                            txRetransmits.incrementAndGet()
+                            if (sendUdp(pkt)) txRetransmits.incrementAndGet()
                         }
                     }
                 } catch (_: java.net.SocketTimeoutException) {
@@ -254,7 +265,7 @@ class CastStreamingEngine(
         aesKey: ByteArray,
         aesIvMask: ByteArray,
         ring: CastRetransmitRing,
-        sendUdp: (ByteArray) -> Unit,
+        sendUdp: (ByteArray) -> Boolean,
         captureHub: ScreenCaptureHub?,
         drawPattern: (Canvas, Int, Int, Long, Paint) -> Unit,
         connId: Int,
@@ -437,9 +448,10 @@ class CastStreamingEngine(
                                     }
 
                                     for (pkt in packets) {
-                                        sendUdp(pkt)
-                                        txPackets.incrementAndGet()
-                                        txOctets.addAndGet(pkt.size.toLong())
+                                        if (sendUdp(pkt)) {
+                                            txPackets.incrementAndGet()
+                                            txOctets.addAndGet(pkt.size.toLong())
+                                        }
                                     }
                                     txFrames.incrementAndGet()
                                     frameId++
@@ -468,13 +480,27 @@ class CastStreamingEngine(
                     }
                 }
 
+                // Inactivity watchdog (M-1b): once at least one frame was transmitted, total RTCP
+                // silence (no ACK/NACK/RR/PLI) for 15s — even after earlier ACKs — means the
+                // receiver is gone; stop the engine instead of streaming into a void.
+                if (firstVideoTxMs > 0L && now - maxOf(lastRtcpRxMs, firstVideoTxMs) >= 15_000L) {
+                    exitReason = "no RTCP for 15s — receiver gone"
+                    SessionTimeline.err(
+                        "CAST_RTP",
+                        "Stopping Cast Streaming: $exitReason (frames=${txFrames.get()} -> ${ir.link.targetHost})",
+                        connId = connId
+                    )
+                    log(ProbeLevel.FAIL, "CAST_RTP", "Stopping Cast Streaming: $exitReason")
+                    break
+                }
+
                 val dt = now - lastStatMs
                 if (dt >= 2_000L) {
                     val deltaB = txOctets.get() - lastOctetsStat
                     val mbps = (deltaB * 8.0) / (dt * 1000.0)
                     SessionTimeline.tx(
                         "CAST_RTP_STAT",
-                        "frames=${txFrames.get()} pkts=${txPackets.get()} retx=${txRetransmits.get()} ack=${lastAckedFrameLow8.get()} rateMbps=${"%.2f".format(Locale.US, mbps)}",
+                        "frames=${txFrames.get()} pkts=${txPackets.get()} retx=${txRetransmits.get()} txErr=${txSendErrors.get()} ack=${lastAckedFrameLow8.get()} rateMbps=${"%.2f".format(Locale.US, mbps)}",
                         connId
                     )
                     lastStatMs = now
