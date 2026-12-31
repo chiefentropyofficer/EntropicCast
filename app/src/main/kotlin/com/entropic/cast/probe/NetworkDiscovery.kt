@@ -26,7 +26,7 @@ data class MdnsServiceRecord(
     val rawLine: String = ""
 )
 
-/** `Host:` header value with correct IPv6 bracketing: `[fe80::1]:7000` vs `192.168.1.5:7000`. */
+/** `Host:` header value with correct IPv6 bracketing: `[fe80::1]:7000` vs `192.0.2.5:7000`. */
 internal fun hostHeader(host: String, port: Int): String =
     if (host.contains(':')) "[$host]:$port" else "$host:$port"
 

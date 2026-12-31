@@ -162,6 +162,8 @@ class WifiTargetManager(private val context: Context) {
         if (cb != null) {
             runCatching { connectivityManager.unregisterNetworkCallback(cb) }
         }
+        // Self-balancing: also drop any process bind so stopping observation never leaves sockets pinned to a dead Wi-Fi.
+        runCatching { connectivityManager.bindProcessToNetwork(null) }
     }
 
     fun findActiveWifiNetwork(): Network? {

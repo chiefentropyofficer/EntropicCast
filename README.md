@@ -58,7 +58,7 @@ Modeled directly after **EntropicLinux**'s 9-slot GPU Conduit Cube (`SiliconVect
 
 Shared across **EntropicLinux**, **EntropicUI**, and **EntropicCast**:
 
-- **Surface palette:** `#111214` (ground), `#191B1E` (plate), `#0A0B0C` (well), `#2A2D32` (rule), `#474C54` (active rule)
+- **Surface palette:** `#111214` (ground), `#191B1E` (plate), `#0A0B0C` (well), `#2A2D32` (rule), `#474C54` (active rule) (hover plates `#22252A`; signal wash `#24E05A2B`)
 - **Accents:** `#E05A2B` (signal), `#7DA678` (proven), `#D4A14A` (caution), `#C94A4A` (stop)
 - **Typography:** `#ECEAE4` (ink), `#9E9C94` (secondary), `#63615A` (muted)
 

@@ -10,14 +10,14 @@
       "sources": []
     },
     {
-      "name": "org.jetbrains.kotlin:kotlin-stdlib:2.0.21@module:app",
+      "name": "org.jetbrains.kotlin:kotlin-stdlib:2.4.20@module:app",
       "kind": "JAR",
       "classes": [
-        "/storage/emulated/0/Android/data/com.tyron.code/files/codeassist/.platform/caches/resolved-deps/org/jetbrains/kotlin/kotlin-stdlib/2.0.21/kotlin-stdlib-2.0.21.jar",
+        "/storage/emulated/0/Android/data/com.tyron.code/files/codeassist/.platform/caches/resolved-deps/org/jetbrains/kotlin/kotlin-stdlib/2.4.20/kotlin-stdlib-2.4.20.jar",
         "/storage/emulated/0/Android/data/com.tyron.code/files/codeassist/.platform/caches/resolved-deps/org/jetbrains/annotations/13.0/annotations-13.0.jar"
       ],
       "sources": [
-        "/storage/emulated/0/Android/data/com.tyron.code/files/codeassist/.platform/caches/resolved-deps/org/jetbrains/kotlin/kotlin-stdlib/2.0.21/kotlin-stdlib-2.0.21-sources.jar",
+        "/storage/emulated/0/Android/data/com.tyron.code/files/codeassist/.platform/caches/resolved-deps/org/jetbrains/kotlin/kotlin-stdlib/2.4.20/kotlin-stdlib-2.4.20-sources.jar",
         "/storage/emulated/0/Android/data/com.tyron.code/files/codeassist/.platform/caches/resolved-deps/org/jetbrains/annotations/13.0/annotations-13.0-sources.jar"
       ]
     }

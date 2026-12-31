@@ -26,7 +26,6 @@ data class AirPlayProbeFacts(
     val serverHeader: String = "",
     val width: Int = 0,
     val height: Int = 0,
-    val refreshRate: Double = 0.0,
     val featuresHex: String = "",
     val requiresFairPlay: Boolean = false,
     val sawAuthWall: Boolean = false,
@@ -52,7 +51,6 @@ object StackProbeEnrichers {
     private val PLIST_FEATURES_RX = Regex("<key>features</key>\\s*<integer>([^<]+)</integer>", RegexOption.IGNORE_CASE)
     private val PLIST_WIDTH_RX = Regex("<key>width</key>\\s*<integer>(\\d+)</integer>", RegexOption.IGNORE_CASE)
     private val PLIST_HEIGHT_RX = Regex("<key>height</key>\\s*<integer>(\\d+)</integer>", RegexOption.IGNORE_CASE)
-    private val PLIST_REFRESH_RX = Regex("<key>refreshRate</key>\\s*<real>([0-9.]+)</real>", RegexOption.IGNORE_CASE)
     private val ROKU_MODEL_RX = Regex("<model-name>([^<]+)</model-name>", RegexOption.IGNORE_CASE)
     private val ROKU_VER_RX = Regex("<software-version>([^<]+)</software-version>", RegexOption.IGNORE_CASE)
 
@@ -71,7 +69,6 @@ object StackProbeEnrichers {
         var featuresHex = mdnsTxt["features"] ?: mdnsTxt["ft"] ?: ""
         var width = 0
         var height = 0
-        var refreshRate = 0.0
         var requiresFairPlay = false
         var sawAuthWall = false
         var hapPairable = false
@@ -169,7 +166,6 @@ object StackProbeEnrichers {
             }
             PLIST_WIDTH_RX.find(streamXml)?.groupValues?.get(1)?.toIntOrNull()?.let { width = it }
             PLIST_HEIGHT_RX.find(streamXml)?.groupValues?.get(1)?.toIntOrNull()?.let { height = it }
-            PLIST_REFRESH_RX.find(streamXml)?.groupValues?.get(1)?.toDoubleOrNull()?.let { refreshRate = it }
             // Wire truth beats spoofed mDNS TXT (many classic dongles advertise pk= + et=0,3,5 while serving clear /stream.xml)
             if (streamXmlOk && !sawAuthWall) {
                 requiresFairPlay = false
@@ -189,7 +185,6 @@ object StackProbeEnrichers {
             serverHeader = serverHeader,
             width = width,
             height = height,
-            refreshRate = refreshRate,
             featuresHex = featuresHex,
             requiresFairPlay = requiresFairPlay,
             sawAuthWall = sawAuthWall,

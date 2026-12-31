@@ -82,7 +82,7 @@ class CastProbeEngine(
 
                     val ssdp = NetworkDiscovery.discoverSsdp(
                         wifiManager = wifiManager,
-                        timeoutMs = 2400,
+                        timeoutMs = 2800,
                         onLog = onLog,
                         unicastTargetHost = host,
                         wifiNetwork = wifiNet

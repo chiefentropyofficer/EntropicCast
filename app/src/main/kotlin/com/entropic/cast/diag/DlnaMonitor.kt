@@ -32,6 +32,8 @@ class DlnaMonitor(
     @Volatile private var subscriptionHost: String? = null
     @Volatile private var subscriptionPort: Int = 0
     @Volatile private var subscriptionPath: String = "/AVTransport/event"
+    @Volatile private var subscriptionTimeoutSec: Int = 300
+    @Volatile private var lastSubscribeMs: Long = 0L
     @Volatile private var queriedHost: String? = null
 
     fun postSoapLogged(
@@ -128,6 +130,9 @@ class DlnaMonitor(
                 val sleepMs = pollIntervalMs.coerceIn(500L, 5000L)
 
                 while (monitoring.get() && sessionGen.get() == myGen) {
+                    if (enableGenaSubscribe) {
+                        renewGenaSubscriptionIfNeeded(targetHost, ctrlPort, localIp, connId, myGen, eventSubUrlOverride)
+                    }
                     for (action in actions) {
                         if (!monitoring.get() || sessionGen.get() != myGen) break
                         val reply = postSoapQuietly(
@@ -170,6 +175,8 @@ class DlnaMonitor(
             subscriptionHost = null
             subscriptionPort = 0
             subscriptionPath = "/AVTransport/event"
+            subscriptionTimeoutSec = 300
+            lastSubscribeMs = 0L
         }
         runCatching { ss?.close() }
         if (!sid.isNullOrBlank() && !host.isNullOrBlank() && port > 0 && !executor.isShutdown) {
@@ -225,6 +232,8 @@ class DlnaMonitor(
                 runCatching { ss.close() }
                 return
             }
+            // Close any previous callback listener so a re-subscribe never leaks its port + accept loop
+            notifyServer?.let { previous -> runCatching { previous.close() } }
             notifyServer = ss
         }
         val callbackPort = ss.localPort
@@ -258,6 +267,7 @@ class DlnaMonitor(
                         val input = BufferedInputStream(sock.getInputStream(), 2048)
                         val resp = StringBuilder()
                         var sid: String? = null
+                        var grantedSec = 300
                         var is2xx = false
                         var firstLine = true
                         while (true) {
@@ -271,6 +281,9 @@ class DlnaMonitor(
                             if (line.startsWith("SID:", ignoreCase = true)) {
                                 sid = line.substringAfter(':').trim()
                             }
+                            if (line.startsWith("TIMEOUT:", ignoreCase = true)) {
+                                parseTimeoutSec(line)?.let { grantedSec = it }
+                            }
                         }
                         synchronized(lifecycleLock) {
                             if (is2xx && sid != null && sessionGen.get() == myGen) {
@@ -278,6 +291,8 @@ class DlnaMonitor(
                                 subscriptionHost = subHost
                                 subscriptionPort = subPort
                                 subscriptionPath = subPath
+                                subscriptionTimeoutSec = grantedSec
+                                lastSubscribeMs = System.currentTimeMillis()
                             }
                         }
                         SessionTimeline.rx("UPNP_SUB", "resp=[$resp] sid=${sid ?: "none"}", connId)
@@ -285,6 +300,97 @@ class DlnaMonitor(
                 }.onFailure { t ->
                     SessionTimeline.err("UPNP_SUB", "SUBSCRIBE failed", t, connId)
                 }
+            }
+        }
+    }
+
+    /**
+     * GENA renewal: when 80% of the granted subscription timeout has elapsed, re-SUBSCRIBE with
+     * the SID only (no NT/CALLBACK, per UPnP GENA renewal form) so event NOTIFYs never silently
+     * stop at expiry while the poll loop keeps running. HTTP 412 (incompatible SID) drops the
+     * stale SID and re-runs the fresh-subscribe path.
+     */
+    private fun renewGenaSubscriptionIfNeeded(
+        targetHost: String,
+        targetPort: Int,
+        localIp: String,
+        connId: Int,
+        myGen: Long,
+        eventSubUrlOverride: String?
+    ) {
+        val sid: String?
+        val subHost: String?
+        val subPort: Int
+        val subPath: String
+        val grantedSec: Int
+        val lastMs: Long
+        synchronized(lifecycleLock) {
+            sid = subscriptionSid
+            subHost = subscriptionHost
+            subPort = subscriptionPort
+            subPath = subscriptionPath
+            grantedSec = subscriptionTimeoutSec
+            lastMs = lastSubscribeMs
+        }
+        if (sid.isNullOrBlank() || subHost.isNullOrBlank() || subPort <= 0 || lastMs <= 0L) return
+        // Renew at 80% of the granted window (grantedSec * 800L == 0.8 * grantedSec * 1000)
+        if (System.currentTimeMillis() < lastMs + grantedSec * 800L) return
+
+        SessionTimeline.tx("UPNP_RENEW", "SUBSCRIBE $subPath SID=$sid TIMEOUT=Second-300 (renewal)", connId)
+        var status = -1
+        var granted = 0
+        runCatching {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(subHost, subPort), 2500)
+                sock.soTimeout = 3000
+                val req = "SUBSCRIBE $subPath HTTP/1.1\r\n" +
+                    "HOST: $subHost:$subPort\r\n" +
+                    "SID: $sid\r\n" +
+                    "TIMEOUT: Second-300\r\n\r\n"
+                sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+                sock.getOutputStream().flush()
+                val input = BufferedInputStream(sock.getInputStream(), 2048)
+                var firstLine = true
+                while (true) {
+                    val line = readAsciiLine(input) ?: break
+                    if (line.isEmpty()) break
+                    if (firstLine) {
+                        firstLine = false
+                        status = Regex("^HTTP/\\d\\.\\d\\s+(\\d{3})").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+                    }
+                    if (line.startsWith("TIMEOUT:", ignoreCase = true)) {
+                        parseTimeoutSec(line)?.let { granted = it }
+                    }
+                }
+            }
+        }.onFailure { t ->
+            SessionTimeline.err("UPNP_RENEW", "renewal SUBSCRIBE failed", t, connId)
+        }
+        when {
+            status in 200..299 -> {
+                synchronized(lifecycleLock) {
+                    if (subscriptionSid == sid) {
+                        lastSubscribeMs = System.currentTimeMillis()
+                        if (granted > 0) subscriptionTimeoutSec = granted
+                    }
+                }
+                SessionTimeline.rx("UPNP_RENEW", "renewed sid=$sid status=$status granted=${if (granted > 0) "${granted}s" else "unchanged"}", connId)
+            }
+            status == 412 -> {
+                log(ProbeLevel.WARN, "GENA", "Renewal got 412 (incompatible SID); dropping SID and re-subscribing fresh")
+                synchronized(lifecycleLock) {
+                    if (subscriptionSid == sid) {
+                        subscriptionSid = null
+                        lastSubscribeMs = 0L
+                    }
+                }
+                if (monitoring.get() && sessionGen.get() == myGen) {
+                    startEventSubscription(targetHost, targetPort, localIp, connId, myGen, eventSubUrlOverride)
+                }
+            }
+            else -> {
+                val detail = if (status < 0) "no HTTP response" else "HTTP $status"
+                log(ProbeLevel.WARN, "GENA", "Subscription renewal failed ($detail); keeping SID, retrying next poll")
             }
         }
     }
@@ -355,13 +461,15 @@ class DlnaMonitor(
 
     private fun readAsciiLine(input: InputStream): String? {
         val buf = ByteArrayOutputStream(128)
-        while (true) {
+        while (buf.size() < MAX_HEADER_LINE_BYTES) {
             val b = input.read()
             if (b < 0) return if (buf.size() == 0) null else buf.toString("ISO-8859-1")
             if (b == 0x0A) break
             if (b != 0x0D) buf.write(b)
         }
-        return buf.toString("ISO-8859-1")
+        // Endless line with no LF (hostile/broken peer): return null so callers abort the parse
+        // (soTimeout alone cannot catch this since data keeps arriving).
+        return if (buf.size() >= MAX_HEADER_LINE_BYTES) null else buf.toString("ISO-8859-1")
     }
 
     private fun postSoapQuietly(urlStr: String, soapAction: String, xmlBody: String, label: String, connId: Int): SoapReply {
@@ -418,11 +526,19 @@ class DlnaMonitor(
 
     companion object {
         private const val MAX_SOAP_BODY_CHARS = 32_000
+        private const val MAX_HEADER_LINE_BYTES = 8192
 
         fun soapEnvelope(serviceNs: String, action: String, innerXml: String): String =
             """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:$action xmlns:u="$serviceNs">$innerXml</u:$action></s:Body></s:Envelope>"""
 
         private fun extractTag(xml: String, tag: String): String? =
             Regex("<(?:\\w+:)?$tag[^>]*>([^<]*)</(?:\\w+:)?$tag>").find(xml)?.groupValues?.get(1)
+
+        /** Parses a GENA `TIMEOUT: Second-300` response header into seconds. */
+        private fun parseTimeoutSec(headerLine: String): Int? {
+            val value = headerLine.substringAfter(':').trim()
+            if (!value.startsWith("Second-", ignoreCase = true)) return null
+            return value.substringAfter('-').trim().toIntOrNull()?.takeIf { it > 0 }
+        }
     }
 }
