@@ -26,6 +26,10 @@ data class MdnsServiceRecord(
     val rawLine: String = ""
 )
 
+/** `Host:` header value with correct IPv6 bracketing: `[fe80::1]:7000` vs `192.168.1.5:7000`. */
+internal fun hostHeader(host: String, port: Int): String =
+    if (host.contains(':')) "[$host]:$port" else "$host:$port"
+
 /**
  * Multi-protocol local discovery for casting receivers:
  *  - SSDP M-SEARCH (multicast 239.255.255.250:1900 + optional unicast targets:1900)
@@ -84,7 +88,15 @@ object NetworkDiscovery {
             }
 
             DatagramSocket().use { sock ->
-                runCatching { wifiNetwork?.bindSocket(sock) }
+                // A null wifiNetwork is a normal pre-callback skip; a failed bind of a non-null
+                // network means we silently fell back to the (possibly VPN) default route — say so.
+                if (wifiNetwork != null) {
+                    try {
+                        wifiNetwork.bindSocket(sock)
+                    } catch (t: Throwable) {
+                        onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "SSDP", "Wi-Fi network bindSocket failed (${t.message}); SSDP proceeds on default route"))
+                    }
+                }
                 sock.soTimeout = 500
                 runCatching { sock.send(DatagramPacket(msg, msg.size, group, 1900)) }
                 runCatching { sock.send(DatagramPacket(msg, msg.size, group, 1900)) }
@@ -111,11 +123,23 @@ object NetworkDiscovery {
                     try {
                         sock.receive(pkt)
                         val raw = String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8)
+                        // Start-line gate before header parsing: only HTTP/1.x 200 replies to our
+                        // M-SEARCH and unsolicited NOTIFY alive announcements are discovery replies;
+                        // M-SEARCH echoes and other datagrams are not.
+                        val firstLine = raw.lineSequence().firstOrNull().orEmpty()
+                        val isMsearchReply = firstLine.startsWith("HTTP/1.", ignoreCase = true) && firstLine.contains(" 200 ")
+                        val isNotifyAlive = firstLine.startsWith("NOTIFY", ignoreCase = true)
+                        if (!isMsearchReply && !isNotifyAlive) continue
                         val headers = parseHeaders(raw)
                         val loc = headers["location"].orEmpty()
                         val st = headers["st"].orEmpty()
                         val srv = headers["server"].orEmpty()
                         val usn = headers["usn"].orEmpty()
+                        if (loc.isBlank() && st.isBlank() && srv.isBlank() && usn.isBlank() &&
+                            headers["nt"].isNullOrBlank()
+                        ) {
+                            continue // carries no ST/NT/USN/LOCATION/server signal — not a usable reply
+                        }
                         val src = pkt.address?.hostAddress.orEmpty()
                         val key = "$loc|$st|$src"
                         if (found.putIfAbsent(key, SsdpDevice(loc, srv, st, usn, src)) == null) {
@@ -215,7 +239,15 @@ object NetworkDiscovery {
                 val ms = MulticastSocket(null)
                 try {
                     ms.reuseAddress = true
-                    runCatching { wifiNetwork?.bindSocket(ms) }
+                    // A null wifiNetwork is a normal pre-callback skip; a failed bind of a non-null
+                    // network means we silently fell back to the (possibly VPN) default route — say so.
+                    if (wifiNetwork != null) {
+                        try {
+                            wifiNetwork.bindSocket(ms)
+                        } catch (t: Throwable) {
+                            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "mDNS", "Wi-Fi network bindSocket failed for multicast :5353 (${t.message}); using default route"))
+                        }
+                    }
                     ms.bind(InetSocketAddress(5353))
                     val grpSockAddr = InetSocketAddress(mdnsGroup, 5353)
                     if (wifiIf != null) {
@@ -241,7 +273,15 @@ object NetworkDiscovery {
             val uni = runCatching {
                 DatagramSocket(null).apply {
                     reuseAddress = true
-                    runCatching { wifiNetwork?.bindSocket(this) }
+                    // Null wifiNetwork is a normal pre-callback skip; a failed bind of a non-null
+                    // network means we silently fell back to the (possibly VPN) default route — say so.
+                    if (wifiNetwork != null) {
+                        try {
+                            wifiNetwork.bindSocket(this)
+                        } catch (t: Throwable) {
+                            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "mDNS", "Wi-Fi network bindSocket failed for QU socket (${t.message}); using default route"))
+                        }
+                    }
                     bind(InetSocketAddress(0))
                     soTimeout = 350
                 }
@@ -371,27 +411,34 @@ object NetworkDiscovery {
 
         val totalRrs = anCount + nsCount + arCount
         var resolvedIpv4 = srcIp
+        val aRecordIps = LinkedHashMap<String, String>() // A owner name (lowercased) -> IPv4
         val srvPorts = LinkedHashMap<String, Int>()
+        val srvTargets = LinkedHashMap<String, String>() // full service instance name -> SRV target host name
         val txtMaps = LinkedHashMap<String, MutableMap<String, String>>()
         val instanceTypes = LinkedHashMap<String, String>()
 
-        repeat(totalRrs) {
-            if (pos >= end) return@repeat
-            val namePair = readDnsName(data, offset, end, pos) ?: return@repeat
+        // A parse failure must terminate the record loop (break), not just the current iteration.
+        var parsedRrs = 0
+        while (parsedRrs < totalRrs) {
+            if (pos >= end) break
+            val namePair = readDnsName(data, offset, end, pos) ?: break
             val rrName = namePair.first
             pos = namePair.second
-            if (pos + 10 > end) return@repeat
+            if (pos + 10 > end) break
             val rrType = u16(data, pos)
             val rdLen = u16(data, pos + 8)
             val rdataStart = pos + 10
             val rdataEnd = rdataStart + rdLen
-            if (rdataEnd > end) return@repeat
+            if (rdataEnd > end) break
 
             when (rrType) {
-                1 -> { // A record
+                1 -> { // A record: remember which owner name this address belongs to
                     if (rdLen == 4) {
                         val ip = "${data[rdataStart].toInt() and 0xFF}.${data[rdataStart + 1].toInt() and 0xFF}.${data[rdataStart + 2].toInt() and 0xFF}.${data[rdataStart + 3].toInt() and 0xFF}"
-                        if (!ip.startsWith("127.")) resolvedIpv4 = ip
+                        if (!ip.startsWith("127.")) {
+                            resolvedIpv4 = ip
+                            if (rrName.isNotBlank()) aRecordIps[rrName.lowercase(Locale.ROOT)] = ip
+                        }
                     }
                 }
                 12 -> { // PTR
@@ -402,13 +449,15 @@ object NetworkDiscovery {
                         instanceTypes[target] = svcType
                     }
                 }
-                33 -> { // SRV
+                33 -> { // SRV: capture the target host so each service can find its own A record
                     if (rdLen >= 6) {
                         val port = u16(data, rdataStart + 4)
+                        val target = readDnsName(data, offset, end, rdataStart + 6)?.first.orEmpty()
                         val svcType = detectServiceTypeInText(rrName.lowercase(Locale.ROOT))
                         if (svcType != null) {
                             instanceTypes.putIfAbsent(rrName, svcType)
                             srvPorts[rrName] = port
+                            if (target.isNotBlank()) srvTargets[rrName] = target
                         }
                     }
                 }
@@ -435,6 +484,7 @@ object NetworkDiscovery {
                 }
             }
             pos = rdataEnd
+            parsedRrs++
         }
 
         if (instanceTypes.isEmpty()) return emptyList()
@@ -443,9 +493,14 @@ object NetworkDiscovery {
             val inst = fullName.substringBefore(".$svcType").ifBlank { fullName }
             val port = srvPorts[fullName] ?: 0
             val txt = txtMaps[fullName]?.toMap().orEmpty()
-            val line = formatRecordLine(resolvedIpv4, svcType, inst, port, txt)
+            // Correlate each service with the A record owned by its SRV target so a multi-A-record
+            // packet no longer attributes every service to the last address seen; fall back to the
+            // packet-level A record (or the packet source IP) when no owner-matched A record exists.
+            val ownerIp = srvTargets[fullName]?.let { aRecordIps[it.lowercase(Locale.ROOT)] }.orEmpty()
+            val hostIp = ownerIp.ifBlank { resolvedIpv4 }
+            val line = formatRecordLine(hostIp, svcType, inst, port, txt)
             out += MdnsServiceRecord(
-                hostIp = resolvedIpv4,
+                hostIp = hostIp,
                 serviceType = svcType,
                 instanceName = inst,
                 port = port,

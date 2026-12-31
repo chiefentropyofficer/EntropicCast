@@ -5,6 +5,7 @@ import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -89,7 +90,7 @@ object StackProbeEnrichers {
 
         val serverInfo = fetchRawSingleShot(
             host, port,
-            "GET /server-info HTTP/1.1\r\nHost: $host:$port\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n"
+            "GET /server-info HTTP/1.1\r\nHost: ${hostHeader(host, port)}\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n"
         )
         if (serverInfo.isNotBlank()) {
             HEADER_SERVER_RX.find(serverInfo)?.groupValues?.get(1)?.trim()?.let { serverHeader = it }
@@ -157,7 +158,7 @@ object StackProbeEnrichers {
 
         val streamXml = fetchRawSingleShot(
             host, port,
-            "GET /stream.xml HTTP/1.1\r\nHost: $host:$port\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n"
+            "GET /stream.xml HTTP/1.1\r\nHost: ${hostHeader(host, port)}\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n"
         )
         if (streamXml.isNotBlank()) {
             val firstLine = streamXml.lineSequence().firstOrNull().orEmpty()
@@ -216,7 +217,7 @@ object StackProbeEnrichers {
             c.outputStream.use { it.write(soap.toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
             val stream = if (code in 200..299) c.inputStream else c.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(24_000) }.orEmpty()
+            val body = stream?.let { readBoundedUtf8(it, 24_000) }.orEmpty()
             if (code !in 200..299) {
                 onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "UPNP_PROTO", "GetProtocolInfo $controlUrl -> HTTP $code"))
                 return UpnpProtocolInfoResult()
@@ -254,7 +255,7 @@ object StackProbeEnrichers {
             }
             conn = c
             if (c.responseCode !in 200..299) return TizenInfo()
-            val body = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().take(8192) }
+            val body = readBoundedUtf8(c.inputStream, 8192)
             val root = JSONObject(body)
             val dev = root.optJSONObject("device") ?: root
             val info = TizenInfo(
@@ -292,7 +293,7 @@ object StackProbeEnrichers {
             }
             conn = c
             if (c.responseCode !in 200..299) return ""
-            val body = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().take(8192) }
+            val body = readBoundedUtf8(c.inputStream, 8192)
             val model = ROKU_MODEL_RX.find(body)?.groupValues?.get(1)?.trim().orEmpty()
             val ver = ROKU_VER_RX.find(body)?.groupValues?.get(1)?.trim().orEmpty()
             val label = listOf(model, ver).filter { it.isNotBlank() }.joinToString(" ")
@@ -319,18 +320,19 @@ object StackProbeEnrichers {
                 override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             })
             val ctx = SSLContext.getInstance("TLS").apply { init(null, trustAll, SecureRandom()) }
-            val raw = Socket()
-            raw.connect(InetSocketAddress(host, 6467), 1200)
-            raw.soTimeout = 1500
-            val ssl = ctx.socketFactory.createSocket(raw, host, 6467, true) as SSLSocket
-            ssl.use { s ->
-                s.startHandshake()
-                val cert = s.session.peerCertificates.firstOrNull() as? X509Certificate
-                val dn = cert?.subjectX500Principal?.name.orEmpty()
-                if (dn.isNotBlank()) {
-                    onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "ATV_CERT", "6467 TLS subject=$dn"))
+            Socket().use { raw ->
+                raw.connect(InetSocketAddress(host, 6467), 1200)
+                raw.soTimeout = 1500
+                val ssl = ctx.socketFactory.createSocket(raw, host, 6467, true) as SSLSocket
+                ssl.use { s ->
+                    s.startHandshake()
+                    val cert = s.session.peerCertificates.firstOrNull() as? X509Certificate
+                    val dn = cert?.subjectX500Principal?.name.orEmpty()
+                    if (dn.isNotBlank()) {
+                        onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "ATV_CERT", "6467 TLS subject=$dn"))
+                    }
+                    dn
                 }
-                dn
             }
         }.getOrDefault("")
     }
@@ -346,7 +348,7 @@ object StackProbeEnrichers {
             }
             conn = c
             if (c.responseCode !in 200..299) return ""
-            val body = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().take(8192) }
+            val body = readBoundedUtf8(c.inputStream, 8192)
             val root = JSONObject(body)
             val name = root.optString("name", "").trim()
             val buildVer = root.optString("cast_build_revision", "").trim()
@@ -398,6 +400,19 @@ object StackProbeEnrichers {
             else -> "Unknown stack (ports=${snap.openPorts.take(6).joinToString(",")})"
         }
     }
+
+    /** Bounded body read: stops after [maxChars] so a hostile receiver can't OOM the probe with an endless body. */
+    private fun readBoundedUtf8(stream: InputStream, maxChars: Int): String =
+        stream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val buf = CharArray(1024)
+            val sb = StringBuilder(minOf(maxChars, 1024))
+            while (sb.length < maxChars) {
+                val n = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                if (n <= 0) break
+                sb.append(buf, 0, n)
+            }
+            sb.toString()
+        }
 
     private fun fetchRawSingleShot(host: String, port: Int, request: String): String = runCatching {
         Socket().use { sock ->

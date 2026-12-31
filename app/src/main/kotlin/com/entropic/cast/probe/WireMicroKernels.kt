@@ -6,6 +6,7 @@ import com.entropic.cast.stream.CastV2Protocol
 import com.entropic.cast.stream.HisenseVidaaLauncher
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.SecureRandom
@@ -108,8 +109,12 @@ object WireMicroKernels {
         val rc = bytes[3].toInt() and 0xFF
         return when (rc) {
             0 -> if (isTls) VidaaMqttState.OPEN_TLS else VidaaMqttState.OPEN_PLAIN
-            4, 5 -> VidaaMqttState.AUTH_REJECTED // bad user/pass or not authorized
-            else -> VidaaMqttState.AUTH_REJECTED
+            // 4 = bad user/pass, 5 = not authorized: genuine credential rejection
+            4, 5 -> VidaaMqttState.AUTH_REJECTED
+            // 1 = unacceptable protocol version, 2 = client identifier rejected, 3 = server unavailable:
+            // the broker answered but refused our CONNECT for non-credential reasons — NOT an auth wall,
+            // so report UNREACHABLE (the exact rc is surfaced in the probe log by connackRcDetail)
+            else -> VidaaMqttState.UNREACHABLE
         }
     }
 
@@ -126,18 +131,18 @@ object WireMicroKernels {
     }
 
     /**
-     * Pure-JVM classifier deciding whether a TLS failure on VIDAA `:36669` represents an
-     * unmistakable mutual-TLS client-cert wall vs a pre-2022 plain-TCP broker that reset a TLS ClientHello.
+     * Pure-JVM classifier deciding whether a TLS failure on VIDAA `:36669` carries a TLS alert that
+     * unambiguously indicates a mutual-TLS client-cert wall: only `certificate_required` (server demands
+     * a client cert) and `bad_certificate` (server rejected the presented cert) qualify (case-insensitive).
+     *
+     * Everything else — `handshake_failure`, generic `tlsv1 alert`/`sslv3 alert` cipher or TLS-version
+     * rejections, plain resets/closes — returns false, because those are equally consistent with a
+     * pre-2022 plain-TCP broker rejecting a TLS ClientHello; plain TCP (Step 2) must always be probed
+     * before any mTLS verdict is reported.
      */
     fun isExplicitMtlsCertAlert(tlsErrorMessage: String): Boolean {
         val msg = tlsErrorMessage.lowercase(Locale.ROOT)
-        return "certificate_required" in msg ||
-            "bad_certificate" in msg ||
-            "handshake_failure" in msg ||
-            "ssl_error_certificate" in msg ||
-            ("certificate" in msg && "alert" in msg) ||
-            "tlsv1 alert" in msg ||
-            "sslv3 alert" in msg
+        return "certificate_required" in msg || "bad_certificate" in msg
     }
 
     /**
@@ -167,6 +172,7 @@ object WireMicroKernels {
         val connectPkt = HisenseVidaaLauncher.buildMqttConnectPacket("entropic-w1-probe")
         val discPkt = HisenseVidaaLauncher.buildMqttDisconnectPacket()
         var sawTlsError = false
+        var sawExplicitMtlsAlert = false
 
         // 1. Try TLS first (standard VIDAA U3/U4+)
         var tcpConnected = false
@@ -174,53 +180,64 @@ object WireMicroKernels {
             val ctx = SSLContext.getInstance("TLS").apply {
                 init(null, arrayOf<TrustManager>(TrustAllProbeManager), SecureRandom())
             }
-            val raw = Socket()
-            raw.connect(InetSocketAddress(host, port), 1400)
-            tcpConnected = true
-            raw.soTimeout = 1500
-            val tls = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
-            tls.use { s ->
-                s.startHandshake()
-                val out = s.outputStream
-                out.write(connectPkt)
-                out.flush()
-                val buf = ByteArray(16)
-                val n = s.inputStream.read(buf)
-                runCatching { out.write(discPkt); out.flush() }
-                if (n >= 4) {
-                    val state = parseMqttConnack(buf.copyOf(n), isTls = true)
-                    onLog(ProbeLogEntry(System.currentTimeMillis(), if (state.isLaunchableWithoutCert) ProbeLevel.OK else ProbeLevel.WARN, "W1_VIDAA", "MQTT TLS :$port -> ${state.wireName}"))
-                    return state
+            Socket().use { raw ->
+                raw.connect(InetSocketAddress(host, port), 1400)
+                tcpConnected = true
+                raw.soTimeout = 1500
+                val tls = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
+                tls.use { s ->
+                    s.startHandshake()
+                    val out = s.outputStream
+                    out.write(connectPkt)
+                    out.flush()
+                    // A CONNACK is exactly 4 bytes; a short/fragmented read must not be mistaken for a broker state
+                    val connack = readExact(s.inputStream, 4)
+                    runCatching { out.write(discPkt); out.flush() }
+                    if (connack != null && (connack[1].toInt() and 0xFF) == 0x02) {
+                        val state = parseMqttConnack(connack, isTls = true)
+                        onLog(ProbeLogEntry(System.currentTimeMillis(), if (state.isLaunchableWithoutCert) ProbeLevel.OK else ProbeLevel.WARN, "W1_VIDAA", "MQTT TLS :$port -> ${state.wireName}${connackRcDetail(connack)}"))
+                        return state
+                    }
+                    sawTlsError = true
                 }
-                sawTlsError = true
             }
         } catch (he: SSLHandshakeException) {
             sawTlsError = tcpConnected
             if (isExplicitMtlsCertAlert(he.message.orEmpty())) {
-                onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "W1_VIDAA", "MQTT :$port requires VIDAA U4+ mutual-TLS client certificate (${he.message})"))
-                return VidaaMqttState.MTLS_CERT_REQUIRED
+                sawExplicitMtlsAlert = true
+                onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "W1_VIDAA", "MQTT :$port TLS handshake returned an explicit client-certificate alert (${he.message})"))
             }
-            // Connection closed/reset may be a pre-2022 plain-TCP MQTT broker rejecting TLS ClientHello -> always test Step 2!
+            // A TLS close/reset/alert alone proves nothing (pre-2022 plain-TCP brokers reset TLS ClientHellos,
+            // and cipher/TLS-version rejections are not client-cert walls) -> always test Step 2!
         } catch (_: Throwable) {
             if (tcpConnected) sawTlsError = true
         }
 
-        // 2. Always try plain TCP MQTT (pre-2022 VIDAA firmware) before concluding mTLS
+        // 2. Always try plain TCP MQTT (pre-2022 VIDAA firmware) before concluding mTLS — plain TCP always wins
         val plainState = try {
             Socket().use { s ->
                 s.connect(InetSocketAddress(host, port), 1200)
                 s.soTimeout = 1200
                 s.getOutputStream().write(connectPkt)
                 s.getOutputStream().flush()
-                val buf = ByteArray(16)
-                val n = s.getInputStream().read(buf)
+                val connack = readExact(s.getInputStream(), 4)
                 runCatching { s.getOutputStream().write(discPkt); s.getOutputStream().flush() }
-                if (n >= 4) parseMqttConnack(buf.copyOf(n), isTls = false) else VidaaMqttState.UNREACHABLE
+                if (connack != null && (connack[1].toInt() and 0xFF) == 0x02) {
+                    val state = parseMqttConnack(connack, isTls = false)
+                    val rcDetail = connackRcDetail(connack)
+                    if (rcDetail.isNotEmpty()) {
+                        // rc 1-3 (bad version / client ID / unavailable): keep the exact code visible
+                        onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "W1_VIDAA", "MQTT plain :$port -> ${state.wireName}$rcDetail"))
+                    }
+                    state
+                } else {
+                    VidaaMqttState.UNREACHABLE
+                }
             }
         } catch (_: Throwable) {
             VidaaMqttState.UNREACHABLE
         }
-        val resolved = resolveVidaaFallbackState(sawTlsError, sawExplicitMtlsAlert = false, plainTcpState = plainState)
+        val resolved = resolveVidaaFallbackState(sawTlsError, sawExplicitMtlsAlert, plainState)
         onLog(
             ProbeLogEntry(
                 System.currentTimeMillis(),
@@ -251,75 +268,79 @@ object WireMicroKernels {
             val ctx = SSLContext.getInstance("TLS").apply {
                 init(null, arrayOf<TrustManager>(TrustAllProbeManager), SecureRandom())
             }
-            val raw = Socket()
-            raw.connect(InetSocketAddress(host, port), 1800)
-            raw.soTimeout = 2000
-            val tls = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
-            tls.use { s ->
-                s.startHandshake()
-                val out = BufferedOutputStream(s.outputStream, 2048)
-                val inp = BufferedInputStream(s.inputStream, 4096)
-                val src = "sender-w1-probe"
-                CastV2Protocol.writeFramed(
-                    out,
-                    CastV2Protocol.CastMessage(
-                        sourceId = src,
-                        destinationId = CastV2Protocol.RECEIVER_DEFAULT_ID,
-                        namespace = CastV2Protocol.NS_CONNECTION,
-                        payloadUtf8 = CastV2Protocol.connectJson()
-                    )
-                )
-                CastV2Protocol.writeFramed(
-                    out,
-                    CastV2Protocol.CastMessage(
-                        sourceId = src,
-                        destinationId = CastV2Protocol.RECEIVER_DEFAULT_ID,
-                        namespace = CastV2Protocol.NS_RECEIVER,
-                        payloadUtf8 = CastV2Protocol.getAppAvailabilityJson(1, appIds)
-                    )
-                )
-                val deadline = System.currentTimeMillis() + 2200L
-                var parsed = emptyMap<String, Boolean>()
-                while (System.currentTimeMillis() < deadline) {
-                    val msg = runCatching { CastV2Protocol.readFramed(inp) }.getOrNull() ?: break
-                    val payload = msg.payloadUtf8.orEmpty()
-                    if (msg.namespace == CastV2Protocol.NS_HEARTBEAT && payload.contains("\"PING\"")) {
-                        CastV2Protocol.writeFramed(
-                            out,
-                            CastV2Protocol.CastMessage(
-                                sourceId = src,
-                                destinationId = msg.sourceId.ifBlank { CastV2Protocol.RECEIVER_DEFAULT_ID },
-                                namespace = CastV2Protocol.NS_HEARTBEAT,
-                                payloadUtf8 = CastV2Protocol.pongJson()
-                            )
-                        )
-                        continue
-                    }
-                    if (payload.contains("GET_APP_AVAILABILITY", ignoreCase = true) ||
-                        payload.contains("availability", ignoreCase = true)
-                    ) {
-                        parsed = parseCastAppAvailabilityJson(payload)
-                        break
-                    }
-                }
-                runCatching {
+            Socket().use { raw ->
+                raw.connect(InetSocketAddress(host, port), 1800)
+                raw.soTimeout = 2000
+                val tls = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
+                tls.use { s ->
+                    s.startHandshake()
+                    val out = BufferedOutputStream(s.outputStream, 2048)
+                    val inp = BufferedInputStream(s.inputStream, 4096)
+                    val src = "sender-w1-probe"
                     CastV2Protocol.writeFramed(
                         out,
                         CastV2Protocol.CastMessage(
                             sourceId = src,
                             destinationId = CastV2Protocol.RECEIVER_DEFAULT_ID,
                             namespace = CastV2Protocol.NS_CONNECTION,
-                            payloadUtf8 = CastV2Protocol.closeJson()
+                            payloadUtf8 = CastV2Protocol.connectJson()
                         )
                     )
+                    CastV2Protocol.writeFramed(
+                        out,
+                        CastV2Protocol.CastMessage(
+                            sourceId = src,
+                            destinationId = CastV2Protocol.RECEIVER_DEFAULT_ID,
+                            namespace = CastV2Protocol.NS_RECEIVER,
+                            payloadUtf8 = CastV2Protocol.getAppAvailabilityJson(1, appIds)
+                        )
+                    )
+                    // Overall read deadline (below) plus the socket read timeout keep a chatty
+                    // receiver from hanging the probe past ~2.2s.
+                    val deadline = System.currentTimeMillis() + 2200L
+                    var parsed = emptyMap<String, Boolean>()
+                    while (System.currentTimeMillis() < deadline) {
+                        val msg = runCatching { CastV2Protocol.readFramed(inp) }.getOrNull() ?: break
+                        val payload = msg.payloadUtf8.orEmpty()
+                        if (msg.namespace == CastV2Protocol.NS_HEARTBEAT && payload.contains("\"PING\"")) {
+                            CastV2Protocol.writeFramed(
+                                out,
+                                CastV2Protocol.CastMessage(
+                                    sourceId = src,
+                                    destinationId = msg.sourceId.ifBlank { CastV2Protocol.RECEIVER_DEFAULT_ID },
+                                    namespace = CastV2Protocol.NS_HEARTBEAT,
+                                    payloadUtf8 = CastV2Protocol.pongJson()
+                                )
+                            )
+                            continue
+                        }
+                        // Parse first: only a payload carrying real APP_AVAILABLE/APP_UNAVAILABLE entries
+                        // ends the probe — a message merely mentioning "availability" must not.
+                        val availability = parseCastAppAvailabilityJson(payload)
+                        if (availability.isNotEmpty()) {
+                            parsed = availability
+                            break
+                        }
+                    }
+                    runCatching {
+                        CastV2Protocol.writeFramed(
+                            out,
+                            CastV2Protocol.CastMessage(
+                                sourceId = src,
+                                destinationId = CastV2Protocol.RECEIVER_DEFAULT_ID,
+                                namespace = CastV2Protocol.NS_CONNECTION,
+                                payloadUtf8 = CastV2Protocol.closeJson()
+                            )
+                        )
+                    }
+                    if (parsed.isNotEmpty()) {
+                        val summary = parsed.entries.joinToString(" ") { "${it.key}=${if (it.value) "OK" else "NO"}" }
+                        onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "W1_CAST", "App availability: $summary"))
+                    } else {
+                        onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "W1_CAST", "TLS :$port open (no explicit GET_APP_AVAILABILITY reply)"))
+                    }
+                    parsed
                 }
-                if (parsed.isNotEmpty()) {
-                    val summary = parsed.entries.joinToString(" ") { "${it.key}=${if (it.value) "OK" else "NO"}" }
-                    onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "W1_CAST", "App availability: $summary"))
-                } else {
-                    onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "W1_CAST", "TLS :$port open (no explicit GET_APP_AVAILABILITY reply)"))
-                }
-                parsed
             }
         } catch (t: Throwable) {
             onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "W1_CAST", "Cast W1 probe failed: ${t.message}"))
@@ -416,5 +437,25 @@ object WireMicroKernels {
         override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
         override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    }
+
+    /** Reads exactly [count] bytes, looping over short reads until 4 bytes, EOF (null), or a read timeout
+     *  (propagated as an exception) — mirrors `HisenseVidaaLauncher.readExact`. */
+    private fun readExact(input: InputStream, count: Int): ByteArray? {
+        val buf = ByteArray(count)
+        var off = 0
+        while (off < count) {
+            val n = input.read(buf, off, count - off)
+            if (n < 0) return null
+            off += n
+        }
+        return buf
+    }
+
+    /** rc 1-3 (bad protocol version / client ID / unavailable) collapse to UNREACHABLE — keep the exact code visible in logs. */
+    private fun connackRcDetail(connack: ByteArray): String {
+        if (connack.size < 4) return ""
+        val rc = connack[3].toInt() and 0xFF
+        return if (rc in 1..3) " (CONNACK rc=$rc)" else ""
     }
 }

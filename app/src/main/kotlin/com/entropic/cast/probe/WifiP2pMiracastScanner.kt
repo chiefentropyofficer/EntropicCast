@@ -58,11 +58,24 @@ object WifiP2pMiracastScanner {
         }
 
         val handler = Handler(mainLooper)
-        fun cleanup() {
+        val cleaned = AtomicBoolean(false)
+        fun teardown(stalled: Boolean) {
+            if (!cleaned.compareAndSet(false, true)) return
+            if (stalled) {
+                onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "WFD_P2P", "discoverPeers/requestPeers callback never fired; releasing scan after 4s"))
+            }
             runCatching { mgr.stopPeerDiscovery(channel, null) }
             runCatching { channel.close() }
             scanning.set(false)
         }
+        // Watchdog: a never-firing discoverPeers/requestPeers callback must not wedge `scanning`
+        // forever — force the same idempotent teardown after ~4s if no callback released it first.
+        val watchdog = Runnable { teardown(stalled = true) }
+        fun cleanup() {
+            handler.removeCallbacks(watchdog)
+            teardown(stalled = false)
+        }
+        handler.postDelayed(watchdog, 4_000L)
 
         runCatching {
             mgr.discoverPeers(channel, object : WifiP2pManager.ActionListener {

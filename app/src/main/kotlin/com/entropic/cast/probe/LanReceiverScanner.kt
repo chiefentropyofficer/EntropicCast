@@ -8,6 +8,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
+import com.entropic.cast.model.SsdpDevice
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -75,7 +76,7 @@ class LanReceiverScanner(
                     val nsdDone = runNsdDiscovery(found, timeoutMs, myGen, wifiNet)
                     val ssdp = NetworkDiscovery.discoverSsdp(
                         wifiManager = wifiManager,
-                        timeoutMs = 2000,
+                        timeoutMs = 2800, // MX: 2 allows replies up to 2s after send; +800ms transit slack
                         onLog = onLog,
                         wifiNetwork = wifiNet,
                         unicastTargets = knownHosts
@@ -96,8 +97,13 @@ class LanReceiverScanner(
                             }.getOrNull()?.let { entry.ports += it }
                             if (entry.ssdpLocation.isEmpty()) {
                                 entry.ssdpLocation = dev.location
-                                val friendly = fetchFriendlyName(dev.location)
-                                if (friendly.isNotBlank() && entry.name.isBlank()) entry.name = friendly
+                                // fetchFriendlyName costs up to ~3s per device; on IoT-heavy LANs only
+                                // pay it for entries that look like media renderers / known TV stacks
+                                // (small LANs under ~10 devices still fetch every name).
+                                if (ssdp.size < 10 || looksLikeMediaRenderer(dev)) {
+                                    val friendly = fetchFriendlyName(dev.location)
+                                    if (friendly.isNotBlank() && entry.name.isBlank()) entry.name = friendly
+                                }
                             }
                         }
                         when {
@@ -369,6 +375,20 @@ class LanReceiverScanner(
         activeStopper = stopper
         stopper.start()
         return done
+    }
+
+    /** Cheap ST/server/location sniff: does this SSDP entry look like a media renderer or a known TV stack?
+     *  Tokens mirror the SSDP classification above (MediaRenderer/AVTransport, DIAL, Roku, webOS, Tizen, VIDAA). */
+    private fun looksLikeMediaRenderer(dev: SsdpDevice): Boolean {
+        val signals = "${dev.st} ${dev.server} ${dev.location}".lowercase(Locale.ROOT)
+        return "mediarenderer" in signals ||
+            "avtransport" in signals ||
+            "dial-multiscreen" in signals ||
+            "roku:ecp" in signals ||
+            "webos-second-screen" in signals ||
+            "samsung.com" in signals ||
+            "vidaa" in signals ||
+            "hisense" in signals
     }
 
     private fun serviceLabelForType(type: String): String = when (type) {

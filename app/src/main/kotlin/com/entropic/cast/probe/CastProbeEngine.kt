@@ -19,6 +19,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -49,6 +50,8 @@ class CastProbeEngine(
     private val vectorRef = AtomicReference(ReceiverVector())
     @Volatile private var probeFuture: Future<*>? = null
     @Volatile private var listenerSocket: ServerSocket? = null
+    // :7236 dial-in log rate limiting: remote IP -> last log timestampMs (bursts stay count-free and quiet)
+    private val dialInLastLogMs = ConcurrentHashMap<String, Long>()
 
     fun isProbing(): Boolean = probing.get()
 
@@ -333,7 +336,6 @@ class CastProbeEngine(
                         airPlayServerHeader = airPlayFacts.serverHeader,
                         airPlayStreamWidth = airPlayFacts.width,
                         airPlayStreamHeight = airPlayFacts.height,
-                        airPlayRefreshRate = airPlayFacts.refreshRate,
                         airPlayFeaturesHex = airPlayFacts.featuresHex,
                         airPlayRequiresFairPlay = effectiveAirPlayFairPlay,
                         airPlayHapPairable = airPlayFacts.hapPairable,
@@ -376,6 +378,14 @@ class CastProbeEngine(
                     onVectorUpdate(updated)
                     onSinkSnapshot?.invoke(finalSnap)
                     log(ProbeLevel.OK, "DONE", "=== PROBE COMPLETE: $summary ===")
+                } catch (t: Throwable) {
+                    // A mid-probe crash must not vanish: log it and still fire onSinkSnapshot with a
+                    // minimal empty-state snapshot so listeners reset (the UI's probingNow flag is
+                    // cleared only via onSinkSnapshot).
+                    if (probeGen.get() == myGen) {
+                        log(ProbeLevel.FAIL, "PROBE", "Probe task crashed: ${t.javaClass.simpleName}: ${t.message}")
+                        onSinkSnapshot?.invoke(SinkProbeSnapshot(targetHost = host))
+                    }
                 } finally {
                     if (probeGen.get() == myGen) {
                         probing.set(false)
@@ -400,9 +410,19 @@ class CastProbeEngine(
                 var ss: ServerSocket? = null
                 try {
                     if (listenerGen.get() != myGen || !listening7236.get()) return@execute
+                    val wifiNet = wifiNetworkProvider()
                     val bound = ServerSocket().apply {
                         reuseAddress = true
-                        bind(InetSocketAddress(7236))
+                        // Pin the listener to the Wi-Fi network when available so a VPN default route
+                        // can't swallow inbound WFD dial-ins; on failure fall back to the wildcard bind.
+                        if (wifiNet != null) {
+                            try {
+                                wifiNet.bindSocket(this)
+                            } catch (t: Throwable) {
+                                log(ProbeLevel.WARN, "7236", "Wi-Fi bindSocket for :7236 listener failed (${t.message}); falling back to wildcard bind")
+                            }
+                        }
+                        if (!isBound) bind(InetSocketAddress(7236))
                     }
                     ss = bound
                     synchronized(this) {
@@ -418,7 +438,14 @@ class CastProbeEngine(
                     while (listening7236.get() && listenerGen.get() == myGen) {
                         val client = runCatching { bound.accept() }.getOrNull() ?: break
                         val remote = client.inetAddress?.hostAddress ?: "unknown"
-                        log(ProbeLevel.OK, "7236", "INBOUND DIAL-IN from $remote!")
+                        // Rate-limit the dial-in log (max one line per remote per 30s) so a chatty or
+                        // flooding LAN host cannot spam the probe log connection after connection.
+                        val now = System.currentTimeMillis()
+                        val lastLoggedAt = dialInLastLogMs[remote] ?: 0L
+                        if (now - lastLoggedAt >= 30_000L) {
+                            dialInLastLogMs[remote] = now
+                            log(ProbeLevel.OK, "7236", "INBOUND DIAL-IN from $remote!")
+                        }
                         onVectorUpdate(vectorRef.updateAndGet { it.copy(wfdDialIn7236 = PortVerdict.OPEN_SERVICE) })
                         client.use { sock ->
                             runCatching {
@@ -480,7 +507,15 @@ class CastProbeEngine(
     private fun probeTcpConnect(host: String, port: Int, timeoutMs: Int, wifiNet: Network? = null): ConnectOutcome =
         try {
             Socket().use { s ->
-                runCatching { wifiNet?.bindSocket(s) }
+                // Null wifiNet is a normal pre-callback skip; a failed bind of a non-null network means
+                // we silently fell back to the (possibly VPN) default route — log it, do not fail the probe.
+                if (wifiNet != null) {
+                    try {
+                        wifiNet.bindSocket(s)
+                    } catch (t: Throwable) {
+                        log(ProbeLevel.WARN, "PROBE", "Wi-Fi network bindSocket failed for $host:$port (${t.message}); probing on default route")
+                    }
+                }
                 s.connect(InetSocketAddress(host, port), timeoutMs)
                 ConnectOutcome.OPEN
             }
@@ -488,6 +523,11 @@ class CastProbeEngine(
             ConnectOutcome.TIMEOUT
         } catch (_: java.net.ConnectException) {
             ConnectOutcome.REFUSED
+        } catch (uhe: java.net.UnknownHostException) {
+            // DNS failure: honest to keep the TIMEOUT mapping (a host that cannot be resolved behaves
+            // like "did not answer" in the sweep verdict below), but make the root cause visible.
+            log(ProbeLevel.WARN, "PROBE", "DNS could not resolve $host (port $port): ${uhe.message}")
+            ConnectOutcome.TIMEOUT
         } catch (_: Throwable) {
             ConnectOutcome.TIMEOUT
         }
@@ -496,11 +536,19 @@ class CastProbeEngine(
         val t0 = System.nanoTime()
         return try {
             Socket().use { sock ->
-                runCatching { wifiNet?.bindSocket(sock) }
+                // Null wifiNet is a normal pre-callback skip; a failed bind of a non-null network means
+                // we silently fell back to the (possibly VPN) default route — log it, do not fail the probe.
+                if (wifiNet != null) {
+                    try {
+                        wifiNet.bindSocket(sock)
+                    } catch (t: Throwable) {
+                        log(ProbeLevel.WARN, "PROBE", "Wi-Fi network bindSocket failed for $host:$port (${t.message}); probing on default route")
+                    }
+                }
                 sock.connect(InetSocketAddress(host, port), 1300)
                 sock.soTimeout = 1500
                 val out = OutputStreamWriter(sock.getOutputStream(), Charsets.US_ASCII)
-                out.write("GET $path HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\nUser-Agent: EntropicCast/0.2.0-probe\r\n\r\n")
+                out.write("GET $path HTTP/1.1\r\nHost: ${hostHeader(host, port)}\r\nConnection: close\r\nUser-Agent: EntropicCast/0.2.0-probe\r\n\r\n")
                 out.flush()
 
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
@@ -600,7 +648,7 @@ class CastProbeEngine(
             if (host.isBlank()) return null
             val ssdp = NetworkDiscovery.discoverSsdp(
                 wifiManager = wifiManager,
-                timeoutMs = 1300,
+                timeoutMs = 2800, // MX: 2 allows replies up to 2s after send; +800ms transit slack
                 onLog = onLog,
                 unicastTargetHost = host
             )
