@@ -357,6 +357,13 @@ object DirectFrameWsRunner {
                     return
                 }
                 useRealScreen = false
+                hasSentFirstFull = false
+                settleNeeded = false
+                pacing.reset()
+                // The dead reader can leave `imageAvailable` stuck true; with useRealScreen
+                // now false the frame path never clears it again, yet crisp-settle requires
+                // !imageAvailable — clear it under the same lock as the reader callback.
+                wakeLock.withLock { imageAvailable = false }
                 capW = 1280
                 capH = 720
                 allocatePixelBuffers(capW, capH)

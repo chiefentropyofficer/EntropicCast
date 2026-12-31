@@ -235,10 +235,12 @@ object SessionTimeline {
                         }
                     }
                     if (!LogManager.appendRawBatch(ctx, text)) {
-                        // Re-queue only the batch lines: `dropped` was already consumed and
-                        // embedded in the failed text above, so adding it back would report
-                        // those events a second time on the next flush.
-                        droppedEvents.addAndGet(batch.size.toLong())
+                        // The failed write also lost the `dropped=N` WARN line embedded in
+                        // `text`, so those queue-full events were never reported to any file:
+                        // re-queue `dropped` with the batch lines. Double-reporting could only
+                        // happen if that WARN text had persisted, which contradicts
+                        // appendRawBatch returning false.
+                        droppedEvents.addAndGet(batch.size.toLong() + dropped)
                     }
                 }
                 batch.clear()

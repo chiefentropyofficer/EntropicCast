@@ -334,6 +334,10 @@ class GoogleCastClient(
             // Bounded read timeout (delegated to the plain socket) so a silently-dead receiver that
             // stops PONGing becomes detectable; the reader thread treats the resulting
             // SocketTimeoutException as non-fatal and only tears down on true PONG staleness (M-1).
+            // B-12 (compat-envelope note): a receiver that answers nothing at all — no PONG and no
+            // unsolicited RECEIVER_STATUS — now loses the control channel after HEARTBEAT_TIMEOUT
+            // of total silence. This matches Chromium's policy, but it IS a behavior change from
+            // the pre-M-1 silent-forever socket.
             tls.soTimeout = HEARTBEAT_TIMEOUT_MS.toInt()
             sslSocket = tls
             outStream = BufferedOutputStream(tls.outputStream, 8192)
@@ -347,6 +351,12 @@ class GoogleCastClient(
                 // M-14: challenge with SHA256; on a receiver AuthError retry ONCE with SHA1
                 // (HASH_ALG_SHA1=0 is all legacy receivers implement), then self-consistency-verify
                 // the AuthResponse signature before proceeding.
+                // B-10 (known flake window): a reply to the SHA256 challenge that lands AFTER
+                // its 2.5 s latch can be captured by the SHA1 retry's window (authReplyRef is
+                // re-armed per exchange). The pollution causes a false FAILURE, never a false
+                // PASS — verification signs over THIS exchange's challenge nonce, so a stale
+                // reply's signature cannot verify — i.e. worst case is a retryable flaky
+                // launch, and the check stays fail-closed.
                 var authExchange = sendDeviceAuthChallenge(connId, CastV2Protocol.HASH_ALG_SHA256)
                 if (authExchange.second?.hasError == true) {
                     SessionTimeline.state(
@@ -368,6 +378,11 @@ class GoogleCastClient(
                     return null
                 }
                 if (authReply == null) {
+                    // B-10 (documented pre-existing behavior): the DeviceAuth TIMEOUT path is
+                    // deliberately fail-open — many LAN receivers simply never answer the auth
+                    // namespace, and blocking the cast on them would break the primary use
+                    // case. Only hard evidence fails closed: signature mismatch, unparseable
+                    // certificate, or an unsupported hash_algorithm all disconnect above.
                     SessionTimeline.state("CASTV2_AUTH", "DeviceAuth reply timed out after 2.5s — continuing CONNECT", connId)
                 } else if (authReply.hasResponse) {
                     val verifyErr = verifyDeviceAuthSignature(authPayloadRef.get(), authExchange.first, connId)
@@ -470,8 +485,13 @@ class GoogleCastClient(
             (sslSocket?.session?.peerCertificates?.firstOrNull() as? X509Certificate)?.encoded
         }.getOrNull() ?: return "Cast DeviceAuth verification failed: no TLS peer certificate"
         if (details.senderNonce.isNotEmpty() && !details.senderNonce.contentEquals(challengeNonce)) {
-            // Upstream only flags a nonce-echo mismatch (legacy-compat), never enforces it; keep that
-            // tolerance but make the anomaly visible.
+            // Current upstream (OpenScreen cast_auth_util.cc, AuthContext::VerifySenderNonce)
+            // records kSenderNonceMissing / kSenderNonceMismatch flags and only returns a hard
+            // kCastV2SenderNonceMismatch error when enforce_nonce_checking=true — which the
+            // cast SENDER currently passes as false, so a mismatched or absent echo is
+            // tolerated (legacy-compat). We keep that tolerance and make the anomaly visible.
+            // The signature input below is the RESPONSE's sender_nonce || peer cert DER — the
+            // same input upstream signs over — so a bogus echo still fails the signature check.
             SessionTimeline.state(
                 "CASTV2_AUTH",
                 "DeviceAuth sender_nonce echo mismatch (got ${details.senderNonce.size}B vs sent ${challengeNonce.size}B)",
@@ -513,9 +533,20 @@ class GoogleCastClient(
                 while (alive.get() && !tls.isClosed) {
                     val msg = try {
                         CastV2Protocol.readFramed(input) ?: break
+                    } catch (_: CastV2Protocol.MidFrameTimeoutException) {
+                        // B-11: the 15 s read timeout fired AFTER part of a frame was consumed —
+                        // the stream is desynchronized and every subsequent readFramed would
+                        // misparse the tail. A timeout this long only fires on true stalls, so
+                        // treat partial-consumption as fatal staleness, never a benign retry.
+                        val detail = "cast socket stalled mid-frame (framing desynchronized) — tearing down"
+                        SessionTimeline.err("CASTV2_RX", detail, connId = connId)
+                        log(ProbeLevel.FAIL, "CAST_V2", detail)
+                        runCatching { tls.close() }
+                        null
                     } catch (_: SocketTimeoutException) {
-                        // Read timeout: benign while messages (specifically heartbeat PONGs) keep
-                        // arriving; fatal once nothing has come inbound for HEARTBEAT_TIMEOUT (M-1).
+                        // Read timeout with ZERO bytes consumed: benign while messages
+                        // (specifically heartbeat PONGs) keep arriving; fatal once nothing has
+                        // come inbound for HEARTBEAT_TIMEOUT (M-1).
                         if (System.nanoTime() - lastInboundNanos >= HEARTBEAT_TIMEOUT_NANOS) {
                             val detail = "heartbeat pong timeout: no inbound Cast message for ${HEARTBEAT_TIMEOUT_MS / 1000}s"
                             SessionTimeline.err("CASTV2_HB", detail, connId = connId)

@@ -23,7 +23,6 @@ data class MuxProfile(
     val ptsLeadsPcrTicks: Long,
     val pcrOnEveryFrame: Boolean,
     val filterCodecConfig: Boolean,
-    val exactRationalPacing: Boolean,
     val omitDlnaOrgPn: Boolean = false,
     val dlnaOrgFlags: String = "01500000000000000000000000000000",
     val mimeType: String = "video/mp2t"
@@ -103,7 +102,6 @@ data class MuxProfile(
             ptsLeadsPcrTicks = 0L,
             pcrOnEveryFrame = false,
             filterCodecConfig = false,
-            exactRationalPacing = false,
             omitDlnaOrgPn = false,
             dlnaOrgFlags = "01500000000000000000000000000000"
         )
@@ -121,7 +119,6 @@ data class MuxProfile(
             ptsLeadsPcrTicks = 0L,
             pcrOnEveryFrame = true,
             filterCodecConfig = true,
-            exactRationalPacing = true,
             omitDlnaOrgPn = true,
             dlnaOrgFlags = "01700000000000000000000000000000"
         )

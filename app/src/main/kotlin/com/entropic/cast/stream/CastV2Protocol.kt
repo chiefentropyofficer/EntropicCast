@@ -2,8 +2,10 @@ package com.entropic.cast.stream
 
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.SocketTimeoutException
 
 /**
  * Pure-Kotlin Google Cast v2 (`:8009`) Protobuf wire codec & JSON message builders.
@@ -96,16 +98,33 @@ object CastV2Protocol {
     }
 
     /** Reads one 4-byte-prefixed CastMessage from [input], returning null on clean EOF. */
+    /**
+     * Thrown by [readFramed] when the socket read times out AFTER bytes of the current frame
+     * were already consumed: the stream position is now mid-frame, so framing is
+     * desynchronized — callers must treat this as fatal staleness (B-11), never as a
+     * benign idle retry. A timeout with zero consumed bytes stays a plain
+     * [SocketTimeoutException] and remains retryable.
+     */
+    class MidFrameTimeoutException(cause: SocketTimeoutException) : IOException(cause)
+
     fun readFramed(input: InputStream): CastMessage? {
         val hdr = ByteArray(4)
         var got = 0
-        while (got < 4) {
-            val n = input.read(hdr, got, 4 - got)
-            if (n < 0) {
-                if (got == 0) return null
-                throw EOFException("Truncated CastMessage length header ($got/4)")
+        try {
+            while (got < 4) {
+                val n = input.read(hdr, got, 4 - got)
+                if (n < 0) {
+                    if (got == 0) return null
+                    throw EOFException("Truncated CastMessage length header ($got/4)")
+                }
+                got += n
             }
-            got += n
+        } catch (e: SocketTimeoutException) {
+            // B-11: got > 0 means part of the length header is already consumed — the next
+            // readFramed would misparse the tail. Only a fully-idle timeout (got == 0) is
+            // safe to retry.
+            if (got > 0) throw MidFrameTimeoutException(e)
+            throw e
         }
         val len = ((hdr[0].toInt() and 0xFF) shl 24) or
             ((hdr[1].toInt() and 0xFF) shl 16) or
@@ -116,10 +135,16 @@ object CastV2Protocol {
         }
         val body = ByteArray(len)
         var off = 0
-        while (off < len) {
-            val n = input.read(body, off, len - off)
-            if (n < 0) throw EOFException("Truncated CastMessage body ($off/$len)")
-            off += n
+        try {
+            while (off < len) {
+                val n = input.read(body, off, len - off)
+                if (n < 0) throw EOFException("Truncated CastMessage body ($off/$len)")
+                off += n
+            }
+        } catch (e: SocketTimeoutException) {
+            // B-11: the 4-byte length header is already consumed — any timeout here leaves
+            // the stream mid-frame. Fatal, never retry.
+            throw MidFrameTimeoutException(e)
         }
         return decodeProtobuf(body)
     }

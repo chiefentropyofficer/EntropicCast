@@ -11,7 +11,7 @@ import java.io.ByteArrayOutputStream
  *
  * Format (Cross-Platform Property List, binary variant):
  *  - 8-byte magic "bplist00"
- *  - flattened object table; refs are 1/2/4/8 bytes depending on object count
+ *  - flattened object table; refs are 1/2/4 bytes depending on object count
  *  - dict keys sorted by key string (Apple's writer sorts)
  *  - offset table (1/2/4/8-byte entries) + 32-byte trailer carrying
  *    offsetSize, objectRefSize, numObjects, topObject, offsetTableOffset
@@ -78,13 +78,14 @@ object BinaryPlist {
         val top = intern(root)
 
         // Pass 2: encode every object to bytes (refs resolved via the id map).
-        // Smallest ref width that fits the object table (L-16: 1/2/4/8 rather than
+        // Smallest ref width that fits the object table (L-16: 1/2/4 rather than
         // just 1/2; the mirroring schema stays at 1, this only matters past 64K objects).
+        // A 4-byte ref spans >4 billion objects, which is unreachable (and parse()
+        // only accepts refSize 1/2/4), so there is no 8-byte branch.
         val refSize = when {
             objects.size < 0x100 -> 1
             objects.size < 0x10000 -> 2
-            objects.size < 0x100000000 -> 4
-            else -> 8
+            else -> 4
         }
         val encoded = objects.map { encode(it, ids, refSize) }
 
@@ -341,7 +342,7 @@ object BinaryPlist {
     }
 
     private fun putRef(out: ByteArrayOutputStream, ref: Int, refSize: Int) {
-        // Big-endian, exactly refSize bytes wide (1/2/4/8 - see build()'s width pick).
+        // Big-endian, exactly refSize bytes wide (1/2/4 - see build()'s width pick).
         for (s in 8 * (refSize - 1) downTo 0 step 8) out.write((ref ushr s) and 0xFF)
     }
 

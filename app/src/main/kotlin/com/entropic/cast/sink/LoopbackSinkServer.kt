@@ -21,7 +21,8 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * Counters report UDP datagrams ("packets"), not decoded video frames. The reported lag is
  * same-device-only: senders prefix datagrams with their own elapsedRealtimeNanos boot clock,
- * which is only comparable on the sending device itself, so it stays 0 for remote senders.
+ * which is only comparable on the sending device itself; a datagram from any other source
+ * clears the last same-device reading, so the lag stays 0 while a remote sender streams.
  */
 class LoopbackSinkServer(
     private val context: Context,
@@ -134,6 +135,11 @@ class LoopbackSinkServer(
                                     if (timestampNs in 100_000L..nowNs) {
                                         lastLatencyMs = (nowNs - timestampNs) / 1_000_000L
                                     }
+                                } else {
+                                    // Remote sender: its prefix rides a different boot clock, so
+                                    // clear the stale same-device reading instead of reporting it
+                                    // as sameDeviceLag for this source.
+                                    lastLatencyMs = 0L
                                 }
                                 payloadOff = baseOff + 8
                                 payloadLen = dataLen - 8

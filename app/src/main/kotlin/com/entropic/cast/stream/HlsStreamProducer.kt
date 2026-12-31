@@ -408,7 +408,7 @@ class HlsStreamProducer(
                                     audioIndex++
                                 }
                             }
-                            if ((segFrames > 0 || overtimeHold.isNotEmpty()) && !syncRequestedForSeg && (nowMs - segStartMs) >= (segTargetMs - 80L).coerceAtLeast(200L)) {
+                            if ((segFrames > 0 || holdingOvertime) && !syncRequestedForSeg && (nowMs - segStartMs) >= (segTargetMs - 80L).coerceAtLeast(200L)) {
                                 syncRequestedForSeg = true
                                 runCatching { enc.setParameters(syncReqBundle) }
                             }

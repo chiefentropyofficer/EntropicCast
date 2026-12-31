@@ -659,8 +659,10 @@ class AirPlayDynamicClient(
         val contentLen = declaredLen.coerceIn(0, MAX_BODY_BYTES)
         val body = if (contentLen > 0) wire.readExact(contentLen) ?: return null else ByteArray(0)
         // M-5: SETUP establishes the RTSP session id echoed on RECORD/feedback/SET_PARAMETER/TEARDOWN.
+        // Only adopt a NON-BLANK id: a re-SETUP reply that omits the Session header (or an
+        // error response) must not erase the id already in use for RECORD/TEARDOWN.
         if (method == "SETUP") {
-            rtspSession = headers["session"]?.substringBefore(';')?.trim().orEmpty()
+            headers["session"]?.substringBefore(';')?.trim()?.takeIf { it.isNotEmpty() }?.let { rtspSession = it }
         }
         return RtspResp(code, statusLine, headers, body)
     }
