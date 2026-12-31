@@ -410,19 +410,15 @@ class CastProbeEngine(
                 var ss: ServerSocket? = null
                 try {
                     if (listenerGen.get() != myGen || !listening7236.get()) return@execute
-                    val wifiNet = wifiNetworkProvider()
                     val bound = ServerSocket().apply {
                         reuseAddress = true
-                        // Pin the listener to the Wi-Fi network when available so a VPN default route
-                        // can't swallow inbound WFD dial-ins; on failure fall back to the wildcard bind.
-                        if (wifiNet != null) {
-                            try {
-                                wifiNet.bindSocket(this)
-                            } catch (t: Throwable) {
-                                log(ProbeLevel.WARN, "7236", "Wi-Fi bindSocket for :7236 listener failed (${t.message}); falling back to wildcard bind")
-                            }
-                        }
-                        if (!isBound) bind(InetSocketAddress(7236))
+                        // Wildcard bind on purpose: android.net.Network has no
+                        // bindSocket(ServerSocket) overload (only Socket / DatagramSocket /
+                        // FileDescriptor), and a Network routing mark would not affect inbound
+                        // connections anyway — the kernel delivers dial-ins to the bound port
+                        // regardless of the default route, and replies follow the established
+                        // connection. Wi-Fi pinning stays on the outbound probe sockets.
+                        bind(InetSocketAddress(7236))
                     }
                     ss = bound
                     synchronized(this) {
