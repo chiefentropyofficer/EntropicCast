@@ -1,0 +1,764 @@
+package com.entropic.cast.bridge
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import com.entropic.cast.capture.ScreenCaptureHub
+import com.entropic.cast.capture.ScreenCapturePermission
+import com.entropic.cast.conduit.CastConduitCoordinator
+import com.entropic.cast.conduit.PreparedLaunch
+import com.entropic.cast.conduit.SavedCastProfile
+import com.entropic.cast.conduit.SavedCastStore
+import com.entropic.cast.conduit.SinkProbeSnapshot
+import com.entropic.cast.diag.AuditRunner
+import com.entropic.cast.log.SessionTimeline
+import com.entropic.cast.net.WifiTargetManager
+import com.entropic.cast.probe.AirPlayRtspClient
+import com.entropic.cast.probe.CastProbeEngine
+import com.entropic.cast.probe.KnownLanDisplayStore
+import com.entropic.cast.probe.LanReceiver
+import com.entropic.cast.probe.LanReceiverScanner
+import com.entropic.cast.probe.WarningSeverity
+import com.entropic.cast.stream.AirPlayUdpStreamer
+import com.entropic.cast.stream.CastLauncher
+import com.entropic.cast.stream.CastStreamHandler
+import com.entropic.cast.stream.TestStreamServer
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+data class CastBridgeState(
+    val phase: String = CastBridgeContract.PHASE_IDLE,
+    val activeTarget: String = "",
+    val activePack: String = "",
+    val sealed: Boolean = false,
+    val verifiedLive: Boolean = false,
+    val bitrateKbps: Int = 0,
+    val fps: Float = 0f,
+    val lastWriteMs: Float = 0f,
+    val activeSsid: String = "",
+    val activeFingerprint: String = "",
+    val activeAdapterKey: String = "",
+    val activeHostIp: String = "",
+    val activeShortLabel: String = "",
+    val activeServices: List<String> = emptyList(),
+    val errorCode: String = "",
+    val errorTitle: String = "",
+    val errorExplanation: String = "",
+    val errorFixAction: String = "",
+    val errorFixLabel: String = ""
+)
+
+/**
+ * Headless runtime powering EntropicUI's seamless 7-step Cast dropdown without launching
+ * EntropicCast's full Activity or exposing shell logs.
+ */
+object CastBridgeRuntime {
+    private val lock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "cast-bridge-rt").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var appCtx: Context? = null
+    @Volatile
+    private var wifiManager: WifiTargetManager? = null
+    @Volatile
+    private var knownDisplays: KnownLanDisplayStore? = null
+    @Volatile
+    private var captureHub: ScreenCaptureHub? = null
+    @Volatile
+    private var castHandler: CastStreamHandler? = null
+    @Volatile
+    private var castLauncher: CastLauncher? = null
+    @Volatile
+    private var conduit: CastConduitCoordinator? = null
+    @Volatile
+    private var lanScanner: LanReceiverScanner? = null
+
+    @Volatile
+    private var state = CastBridgeState()
+
+    @Volatile
+    private var lastPrepared: PreparedLaunch? = null
+
+    @Volatile
+    private var pendingStartLabel: String = ""
+
+    @Volatile
+    private var cachedPermission: ScreenCapturePermission? = null
+
+    @Volatile
+    private var verifyRunnable: Runnable? = null
+
+    fun currentState(): CastBridgeState = state
+
+    private fun ensureInitialized(context: Context) {
+        if (appCtx != null && castLauncher != null) return
+        synchronized(lock) {
+            if (appCtx != null && castLauncher != null) return
+            val ctx = context.applicationContext
+            appCtx = ctx
+            SessionTimeline.init(ctx)
+            val wifi = WifiTargetManager(ctx)
+            val known = KnownLanDisplayStore(ctx)
+            val hub = ScreenCaptureHub(ctx)
+            val handler = CastStreamHandler { /* headless: keep silent */ }
+            val testServer = TestStreamServer(ctx) { /* headless */ }
+            val audit = AuditRunner(testServer, {}, {
+                handler.stopMode(CastStreamHandler.Mode.AUDIT, "audit finished")
+            })
+            val rtsp = AirPlayRtspClient { /* headless */ }
+            val udp = AirPlayUdpStreamer(ctx) { /* headless */ }
+            val launcher = CastLauncher(
+                handler = handler,
+                rtspClient = rtsp,
+                udpStreamer = udp,
+                streamServer = testServer,
+                audit = audit,
+                onMasterLog = { _, _ -> },
+                onProbeLog = {}
+            )
+            val coord = CastConduitCoordinator(ctx) { /* headless */ }
+            val scanner = LanReceiverScanner(
+                context = ctx,
+                wifiManager = wifi.wifiManager,
+                wifiNetworkProvider = { wifi.findActiveWifiNetwork() },
+                knownHostsProvider = {
+                    val link = wifi.inspectActiveWifiLink()
+                    if (link.connected && link.phoneIp.isNotBlank()) {
+                        known.recentHostsForPhoneIp(
+                            phoneIp = link.phoneIp,
+                            excludeGatewayIp = if (link.hasInternet) link.gatewayIp else ""
+                        )
+                    } else {
+                        emptyList()
+                    }
+                },
+                onLog = {}
+            )
+
+            hub.setGlobalRevokeListener {
+                handler.stopAll("screen capture revoked")
+                cachedPermission = null
+                cancelVerify()
+                updateState(ctx) {
+                    it.copy(
+                        phase = CastBridgeContract.PHASE_IDLE,
+                        verifiedLive = false,
+                        errorCode = "",
+                        errorTitle = "",
+                        errorExplanation = "",
+                        errorFixAction = "",
+                        errorFixLabel = ""
+                    )
+                }
+            }
+
+            wifiManager = wifi
+            knownDisplays = known
+            captureHub = hub
+            castHandler = handler
+            castLauncher = launcher
+            conduit = coord
+            lanScanner = scanner
+        }
+    }
+
+    fun stateBundle(context: Context): Bundle {
+        ensureInitialized(context)
+        val s = state
+        return Bundle().apply {
+            putBoolean(CastBridgeContract.KEY_OK, true)
+            putString(CastBridgeContract.KEY_PHASE, s.phase)
+            putString(CastBridgeContract.KEY_ACTIVE_TARGET, s.activeTarget)
+            putString(CastBridgeContract.KEY_ACTIVE_PACK, s.activePack)
+            putBoolean(CastBridgeContract.KEY_SEALED, s.sealed)
+            putBoolean(CastBridgeContract.KEY_VERIFIED_LIVE, s.verifiedLive)
+            putInt(CastBridgeContract.KEY_BITRATE_KBPS, s.bitrateKbps)
+            putFloat(CastBridgeContract.KEY_FPS, s.fps)
+            putFloat(CastBridgeContract.KEY_LAST_WRITE_MS, s.lastWriteMs)
+            putString(CastBridgeContract.KEY_ACTIVE_SSID, s.activeSsid)
+            putString(CastBridgeContract.KEY_ACTIVE_FINGERPRINT, s.activeFingerprint)
+            putString(CastBridgeContract.KEY_ACTIVE_ADAPTER_KEY, s.activeAdapterKey)
+            putString(CastBridgeContract.KEY_ACTIVE_HOST_IP, s.activeHostIp)
+            putString(CastBridgeContract.KEY_ACTIVE_SHORT_LABEL, s.activeShortLabel)
+            putString(CastBridgeContract.KEY_ERROR_CODE, s.errorCode)
+            putString(CastBridgeContract.KEY_ERROR_TITLE, s.errorTitle)
+            putString(CastBridgeContract.KEY_ERROR_EXPLANATION, s.errorExplanation)
+            putString(CastBridgeContract.KEY_ERROR_FIX_ACTION, s.errorFixAction)
+            putString(CastBridgeContract.KEY_ERROR_FIX_LABEL, s.errorFixLabel)
+        }
+    }
+
+    fun checkWifi(context: Context): Bundle {
+        ensureInitialized(context)
+        val wifi = wifiManager!!
+        val link = wifi.inspectActiveWifiLink()
+        val vpn = wifi.isVpnActive()
+        val savedJson = JSONArray().apply {
+            if (link.connected) {
+                SavedCastStore.findForSsid(context, link.ssid).forEach { put(it.toJson()) }
+            }
+        }
+        return Bundle().apply {
+            putBoolean(CastBridgeContract.KEY_OK, link.connected)
+            putBoolean(CastBridgeContract.KEY_CONNECTED, link.connected)
+            putString(CastBridgeContract.KEY_ACTIVE_SSID, link.ssid)
+            putBoolean(CastBridgeContract.KEY_HAS_INTERNET, link.hasInternet)
+            putBoolean(CastBridgeContract.KEY_VPN_ACTIVE, vpn)
+            putString(CastBridgeContract.KEY_PHONE_IP, link.phoneIp)
+            putString(CastBridgeContract.KEY_GATEWAY_IP, link.gatewayIp)
+            putString(CastBridgeContract.KEY_SAVED_CASTS_JSON, savedJson.toString())
+            if (!link.connected) {
+                putError(
+                    code = "WIFI_DISCONNECTED",
+                    title = "Wi-Fi Required",
+                    explanation = "Connect to the same Wi-Fi network as your display to discover and cast.",
+                    fixAction = CastBridgeContract.FIX_OPEN_WIFI,
+                    fixLabel = "Open Wi-Fi"
+                )
+            } else if (vpn) {
+                putError(
+                    code = "VPN_ACTIVE",
+                    title = "VPN May Block Discovery",
+                    explanation = "A VPN is active on this device. If your display does not appear, pause the VPN and try again.",
+                    fixAction = CastBridgeContract.FIX_DISABLE_VPN,
+                    fixLabel = "Open Network Settings"
+                )
+            }
+        }
+    }
+
+    fun scanDevices(context: Context, timeoutMs: Long): Bundle {
+        ensureInitialized(context)
+        val wifi = wifiManager!!
+        val link = wifi.inspectActiveWifiLink()
+        if (!link.connected) {
+            return errorBundle(
+                code = "WIFI_DISCONNECTED",
+                title = "Wi-Fi Required",
+                explanation = "Connect to Wi-Fi before scanning for nearby displays.",
+                fixAction = CastBridgeContract.FIX_OPEN_WIFI,
+                fixLabel = "Open Wi-Fi"
+            )
+        }
+        wifi.bindToActiveWifiForLan()
+        val scanner = lanScanner!!
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<List<LanReceiver>>(emptyList())
+        val statusRef = AtomicReference("")
+        scanner.scan(timeoutMs.coerceIn(1500L, 6000L)) { list, msg ->
+            resultRef.set(list)
+            statusRef.set(msg)
+            latch.countDown()
+        }
+        latch.await(timeoutMs.coerceIn(1500L, 6000L) + 1500L, TimeUnit.MILLISECONDS)
+
+        val savedForSsid = SavedCastStore.findForSsid(context, link.ssid)
+        val devicesArr = JSONArray()
+        for (rx in resultRef.get()) {
+            val saved = SavedCastStore.findByHostOnSsid(context, link.ssid, rx.hostIp)
+            devicesArr.put(
+                JSONObject().apply {
+                    put("ip", rx.hostIp)
+                    put("name", saved?.shortLabel ?: rx.name.ifBlank { rx.hostIp })
+                    put("raw_name", rx.name.ifBlank { rx.hostIp })
+                    put("services", JSONArray(rx.services.toList()))
+                    put("airplay_port", rx.airPlayPort)
+                    put("warning_severity", rx.warningSeverity.name)
+                    put("warning_badge", rx.warningBadge)
+                    put("warning_detail", rx.warningDetail)
+                    put("saved_label", saved?.shortLabel.orEmpty())
+                    put("saved_fingerprint", saved?.deviceFingerprint.orEmpty())
+                    put("saved_adapter_key", saved?.adapterKey.orEmpty())
+                }
+            )
+        }
+        val savedArr = JSONArray().apply {
+            savedForSsid.forEach { put(it.toJson()) }
+        }
+        return Bundle().apply {
+            putBoolean(CastBridgeContract.KEY_OK, true)
+            putString(CastBridgeContract.KEY_ACTIVE_SSID, link.ssid)
+            putString(CastBridgeContract.KEY_DEVICES_JSON, devicesArr.toString())
+            putString(CastBridgeContract.KEY_SAVED_CASTS_JSON, savedArr.toString())
+            if (devicesArr.length() == 0 && wifi.isVpnActive()) {
+                putError(
+                    code = "VPN_BLOCKING_SCAN",
+                    title = "No Displays Found (VPN Active)",
+                    explanation = "Your VPN may be blocking local network discovery. Pause the VPN and retry.",
+                    fixAction = CastBridgeContract.FIX_DISABLE_VPN,
+                    fixLabel = "Open Network Settings"
+                )
+            }
+        }
+    }
+
+    fun probeAndSolve(context: Context, hostIp: String, airPlayPort: Int): Bundle {
+        ensureInitialized(context)
+        val host = hostIp.trim()
+        if (host.isBlank()) {
+            return errorBundle(
+                code = "MISSING_HOST",
+                title = "No Display Selected",
+                explanation = "Pick a display from the list before probing.",
+                fixAction = CastBridgeContract.FIX_RETRY,
+                fixLabel = "Retry"
+            )
+        }
+        val wifi = wifiManager!!
+        val link = wifi.inspectActiveWifiLink()
+        if (!link.connected) {
+            return errorBundle(
+                code = "WIFI_DISCONNECTED",
+                title = "Wi-Fi Disconnected",
+                explanation = "Reconnect to Wi-Fi to reach $host.",
+                fixAction = CastBridgeContract.FIX_OPEN_WIFI,
+                fixLabel = "Open Wi-Fi"
+            )
+        }
+
+        updateState(context) {
+            it.copy(
+                phase = CastBridgeContract.PHASE_PROBING,
+                activeTarget = host,
+                activeHostIp = host,
+                activeSsid = link.ssid,
+                verifiedLive = false,
+                errorCode = "",
+                errorTitle = "",
+                errorExplanation = "",
+                errorFixAction = "",
+                errorFixLabel = ""
+            )
+        }
+
+        wifi.bindToActiveWifiForLan()
+        val snapRef = AtomicReference<SinkProbeSnapshot?>(null)
+        val latch = CountDownLatch(1)
+        val probe = CastProbeEngine(
+            wifiManager = wifi.wifiManager,
+            onLog = {},
+            onVectorUpdate = {},
+            onSinkSnapshot = { snap ->
+                snapRef.set(snap)
+                latch.countDown()
+            },
+            wifiNetworkProvider = { wifi.findActiveWifiNetwork() }
+        )
+        probe.runFullProbe(
+            targetHost = host,
+            forceRestart = true,
+            knownAirPlayPort = airPlayPort.coerceAtLeast(0)
+        )
+        val completed = latch.await(14L, TimeUnit.SECONDS)
+        val snap = snapRef.get()
+        if (!completed || snap == null) {
+            val vpn = wifi.isVpnActive()
+            val title = if (vpn) "VPN Blocked Probe" else "Display Did Not Respond"
+            val explain = if (vpn) {
+                "Your VPN appears to be blocking direct communication with $host. Pause the VPN and retry."
+            } else {
+                "$host did not finish responding in time. Make sure it is awake and on the same Wi-Fi network."
+            }
+            val fix = if (vpn) CastBridgeContract.FIX_DISABLE_VPN else CastBridgeContract.FIX_RETRY
+            val fixLabel = if (vpn) "Open Network Settings" else "Retry"
+            updateState(context) {
+                it.copy(
+                    phase = CastBridgeContract.PHASE_ERROR,
+                    errorCode = if (vpn) "VPN_BLOCKED_PROBE" else "PROBE_TIMEOUT",
+                    errorTitle = title,
+                    errorExplanation = explain,
+                    errorFixAction = fix,
+                    errorFixLabel = fixLabel
+                )
+            }
+            return errorBundle(
+                code = if (vpn) "VPN_BLOCKED_PROBE" else "PROBE_TIMEOUT",
+                title = title,
+                explanation = explain,
+                fixAction = fix,
+                fixLabel = fixLabel
+            )
+        }
+
+        val coord = conduit!!
+        coord.onProbeSnapshot(snap, link)
+        val solvedUi = coord.solveTopCandidates(maxCount = 1)
+        val best = solvedUi.deck.firstOrNull()
+        val prepared = if (best != null) {
+            coord.prepareDeckLaunch(0)
+        } else if (solvedUi.hasSealedPrimary) {
+            coord.prepareSealedLaunch()
+        } else {
+            null
+        }
+
+        if (prepared == null) {
+            val isVpn = solvedUi.proxyIntercepted || wifi.isVpnActive()
+            val isDrm = solvedUi.blockedByDrmWall || solvedUi.warningSeverity == WarningSeverity.BLOCKED
+            val code: String
+            val title: String
+            val explain: String
+            val fix: String
+            val fixLabel: String
+            when {
+                isVpn -> {
+                    code = "VPN_INTERCEPTED"
+                    title = "VPN or Proxy Intercepted Link"
+                    explain = "A VPN or local proxy is blocking the streaming path to this display. Pause it and retry."
+                    fix = CastBridgeContract.FIX_DISABLE_VPN
+                    fixLabel = "Open Network Settings"
+                }
+                isDrm -> {
+                    code = "DRM_OR_AUTH_BLOCKED"
+                    title = "Display Requires Encrypted Pairing"
+                    explain = solvedUi.warningDetail.ifBlank {
+                        solvedUi.blockerReason.ifBlank {
+                            "This display rejected unencrypted local casting. Open EntropicCast for pairing options."
+                        }
+                    }
+                    fix = CastBridgeContract.FIX_OPEN_APP
+                    fixLabel = "Open EntropicCast"
+                }
+                else -> {
+                    code = "NO_COMPATIBLE_LINK"
+                    title = "No Compatible Cast Path Found"
+                    explain = solvedUi.blockerReason.ifBlank {
+                        "EntropicCast could not find a working link for this display on the current Wi-Fi network."
+                    }
+                    fix = CastBridgeContract.FIX_RETRY
+                    fixLabel = "Retry"
+                }
+            }
+            updateState(context) {
+                it.copy(
+                    phase = CastBridgeContract.PHASE_ERROR,
+                    errorCode = code,
+                    errorTitle = title,
+                    errorExplanation = explain,
+                    errorFixAction = fix,
+                    errorFixLabel = fixLabel
+                )
+            }
+            return errorBundle(code, title, explain, fix, fixLabel)
+        }
+
+        lastPrepared = prepared
+        val savedMatch = SavedCastStore.findMatch(
+            context = context,
+            ssid = link.ssid,
+            deviceFingerprint = prepared.adapter.fingerprint,
+            adapterKey = prepared.adapter.adapterKey
+        )
+        val services = buildList {
+            if (snap.airPlayPort > 0) add("AirPlay")
+            if (snap.avTransportControlUrl.isNotBlank()) add("DLNA")
+            if (snap.tizenOs.isNotBlank()) add("Tizen")
+            if (snap.castTls8009Open) add("Cast")
+            if (snap.webOsDetected) add("webOS")
+            if (snap.vidaaDetected) add("VIDAA")
+            if (snap.msMice7250Open) add("MS-MICE")
+            if (snap.rokuModel.isNotBlank()) add("Roku")
+        }
+
+        val packLabel = prepared.adapter.recipes.values
+            .joinToString(" · ") { it.title }
+            .take(48)
+        val winnerJson = JSONObject().apply {
+            put("fingerprint", prepared.adapter.fingerprint)
+            put("adapter_key", prepared.adapter.adapterKey)
+            put("label", savedMatch?.shortLabel ?: solvedUi.label.ifBlank { host })
+            put("raw_label", solvedUi.label.ifBlank { host })
+            put("target_host", host)
+            put("stack_archetype", solvedUi.stackArchetype)
+            put("delivery_tier", prepared.adapter.deliveryTier.name)
+            put("latency_class", prepared.adapter.latencyClass.name)
+            put("summary", solvedUi.activeSummary)
+            put("active_pack", packLabel)
+            put("sealed", solvedUi.hasSealedPrimary)
+            put("is_hardware_decoded", prepared.adapter.isHardwareDecoded)
+            put("saved_label", savedMatch?.shortLabel.orEmpty())
+            put("services", JSONArray(services))
+        }
+
+        updateState(context) {
+            it.copy(
+                phase = CastBridgeContract.PHASE_IDLE,
+                activeTarget = savedMatch?.shortLabel ?: solvedUi.label.ifBlank { host },
+                activePack = packLabel,
+                sealed = solvedUi.hasSealedPrimary,
+                verifiedLive = false,
+                activeSsid = link.ssid,
+                activeFingerprint = prepared.adapter.fingerprint,
+                activeAdapterKey = prepared.adapter.adapterKey,
+                activeHostIp = host,
+                activeShortLabel = savedMatch?.shortLabel ?: solvedUi.label.ifBlank { host },
+                activeServices = services,
+                errorCode = "",
+                errorTitle = "",
+                errorExplanation = "",
+                errorFixAction = "",
+                errorFixLabel = ""
+            )
+        }
+
+        return Bundle().apply {
+            putBoolean(CastBridgeContract.KEY_OK, true)
+            putString(CastBridgeContract.KEY_ACTIVE_SSID, link.ssid)
+            putString(CastBridgeContract.KEY_WINNER_JSON, winnerJson.toString())
+        }
+    }
+
+    fun startCast(context: Context, shortLabel: String): Bundle {
+        ensureInitialized(context)
+        val prepared = lastPrepared
+        if (prepared == null) {
+            return errorBundle(
+                code = "NO_PREPARED_LINK",
+                title = "Select a Display First",
+                explanation = "Scan and solve a connection before starting a cast.",
+                fixAction = CastBridgeContract.FIX_RETRY,
+                fixLabel = "Retry"
+            )
+        }
+        val label = shortLabel.trim().ifBlank { state.activeTarget.ifBlank { prepared.ir.link.targetHost } }
+        pendingStartLabel = label
+        val perm = cachedPermission
+        if (perm == null) {
+            val intent = Intent(context, CastPermissionTrampolineActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+            }
+            val launched = runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (!launched) {
+                return errorBundle(
+                    code = "PERMISSION_LAUNCH_FAILED",
+                    title = "Screen Capture Permission Needed",
+                    explanation = "EntropicCast could not open the screen capture prompt. Open EntropicCast to grant permission.",
+                    fixAction = CastBridgeContract.FIX_OPEN_APP,
+                    fixLabel = "Open EntropicCast"
+                )
+            }
+            return Bundle().apply {
+                putBoolean(CastBridgeContract.KEY_OK, true)
+                putBoolean(CastBridgeContract.KEY_NEEDS_PERMISSION, true)
+                putString(CastBridgeContract.KEY_PHASE, CastBridgeContract.PHASE_PROBING)
+            }
+        }
+        launchWithPermission(context, prepared, perm, label)
+        return Bundle().apply {
+            putBoolean(CastBridgeContract.KEY_OK, true)
+            putBoolean(CastBridgeContract.KEY_NEEDS_PERMISSION, false)
+            putString(CastBridgeContract.KEY_PHASE, CastBridgeContract.PHASE_CASTING)
+        }
+    }
+
+    fun onMediaProjectionResult(context: Context, perm: ScreenCapturePermission?) {
+        ensureInitialized(context)
+        if (perm == null) {
+            updateState(context) {
+                it.copy(
+                    phase = CastBridgeContract.PHASE_ERROR,
+                    verifiedLive = false,
+                    errorCode = "CAPTURE_DENIED",
+                    errorTitle = "Screen Capture Cancelled",
+                    errorExplanation = "Permission to share your screen was cancelled. Tap Cast again to retry.",
+                    errorFixAction = CastBridgeContract.FIX_RETRY,
+                    errorFixLabel = "Retry"
+                )
+            }
+            return
+        }
+        cachedPermission = perm
+        val prepared = lastPrepared ?: return
+        val label = pendingStartLabel.ifBlank { state.activeTarget }
+        launchWithPermission(context, prepared, perm, label)
+    }
+
+    private fun launchWithPermission(
+        context: Context,
+        prepared: PreparedLaunch,
+        perm: ScreenCapturePermission,
+        label: String
+    ) {
+        updateState(context) {
+            it.copy(
+                phase = CastBridgeContract.PHASE_PROBING,
+                activeTarget = label,
+                activeShortLabel = label,
+                verifiedLive = false,
+                errorCode = "",
+                errorTitle = "",
+                errorExplanation = "",
+                errorFixAction = "",
+                errorFixLabel = ""
+            )
+        }
+        worker.execute {
+            val launcher = castLauncher ?: return@execute
+            val hub = captureHub ?: return@execute
+            val started = launcher.startPipeline(
+                ir = prepared.ir,
+                captureHub = hub,
+                captureFallback = perm,
+                onStartOutcome = { ok, detail ->
+                    if (ok) {
+                        updateState(context) {
+                            it.copy(
+                                phase = CastBridgeContract.PHASE_CASTING,
+                                activeTarget = label,
+                                activeShortLabel = label,
+                                verifiedLive = false
+                            )
+                        }
+                        scheduleTransmissionVerification(context)
+                    } else {
+                        cancelVerify()
+                        updateState(context) {
+                            it.copy(
+                                phase = CastBridgeContract.PHASE_ERROR,
+                                verifiedLive = false,
+                                errorCode = "START_FAILED",
+                                errorTitle = "Could Not Start Cast",
+                                errorExplanation = detail.ifBlank {
+                                    "The display accepted discovery but could not start receiving video."
+                                },
+                                errorFixAction = CastBridgeContract.FIX_RETRY,
+                                errorFixLabel = "Retry"
+                            )
+                        }
+                    }
+                }
+            )
+            if (!started) {
+                cancelVerify()
+                updateState(context) {
+                    it.copy(
+                        phase = CastBridgeContract.PHASE_ERROR,
+                        verifiedLive = false,
+                        errorCode = "PIPELINE_BUSY",
+                        errorTitle = "Cast Could Not Start",
+                        errorExplanation = "Another stream may still be shutting down. Wait a moment and retry.",
+                        errorFixAction = CastBridgeContract.FIX_RETRY,
+                        errorFixLabel = "Retry"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun scheduleTransmissionVerification(context: Context) {
+        cancelVerify()
+        val r = Runnable {
+            val alive = castHandler?.activeMode() != null
+            if (alive && state.phase == CastBridgeContract.PHASE_CASTING) {
+                updateState(context) {
+                    it.copy(verifiedLive = true)
+                }
+            }
+        }
+        verifyRunnable = r
+        mainHandler.postDelayed(r, 2200L)
+    }
+
+    private fun cancelVerify() {
+        verifyRunnable?.let { mainHandler.removeCallbacks(it) }
+        verifyRunnable = null
+    }
+
+    fun stopCast(context: Context, reason: String = "Stopped by user"): Bundle {
+        ensureInitialized(context)
+        cancelVerify()
+        runCatching { castHandler?.stopAll(reason) }
+        runCatching { captureHub?.release() }
+        cachedPermission = null
+        updateState(context) {
+            it.copy(
+                phase = CastBridgeContract.PHASE_IDLE,
+                verifiedLive = false,
+                errorCode = "",
+                errorTitle = "",
+                errorExplanation = "",
+                errorFixAction = "",
+                errorFixLabel = ""
+            )
+        }
+        return Bundle().apply {
+            putBoolean(CastBridgeContract.KEY_OK, true)
+            putString(CastBridgeContract.KEY_PHASE, CastBridgeContract.PHASE_IDLE)
+        }
+    }
+
+    fun saveCastProfile(context: Context, extras: Bundle?): Bundle {
+        ensureInitialized(context)
+        val s = state
+        val ssid = extras?.getString(CastBridgeContract.ARG_SSID)?.ifBlank { null } ?: s.activeSsid
+        val fp = extras?.getString(CastBridgeContract.ARG_FINGERPRINT)?.ifBlank { null } ?: s.activeFingerprint
+        val adapterKey = extras?.getString(CastBridgeContract.ARG_ADAPTER_KEY)?.ifBlank { null } ?: s.activeAdapterKey
+        val label = extras?.getString(CastBridgeContract.ARG_SHORT_LABEL)?.ifBlank { null } ?: s.activeShortLabel
+        val hostIp = extras?.getString(CastBridgeContract.ARG_HOST_IP)?.ifBlank { null } ?: s.activeHostIp
+        val saved = SavedCastStore.save(
+            context = context,
+            profile = SavedCastProfile(
+                ssid = ssid,
+                deviceFingerprint = fp,
+                adapterKey = adapterKey,
+                shortLabel = label,
+                hostIp = hostIp,
+                services = s.activeServices
+            )
+        )
+        if (saved) {
+            updateState(context) { it.copy(activeTarget = label, activeShortLabel = label) }
+        }
+        return Bundle().apply {
+            putBoolean(CastBridgeContract.KEY_OK, saved)
+        }
+    }
+
+    private fun updateState(context: Context, transform: (CastBridgeState) -> CastBridgeState) {
+        val next = synchronized(lock) {
+            transform(state).also { state = it }
+        }
+        runCatching {
+            context.contentResolver.notifyChange(CastBridgeContract.STATE_URI, null)
+        }
+        // Keep compiler happy about unused variable
+        if (next.phase.isEmpty()) Unit
+    }
+
+    private fun Bundle.putError(
+        code: String,
+        title: String,
+        explanation: String,
+        fixAction: String,
+        fixLabel: String
+    ) {
+        putString(CastBridgeContract.KEY_ERROR_CODE, code)
+        putString(CastBridgeContract.KEY_ERROR_TITLE, title)
+        putString(CastBridgeContract.KEY_ERROR_EXPLANATION, explanation)
+        putString(CastBridgeContract.KEY_ERROR_FIX_ACTION, fixAction)
+        putString(CastBridgeContract.KEY_ERROR_FIX_LABEL, fixLabel)
+    }
+
+    private fun errorBundle(
+        code: String,
+        title: String,
+        explanation: String,
+        fixAction: String,
+        fixLabel: String
+    ): Bundle = Bundle().apply {
+        putBoolean(CastBridgeContract.KEY_OK, false)
+        putError(code, title, explanation, fixAction, fixLabel)
+    }
+}

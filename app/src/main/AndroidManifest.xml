@@ -24,6 +24,16 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Signature-gated IPC permission for EntropicUI Cast dropdown -->
+    <permission
+        android:name="com.entropic.cast.permission.CONTROL_CAST"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.entropic.cast.permission.CONTROL_CAST" />
+
+    <queries>
+        <package android:name="com.entropic.ui" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -48,6 +58,28 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".bridge.CastPermissionTrampolineActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:permission="com.entropic.cast.permission.CONTROL_CAST"
+            android:theme="@style/Theme.EntropicCast.Trampoline" />
+
+        <provider
+            android:name=".bridge.CastBridgeProvider"
+            android:authorities="com.entropic.cast.provider"
+            android:exported="true" />
+
+        <receiver
+            android:name=".bridge.CastStopReceiver"
+            android:exported="true"
+            android:permission="com.entropic.cast.permission.CONTROL_CAST">
+            <intent-filter>
+                <action android:name="com.entropic.cast.action.STOP_CAST" />
+            </intent-filter>
+        </receiver>
 
         <service
             android:name=".capture.ScreenCaptureService"

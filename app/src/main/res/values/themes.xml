@@ -13,4 +13,10 @@
         <item name="android:editTextColor">@color/datum_ink</item>
         <item name="android:textColorHint">@color/datum_ink_muted</item>
     </style>
+
+    <style name="Theme.EntropicCast.Trampoline" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>
