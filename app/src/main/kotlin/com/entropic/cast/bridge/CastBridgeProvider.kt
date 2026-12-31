@@ -31,6 +31,11 @@ class CastBridgeProvider : ContentProvider() {
         sortOrder: String?
     ): Cursor? {
         if (uriMatcher.match(uri) != CODE_STATE) return null
+        val ctx = context ?: return null
+        val isSelf = Binder.getCallingUid() == Process.myUid()
+        if (!isSelf && ctx.checkCallingPermission(CastBridgeContract.PERMISSION_CONTROL) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("Caller requires ${CastBridgeContract.PERMISSION_CONTROL}")
+        }
         val s = CastBridgeRuntime.currentState()
         val cursor = MatrixCursor(STATE_COLUMNS)
         cursor.addRow(
@@ -55,7 +60,7 @@ class CastBridgeProvider : ContentProvider() {
                 s.errorFixLabel
             )
         )
-        context?.contentResolver?.let { cursor.setNotificationUri(it, CastBridgeContract.STATE_URI) }
+        cursor.setNotificationUri(ctx.contentResolver, CastBridgeContract.STATE_URI)
         return cursor
     }
 

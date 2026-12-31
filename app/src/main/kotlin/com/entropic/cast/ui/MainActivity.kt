@@ -126,6 +126,11 @@ class MainActivity : Activity() {
     private var activeBrowserQrUrl: String? = null
     private var pendingCaptureAction: PendingCaptureAction? = null
 
+    // Deck/target generation the pending capture consent was opened against; a probe refresh
+    // bumps it so the stale action is dropped instead of dispatched post-grant (L-44).
+    private var probeGen = 0
+    private var pendingCaptureGen = 0
+
     private var lanReceivers: List<LanReceiver> = emptyList()
     private var lastLanHost: String = ""
     private var lastLanPorts: Set<Int> = emptySet()
@@ -765,7 +770,8 @@ class MainActivity : Activity() {
         appendLog(
             ProbeLogEntry(
                 System.currentTimeMillis(), ProbeLevel.STEP, "PROBE",
-                "Run Probe: ssid=${link.ssid.ifBlank { "?" }} ip=${link.phoneIp.ifBlank { "?" }} gw=${link.gatewayIp.ifBlank { "?" }} internet=${link.hasInternet} lanBind=$lanBound"
+                // Network names are personal; only log SSID presence, never the value (M-20).
+                "Run Probe: ssid=${if (link.ssid.isBlank()) "?" else "<redacted>"} ip=${link.phoneIp.ifBlank { "?" }} gw=${link.gatewayIp.ifBlank { "?" }} internet=${link.hasInternet} lanBind=$lanBound"
             )
         )
         // Non-blocking read-only Wi-Fi Direct / Miracast peer scan (spots Kindlink / Miracast TVs nearby)
@@ -813,7 +819,13 @@ class MainActivity : Activity() {
         statusLabel.text = "Scanning Wi-Fi for displays..."
         lanScanner.scan { found, note ->
             postUi {
-                if (note == "LAN scan already running") return@postUi
+                if (note == "LAN scan already running") {
+                    // Another scan was already in flight; release the probe flag so the primary
+                    // button does not stay stuck on "Probing display..." forever.
+                    probingNow = false
+                    refreshPrimaryButton()
+                    return@postUi
+                }
                 val link = wifiManager.inspectActiveWifiLink()
                 val excludeGw = if (link.hasInternet) link.gatewayIp else ""
                 for (rx in found) knownDisplays.remember(rx, excludeGatewayIp = excludeGw)
@@ -906,6 +918,7 @@ class MainActivity : Activity() {
         probingNow = true
         activeLaunch = null
         activeBrowserQrUrl = null
+        probeGen++
         lastConduitUi = conduit.clearCurrentTarget(label)
         homeStage = HomeStage.IDLE
         selectTab(CastNavSlot.PROBE)
@@ -963,6 +976,7 @@ class MainActivity : Activity() {
                 return
             }
             pendingCaptureAction = action
+            pendingCaptureGen = probeGen
             try {
                 @Suppress("DEPRECATION")
                 startActivityForResult(mpMgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
@@ -1195,7 +1209,12 @@ class MainActivity : Activity() {
                     return@postUi
                 }
                 if (action != null) {
-                    dispatchLaunchAction(action)
+                    if (probeGen != pendingCaptureGen) {
+                        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAPTURE", "Probe refreshed during consent — action cancelled"))
+                        Toast.makeText(this, "Probe refreshed during consent — action cancelled", Toast.LENGTH_SHORT).show()
+                    } else {
+                        dispatchLaunchAction(action)
+                    }
                 }
             }
         }, "capture-hub-init").apply { isDaemon = true; start() }
@@ -1497,6 +1516,7 @@ class MainActivity : Activity() {
             settingsPane.setLanStatus("Wi-Fi switched — tap Run Probe or Scan LAN")
             if (!castHandler.isBusy() && !probingNow) {
                 activeLaunch = null
+                probeGen++
                 lastConduitUi = conduit.clearCurrentTarget(link.ssid.ifBlank { "OS Wi-Fi synced" })
                 homeStage = HomeStage.IDLE
                 refreshHomeStage()
@@ -1557,7 +1577,8 @@ class MainActivity : Activity() {
             if (fromCallback || hadPrevious) {
                 val msg = if (link.connected) {
                     val kind = if (link.hasInternet) "WLAN" else "Direct SoftAP"
-                    "OS Wi-Fi synced ($kind): ssid=${link.ssid} ip=${link.phoneIp} gw=${link.gatewayIp.ifBlank { "-" }}"
+                    // SSID is personal and reaches the public Downloads master log; log presence only (M-20).
+                    "OS Wi-Fi synced ($kind): ssid=${if (link.ssid.isBlank()) "-" else "<redacted>"} ip=${link.phoneIp} gw=${link.gatewayIp.ifBlank { "-" }}"
                 } else {
                     "OS Wi-Fi disconnected"
                 }
@@ -1568,12 +1589,15 @@ class MainActivity : Activity() {
     }
 
     private fun inspectEncoders() {
-        val best = CodecToolbox.discoverVideoEncoders(CodecToolbox.MIME_AVC, 1280, 720).firstOrNull()
-        val txt = if (best != null) {
-            val tag = if (best.isHardware) "HW" else "SW"
-            "H.264 $tag: ${best.name} (hw=${best.isHardware}, lowLat=${best.isLowLatency})"
-        } else "H.264: no encoder reported by MediaCodecList"
-        settingsPane.updateEncoderInfo(txt)
+        // MediaCodecList(ALL_CODECS) is a heavyweight cross-process query; never run it on the main thread.
+        Thread({
+            val best = CodecToolbox.discoverVideoEncoders(CodecToolbox.MIME_AVC, 1280, 720).firstOrNull()
+            val txt = if (best != null) {
+                val tag = if (best.isHardware) "HW" else "SW"
+                "H.264 $tag: ${best.name} (hw=${best.isHardware}, lowLat=${best.isLowLatency})"
+            } else "H.264: no encoder reported by MediaCodecList"
+            postUi { settingsPane.updateEncoderInfo(txt) }
+        }, "encoder-inspect").apply { isDaemon = true; start() }
     }
 
     private fun updateVectorUi(v: ReceiverVector) {

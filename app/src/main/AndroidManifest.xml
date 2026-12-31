@@ -10,8 +10,9 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <!--
-        Android 13-16 (API 33-36) STILL REQUIRE ACCESS_FINE_LOCATION for
-        WifiManager.startScan() and WifiManager.getScanResults().
+        ACCESS_FINE_LOCATION is consumed by WifiManager.getConnectionInfo() (current SSID),
+        which API 33-36 gate on location permission, and by pre-33 WifiP2p (Wi-Fi Direct /
+        Miracast sink) discovery.
         Do NOT cap this with maxSdkVersion="32".
     -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -70,7 +71,8 @@
         <provider
             android:name=".bridge.CastBridgeProvider"
             android:authorities="com.entropic.cast.provider"
-            android:exported="true" />
+            android:exported="true"
+            android:readPermission="com.entropic.cast.permission.CONTROL_CAST" />
 
         <receiver
             android:name=".bridge.CastStopReceiver"

@@ -9,8 +9,16 @@ import android.content.Intent
  */
 class CastStopReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action == CastBridgeContract.ACTION_STOP_CAST) {
-            CastBridgeRuntime.stopCast(context, "Stopped from EntropicUI rail")
-        }
+        if (intent?.action != CastBridgeContract.ACTION_STOP_CAST) return
+        // stopCast joins the capture-hub teardown thread (up to ~1.5s); keep it off the main
+        // thread and hold the broadcast alive via goAsync() until the work finishes.
+        val pending = goAsync()
+        Thread({
+            try {
+                CastBridgeRuntime.stopCast(context, "Stopped from EntropicUI rail")
+            } finally {
+                pending.finish()
+            }
+        }, "cast-stop-rail").apply { isDaemon = true; start() }
     }
 }
