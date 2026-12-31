@@ -342,7 +342,9 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
             )
         }
-        if (!vec.drmWallDetected) {
+        // Universal Browser (QR) is only viable on a shared WLAN (never on a direct SoftAP HDMI dongle with no browser)
+        val isDirectSoftAp = vec.wifiConnected && !vec.hasInternet
+        if (!vec.drmWallDetected && !isDirectSoftAp) {
             out += CastRecipe(
                 id = "CTRL_UNIVERSAL_BROWSER_QR",
                 slot = CastSlot.TALK,
@@ -351,7 +353,12 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 shortLabelTag = "Universal Browser (QR)",
                 description = "Displays offline QR + LAN URL for any TV, Fire TV Silk, console, or PC browser.",
                 orderHint = 45,
-                requires = { v, caps -> CastCapToken.AUTH_OPEN in caps && !v.drmWallDetected },
+                requires = { v, caps ->
+                    CastCapToken.AUTH_OPEN in caps &&
+                        CastCapToken.LINK_SOFTAP_UNVALIDATED !in caps &&
+                        !v.drmWallDetected &&
+                        !(v.wifiConnected && !v.hasInternet)
+                },
                 provides = setOf(CastCapToken.CTRL_UNIVERSAL_QR),
                 talkProtocol = TalkProtocol.UNIVERSAL_BROWSER_QR,
                 automationTier = AutomationTier.MANUAL_ACTION,
@@ -395,7 +402,8 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 add(CastCapToken.CONSTR_SUPPORTS_TS_LIVE)
             }
             if (vec.dlnaAdvertisesRtsp) add(CastCapToken.CONSTR_SUPPORTS_RTSP)
-            if (vec.dlnaAdvertisesMp4 && !vec.hasLegacyMicroStack) add(CastCapToken.CONSTR_SUPPORTS_FMP4_HTTP)
+            // Note: Do NOT add CONSTR_SUPPORTS_FMP4_HTTP to UPnP DLNA pull — Android Stagefright MPEG4Extractor
+            // stalls in TRANSITIONING on endless chunked fMP4 without Content-Length (keep fMP4 for Cast CC1AD845 MSE).
         }
 
         return listOf(

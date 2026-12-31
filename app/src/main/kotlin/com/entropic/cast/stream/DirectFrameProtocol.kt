@@ -80,6 +80,30 @@ object DirectFrameProtocol {
     fun computeHighResCaptureSize(contentW: Int, contentH: Int): Pair<Int, Int> =
         computeCaptureSize(contentW, contentH, maxPixels = HIGH_RES_MAX_PIXELS, maxDim = HIGH_RES_MAX_DIM)
 
+    /**
+     * Fits the phone's exact aspect ratio inside the TV browser's physical viewport (`viewportW x viewportH`)
+     * while respecting [HIGH_RES_MAX_PIXELS] and [HIGH_RES_MAX_DIM]. Avoids sending 1664px-tall frames to a
+     * 748px-tall TV browser (which wastes 4x bandwidth and forces blurry low-quality compression).
+     */
+    fun computeViewportFitCaptureSize(
+        contentW: Int,
+        contentH: Int,
+        viewportW: Int,
+        viewportH: Int,
+        maxPixels: Int = HIGH_RES_MAX_PIXELS,
+        maxDim: Int = HIGH_RES_MAX_DIM
+    ): Pair<Int, Int> {
+        val cw = contentW.coerceAtLeast(240)
+        val ch = contentH.coerceAtLeast(240)
+        val (baseW, baseH) = computeCaptureSize(cw, ch, maxPixels = maxPixels, maxDim = maxDim)
+        if (viewportW < 320 || viewportH < 240) return baseW to baseH
+        val fitScale = minOf(1.0, viewportW.toDouble() / baseW.toDouble(), viewportH.toDouble() / baseH.toDouble())
+        if (fitScale >= 0.98) return baseW to baseH
+        val w = align8((baseW * fitScale).roundToInt()).coerceIn(240, maxDim)
+        val h = align8((baseH * fitScale).roundToInt()).coerceIn(240, maxDim)
+        return w to h
+    }
+
     private fun align8(v: Int): Int = ((v + 4) / 8) * 8
 
     /** Packs a 12-byte EntropicDirect frame header + JPEG payload into a single WebSocket binary frame. */

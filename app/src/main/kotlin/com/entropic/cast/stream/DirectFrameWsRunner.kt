@@ -75,6 +75,8 @@ object DirectFrameWsRunner {
 
         val pacing = DirectFrameProtocol.PacingController(initialQuality = 82)
         val clientSupportsWebp = AtomicBoolean(false)
+        val clientViewportW = java.util.concurrent.atomic.AtomicInteger(0)
+        val clientViewportH = java.util.concurrent.atomic.AtomicInteger(0)
         val bufferedOut = BufferedOutputStream(out, 32 * 1024)
 
         var txBytesTotal = 0L
@@ -105,7 +107,7 @@ object DirectFrameWsRunner {
             txBytesTotal += bytes.size
         }
 
-        // RX thread: handles browser Paint-ACKs (instant wakeup!), Ping/Pong, Close, and WebP/WebRTC capability telemetry
+        // RX thread: handles browser Paint-ACKs (instant wakeup!), Ping/Pong, Close, and WebP/viewport capability telemetry
         val rxThread = Thread({
             try {
                 while (!stopped.get() && isServerRunning() && !sock.isClosed) {
@@ -126,6 +128,16 @@ object DirectFrameWsRunner {
                             SessionTimeline.rx("WS_DIRECT_CLIENT", msg, connId)
                             if (msg.contains("\"webp\":true")) {
                                 clientSupportsWebp.set(true)
+                            }
+                            if (msg.contains("\"vw\":")) {
+                                val vw = Regex("\"vw\":(\\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                                val vh = Regex("\"vh\":(\\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                                val dpr = Regex("\"dpr\":([0-9.]+)").find(msg)?.groupValues?.get(1)?.toDoubleOrNull()?.coerceIn(1.0, 2.5) ?: 1.0
+                                if (vw >= 320 && vh >= 240) {
+                                    clientViewportW.set((vw * dpr).toInt().coerceAtMost(DirectFrameProtocol.HIGH_RES_MAX_DIM))
+                                    clientViewportH.set((vh * dpr).toInt().coerceAtMost(DirectFrameProtocol.HIGH_RES_MAX_DIM))
+                                    wakeLock.withLock { wakeCond.signalAll() }
+                                }
                             }
                             if (msg.contains("\"webrtc\"") || msg.startsWith("first_paint:")) {
                                 onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "ENTROPIC_DIRECT", msg))
@@ -257,7 +269,7 @@ object DirectFrameWsRunner {
         try {
             val useRealScreen = if (wantScreen && captureHub != null) {
                 val (cw, ch) = captureHub.capturedContentSize()
-                val (w, h) = DirectFrameProtocol.computeHighResCaptureSize(cw, ch)
+                val (w, h) = DirectFrameProtocol.computeViewportFitCaptureSize(cw, ch, clientViewportW.get(), clientViewportH.get())
                 openLiveReader(w, h)
             } else {
                 capW = 1280
@@ -295,29 +307,51 @@ object DirectFrameWsRunner {
             var lastSentFramesStat = 0L
             var lastObservedContentW = captureHub?.capturedContentSize()?.first ?: capW
             var lastObservedContentH = captureHub?.capturedContentSize()?.second ?: capH
+            var lastAppliedViewportW = clientViewportW.get()
+            var lastAppliedViewportH = clientViewportH.get()
             var pendingResizeAtMs = 0L
 
             while (!stopped.get() && isServerRunning() && !sock.isClosed && !revoked.get()) {
                 val nowMs = SystemClock.elapsedRealtime()
 
-                // Seamless portrait <-> landscape adaptation when the phone rotates
+                // Seamless portrait <-> landscape & TV browser viewport adaptation
                 if (useRealScreen && captureHub != null) {
                     val (cw, ch) = captureHub.capturedContentSize()
-                    if (cw != lastObservedContentW || ch != lastObservedContentH) {
-                        if (pendingResizeAtMs == 0L) {
-                            pendingResizeAtMs = nowMs
-                        } else if (nowMs - pendingResizeAtMs >= 250L) {
+                    val vpW = clientViewportW.get()
+                    val vpH = clientViewportH.get()
+                    val viewportChanged = vpW > 0 && vpH > 0 && (vpW != lastAppliedViewportW || vpH != lastAppliedViewportH)
+                    val contentChanged = cw != lastObservedContentW || ch != lastObservedContentH
+                    if (viewportChanged || contentChanged) {
+                        if (viewportChanged) {
+                            lastAppliedViewportW = vpW
+                            lastAppliedViewportH = vpH
                             lastObservedContentW = cw
                             lastObservedContentH = ch
                             pendingResizeAtMs = 0L
-                            val (nw, nh) = DirectFrameProtocol.computeHighResCaptureSize(cw, ch)
+                            val (nw, nh) = DirectFrameProtocol.computeViewportFitCaptureSize(cw, ch, vpW, vpH)
                             if (nw != capW || nh != capH) {
                                 if (openLiveReader(nw, nh)) {
                                     hasSentFirstFull = false
                                     settleNeeded = false
                                     pacing.reset()
                                     sendTextFrame("""{"type":"meta","w":$capW,"h":$capH,"mode":"direct_v2"}""")
-                                    SessionTimeline.state("WS_DIRECT_RESIZE", "Adapted HD capture to ${capW}x${capH} (content=${cw}x${ch})", connId)
+                                    SessionTimeline.state("WS_DIRECT_RESIZE", "Fitted HD capture to TV viewport ${vpW}x${vpH} -> ${capW}x${capH} (content=${cw}x${ch})", connId)
+                                }
+                            }
+                        } else if (pendingResizeAtMs == 0L) {
+                            pendingResizeAtMs = nowMs
+                        } else if (nowMs - pendingResizeAtMs >= 250L) {
+                            lastObservedContentW = cw
+                            lastObservedContentH = ch
+                            pendingResizeAtMs = 0L
+                            val (nw, nh) = DirectFrameProtocol.computeViewportFitCaptureSize(cw, ch, vpW, vpH)
+                            if (nw != capW || nh != capH) {
+                                if (openLiveReader(nw, nh)) {
+                                    hasSentFirstFull = false
+                                    settleNeeded = false
+                                    pacing.reset()
+                                    sendTextFrame("""{"type":"meta","w":$capW,"h":$capH,"mode":"direct_v2"}""")
+                                    SessionTimeline.state("WS_DIRECT_RESIZE", "Adapted HD capture to ${capW}x${capH} (content=${cw}x${ch}, vp=${vpW}x${vpH})", connId)
                                 }
                             }
                         }

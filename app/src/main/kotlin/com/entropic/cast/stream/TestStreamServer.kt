@@ -787,8 +787,8 @@ class TestStreamServer(
 <title>EntropicDirect Mirror</title>
 <style>
 html,body{margin:0;padding:0;width:100vw;height:100vh;overflow:hidden;background:#000;color:#eceae4;font-family:monospace;}
-#wrap{position:fixed;left:0;top:0;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center;background:#000;}
-canvas{display:block;background:#000;image-rendering:auto;}
+#wrap{position:fixed;left:0;top:0;width:100vw;height:100vh;overflow:hidden;background:#000;}
+canvas{position:fixed;left:50%;top:50%;-webkit-transform:translate(-50%,-50%);transform:translate(-50%,-50%);display:block;background:#000;image-rendering:auto;}
 #st{position:fixed;left:18px;top:18px;padding:8px 12px;background:rgba(17,18,20,0.88);border:1px solid #e05a2b;font-size:16px;z-index:9;}
 </style>
 </head>
@@ -816,11 +816,15 @@ canvas{display:block;background:#000;image-rendering:auto;}
   }
   function fitCanvas(w,h){
     if(w<=0||h<=0)return;
-    if(c.width!==w||c.height!==h){c.width=w;c.height=h;}
+    if(c.width!==w||c.height!==h){
+      c.width=w;
+      c.height=h;
+      pendingTiles=[];
+    }
     var vw=window.innerWidth||1920,vh=window.innerHeight||1080;
     var sc=Math.min(vw/w,vh/h);
-    c.style.width=Math.round(w*sc)+'px';
-    c.style.height=Math.round(h*sc)+'px';
+    c.style.width=Math.max(1,Math.round(w*sc))+'px';
+    c.style.height=Math.max(1,Math.round(h*sc))+'px';
   }
   window.addEventListener('resize',function(){fitCanvas(c.width,c.height);});
   function probeWebp(cb){
@@ -840,14 +844,20 @@ canvas{display:block;background:#000;image-rendering:auto;}
     img.onload=function(){
       var decMs=Date.now()-t0;
       var paint=function(){
-        if(isFull&&(c.width!==job.w||c.height!==job.h)){fitCanvas(job.w,job.h);}
-        ctx.drawImage(img,job.x,job.y,job.w,job.h);
+        var nw=img.naturalWidth||img.width||job.w;
+        var nh=img.naturalHeight||img.height||job.h;
+        if(isFull){
+          if(c.width!==nw||c.height!==nh){fitCanvas(nw,nh);}
+          ctx.drawImage(img,0,0,nw,nh);
+        }else if(job.x+nw<=c.width&&job.y+nh<=c.height){
+          ctx.drawImage(img,job.x,job.y,nw,nh);
+        }
         URL.revokeObjectURL(url);
         sendAck(job.fid,decMs);
         if(!firstPainted){
           firstPainted=true;
           setSt('',true);
-          sendText('first_paint:'+job.w+'x'+job.h+' decMs='+decMs+' mime='+mime);
+          sendText('first_paint:'+nw+'x'+nh+' decMs='+decMs+' mime='+mime);
         }
         decoding=false;
         drainNext();
@@ -889,6 +899,7 @@ canvas{display:block;background:#000;image-rendering:auto;}
         ua:(navigator.userAgent||'').slice(0,96),
         vw:window.innerWidth||0,
         vh:window.innerHeight||0,
+        dpr:window.devicePixelRatio||1,
         webp:hasWebp,
         webrtc:hasRtc,
         bitmap:hasBmp

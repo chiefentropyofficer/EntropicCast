@@ -65,7 +65,10 @@ fun main() {
     verifyAllValid("Andowl", andowl, andowlTop)
     assertMatrix("1. Andowl #1 is AirPlay Classic", andowlTop.firstOrNull()?.recipes?.get(CastSlot.TALK)?.id == "CTRL_AIRPLAY_CLASSIC_7000" && andowlTop.firstOrNull()?.recipes?.get(CastSlot.PACK)?.id == "CONT_AIRPLAY_128B_BOOTUS", "${andowlTop.map { it.diversityGroupKey() }}")
     assertMatrix("1. Andowl #2 is Sized 1h MPEG-TS", andowlTop.getOrNull(1)?.recipes?.get(CastSlot.PACK)?.id == "CONT_MPEGTS_SIZED_1H", "${andowlTop.map { it.diversityGroupKey() }}")
-    assertMatrix("1. Andowl excludes RTSP & Fast 1s HLS on MicroStack", andowlRes.candidates.none { it.recipes[CastSlot.PACK]?.id in setOf("CONT_RTSP_RTP_H264", "CONT_HLS_FAST_1S") })
+    assertMatrix("1. Andowl excludes RTSP, Fast 1s HLS, and Universal Browser QR on SoftAP", andowlRes.candidates.none {
+        it.recipes[CastSlot.PACK]?.id in setOf("CONT_RTSP_RTP_H264", "CONT_HLS_FAST_1S") ||
+            it.recipes[CastSlot.TALK]?.id == "CTRL_UNIVERSAL_BROWSER_QR"
+    })
 
     // 2. Samsung UA40N5300 Tizen
     val samsung = SinkVector(
@@ -160,12 +163,14 @@ fun main() {
     val jvcHttpTop = CastCubeCompiler.pickTopDistinct(jvcHttpRes.candidates, 3)
     verifyAllValid("JVC-HTTP", jvcHttp, jvcHttpTop)
     assertMatrix(
-        "4. JVC HTTP-only excludes unadvertised RTSP & solves Live TS -> Fast HLS -> Live fMP4",
+        "4. JVC HTTP-only excludes RTSP & chunked fMP4, solving Live TS -> Fast HLS -> Sized 1h TS",
         jvcHttpTop.map { it.diversityGroupKey() } == listOf(
             "CTRL_UPNP_AVTRANSPORT:MPEG_TS_LIVE_ENDLESS",
             "CTRL_UPNP_AVTRANSPORT:HLS_LIVE",
-            "CTRL_UPNP_AVTRANSPORT:FMP4_HTTP_LIVE"
-        ) && jvcHttpRes.candidates.none { it.recipes[CastSlot.PACK]?.id == "CONT_RTSP_RTP_H264" },
+            "CTRL_UPNP_AVTRANSPORT:MPEG_TS_SIZED_1H"
+        ) && jvcHttpRes.candidates.none {
+            it.recipes[CastSlot.PACK]?.id in setOf("CONT_RTSP_RTP_H264", "CONT_FMP4_HTTP_CORS")
+        },
         "${jvcHttpTop.map { it.diversityGroupKey() }}"
     )
 

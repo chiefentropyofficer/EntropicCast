@@ -515,6 +515,20 @@ fun main() {
     runDefect9RtcpPerPacketSsrcTests()
     runDefect10SupportsHapTransientTests()
 
+    // Hardware regression: DirectFrameProtocol.computeViewportFitCaptureSize fits Tizen 1536x748 without squashing
+    val (pW, pH) = com.entropic.cast.stream.DirectFrameProtocol.computeViewportFitCaptureSize(1080, 2340, 1536, 748)
+    assertReg(
+        "HW-1: Portrait 1080x2340 fitted to Tizen 1536x748 stays 8-aligned, <=748px tall, preserves aspect",
+        pW % 8 == 0 && pH % 8 == 0 && pH <= 752 && pW < pH && kotlin.math.abs((pW.toDouble() / pH) - (1080.0 / 2340.0)) < 0.03,
+        "${pW}x${pH}"
+    )
+    val (lW, lH) = com.entropic.cast.stream.DirectFrameProtocol.computeViewportFitCaptureSize(2340, 1080, 1536, 748)
+    assertReg(
+        "HW-1: Landscape 2340x1080 fitted to Tizen 1536x748 stays 8-aligned, <=1536x748, preserves aspect",
+        lW % 8 == 0 && lH % 8 == 0 && lW <= 1536 && lH <= 752 && lW > lH && kotlin.math.abs((lW.toDouble() / lH) - (2340.0 / 1080.0)) < 0.03,
+        "${lW}x${lH}"
+    )
+
     println(if (regFailures == 0) "AUDIT_DEFECT_REGRESSION G0: ALL PASS" else "AUDIT_DEFECT_REGRESSION G0: $regFailures FAILURE(S)")
     if (regFailures > 0) kotlin.system.exitProcess(1)
 }
