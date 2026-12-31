@@ -161,6 +161,7 @@ class DlnaControl(
                 }
                 val port = getLocalPort()
                 val streamUrl = if (isRtsp) rtspUrl!! else "http://$phoneIp:$port$path"
+                val safeStreamUrl = xmlEscape(streamUrl)
                 var ctrlUrl = ir.talk.avTransportControlUrl.takeIf { it.isNotBlank() }
                     ?: "http://$targetHost:60099/AVTransport/control"
                 lastResolvedHost = targetHost
@@ -198,7 +199,7 @@ class DlnaControl(
 
                 val fetchesBefore = getClientFetchCount()
                 log(ProbeLevel.STEP, "DLNA_CAST", "Pipeline IR [${ir.irHash}] -> $ctrlUrl ($streamUrl, mime=$mime, didl=${ir.pack.didlMode.name})")
-                val setUriSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>$streamUrl</CurrentURI><CurrentURIMetaData>$didl</CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>"""
+                val setUriSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>$safeStreamUrl</CurrentURI><CurrentURIMetaData>$didl</CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>"""
                 var reply = dlnaMonitor.postSoapLogged(
                     ctrlUrl,
                     "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI",
@@ -484,6 +485,7 @@ class DlnaControl(
                 val resExtraAttrs = tsProfile?.didlResSizeAndDurationAttrs().orEmpty()
                 val port = getLocalPort()
                 val streamUrl = "http://$phoneIp:$port$path"
+                val safeStreamUrl = xmlEscape(streamUrl)
                 var ctrlUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/control"
                 lastResolvedHost = targetHost
                 lastResolvedControlUrl = ctrlUrl
@@ -491,7 +493,7 @@ class DlnaControl(
                 log(ProbeLevel.STEP, "DLNA_CAST", "Initiating DLNA test cast (mode=$mode) -> $ctrlUrl ($streamUrl)")
                 val didl = """&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="entropic_1" parentID="0" restricted="1"&gt;&lt;dc:title&gt;EntropicCast Live&lt;/dc:title&gt;&lt;upnp:class&gt;$itemClass&lt;/upnp:class&gt;&lt;res protocolInfo="$dlnaProfile"$resExtraAttrs&gt;$streamUrl&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"""
 
-                val setUriSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>$streamUrl</CurrentURI><CurrentURIMetaData>$didl</CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>"""
+                val setUriSoap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>$safeStreamUrl</CurrentURI><CurrentURIMetaData>$didl</CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>"""
                 var reply = dlnaMonitor.postSoapLogged(
                     ctrlUrl,
                     "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI",
@@ -564,6 +566,14 @@ class DlnaControl(
     private fun log(level: ProbeLevel, tag: String, message: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
     }
+
+    /** L-23: minimal XML escaping for text interpolated into SOAP bodies (CurrentURI). */
+    private fun xmlEscape(s: String): String = s
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
 
     companion object {
         private const val STOP_SOAP = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:Stop></s:Body></s:Envelope>"""

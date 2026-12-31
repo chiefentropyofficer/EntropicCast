@@ -77,6 +77,7 @@ object DirectFrameWsRunner {
 
         val stopped = AtomicBoolean(false)
         val revoked = AtomicBoolean(false)
+        val oversizedFrame = AtomicBoolean(false)
         val writeLock = ReentrantLock()
         val wakeLock = ReentrantLock()
         val wakeCond = wakeLock.newCondition()
@@ -162,6 +163,10 @@ object DirectFrameWsRunner {
                         }
                     }
                 }
+            } catch (_: IllegalStateException) {
+                // Oversized frame (payload above readFrame's cap): fail with a proper
+                // RFC 6455 §7.4.1 1009 close instead of a bare TCP teardown.
+                oversizedFrame.set(true)
             } catch (_: Throwable) {
                 // Socket closed cleanly or peer reset
             } finally {
@@ -276,10 +281,20 @@ object DirectFrameWsRunner {
         }
 
         try {
-            val useRealScreen = if (wantScreen && captureHub != null) {
+            var useRealScreen = if (wantScreen && captureHub != null) {
                 val (cw, ch) = captureHub.capturedContentSize()
                 val (w, h) = DirectFrameProtocol.computeViewportFitCaptureSize(cw, ch, clientViewportW.get(), clientViewportH.get())
-                openLiveReader(w, h)
+                if (openLiveReader(w, h)) {
+                    true
+                } else {
+                    // M-8: attach failed — degrade to pattern mode instead of busy-spinning with the
+                    // stale 1488x840 field defaults, unallocated buffers, and a bogus meta size.
+                    capW = 1280
+                    capH = 720
+                    allocatePixelBuffers(capW, capH)
+                    onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "ENTROPIC_DIRECT", "Live reader attach failed at startup - serving test pattern"))
+                    false
+                }
             } else {
                 capW = 1280
                 capH = 720
@@ -307,6 +322,7 @@ object DirectFrameWsRunner {
             var patternSeq = 0L
             var hasSentFirstFull = false
             var settleNeeded = false
+            var consecutiveNullDirty = 0
             var lastMotionMs = 0L
             var lastSendMs = 0L
             var lastFullFrameMs = 0L
@@ -319,6 +335,35 @@ object DirectFrameWsRunner {
             var lastAppliedViewportW = clientViewportW.get()
             var lastAppliedViewportH = clientViewportH.get()
             var pendingResizeAtMs = 0L
+
+            // M-8: a failed re-attach must never silently freeze the stream — retry once at the
+            // previous reader dimensions, then degrade to pattern mode.
+            fun tryReaderResize(nw: Int, nh: Int, resizeLog: () -> String) {
+                val prevW = capW
+                val prevH = capH
+                if (openLiveReader(nw, nh)) {
+                    hasSentFirstFull = false
+                    settleNeeded = false
+                    pacing.reset()
+                    sendTextFrame("""{"type":"meta","w":$capW,"h":$capH,"mode":"direct_v2"}""")
+                    SessionTimeline.state("WS_DIRECT_RESIZE", resizeLog(), connId)
+                    return
+                }
+                if (openLiveReader(prevW, prevH)) {
+                    hasSentFirstFull = false
+                    settleNeeded = false
+                    pacing.reset()
+                    SessionTimeline.state("WS_DIRECT_RESIZE", "Reopened reader at previous ${prevW}x${prevH} after failed resize to ${nw}x${nh}", connId)
+                    return
+                }
+                useRealScreen = false
+                capW = 1280
+                capH = 720
+                allocatePixelBuffers(capW, capH)
+                sendTextFrame("""{"type":"meta","w":$capW,"h":$capH,"mode":"direct_v2"}""")
+                SessionTimeline.state("WS_DIRECT_RESIZE", "Reader reopen failed - degraded to test pattern ${capW}x${capH}", connId)
+                onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "ENTROPIC_DIRECT", "Live reader lost after resize - serving test pattern"))
+            }
 
             while (!stopped.get() && isServerRunning() && !sock.isClosed && !revoked.get()) {
                 val nowMs = SystemClock.elapsedRealtime()
@@ -339,12 +384,8 @@ object DirectFrameWsRunner {
                             pendingResizeAtMs = 0L
                             val (nw, nh) = DirectFrameProtocol.computeViewportFitCaptureSize(cw, ch, vpW, vpH)
                             if (nw != capW || nh != capH) {
-                                if (openLiveReader(nw, nh)) {
-                                    hasSentFirstFull = false
-                                    settleNeeded = false
-                                    pacing.reset()
-                                    sendTextFrame("""{"type":"meta","w":$capW,"h":$capH,"mode":"direct_v2"}""")
-                                    SessionTimeline.state("WS_DIRECT_RESIZE", "Fitted HD capture to TV viewport ${vpW}x${vpH} -> ${capW}x${capH} (content=${cw}x${ch})", connId)
+                                tryReaderResize(nw, nh) {
+                                    "Fitted HD capture to TV viewport ${vpW}x${vpH} -> ${capW}x${capH} (content=${cw}x${ch})"
                                 }
                             }
                         } else if (pendingResizeAtMs == 0L) {
@@ -355,12 +396,8 @@ object DirectFrameWsRunner {
                             pendingResizeAtMs = 0L
                             val (nw, nh) = DirectFrameProtocol.computeViewportFitCaptureSize(cw, ch, vpW, vpH)
                             if (nw != capW || nh != capH) {
-                                if (openLiveReader(nw, nh)) {
-                                    hasSentFirstFull = false
-                                    settleNeeded = false
-                                    pacing.reset()
-                                    sendTextFrame("""{"type":"meta","w":$capW,"h":$capH,"mode":"direct_v2"}""")
-                                    SessionTimeline.state("WS_DIRECT_RESIZE", "Adapted HD capture to ${capW}x${capH} (content=${cw}x${ch}, vp=${vpW}x${vpH})", connId)
+                                tryReaderResize(nw, nh) {
+                                    "Adapted HD capture to ${capW}x${capH} (content=${cw}x${ch}, vp=${vpW}x${vpH})"
                                 }
                             }
                         }
@@ -451,7 +488,7 @@ object DirectFrameWsRunner {
                 val prev = prevPixels ?: continue
                 bmp.getPixels(curr, 0, capW, 0, 0, capW, capH)
 
-                val dirty = if (!hasSentFirstFull) {
+                var dirty = if (!hasSentFirstFull) {
                     DirectFrameProtocol.DirtyRect(0, 0, capW, capH, isFullFrame = true)
                 } else {
                     DirectFrameProtocol.findDirtyRect(prev, curr, capW, capH)
@@ -459,7 +496,17 @@ object DirectFrameWsRunner {
 
                 if (dirty == null) {
                     skippedStaticFrames++
-                    continue
+                    // M-7: findDirtyRect samples every 4th row/col, so a 1-px caret/underline
+                    // blink can fall entirely on unsampled lines and go undetected forever.
+                    // After 8 consecutive misses force the same full-frame path used for the
+                    // first frame / 4-second promotion so the change is eventually mirrored.
+                    if (++consecutiveNullDirty < 8) {
+                        continue
+                    }
+                    consecutiveNullDirty = 0
+                    dirty = DirectFrameProtocol.DirtyRect(0, 0, capW, capH, isFullFrame = true)
+                } else {
+                    consecutiveNullDirty = 0
                 }
 
                 val sendNow = SystemClock.elapsedRealtime()
@@ -542,7 +589,15 @@ object DirectFrameWsRunner {
         } finally {
             stopped.set(true)
             wakeLock.withLock { wakeCond.signalAll() }
-            writeLock.withLock { runCatching { WebSocketServerUtil.writeCloseFrame(bufferedOut) } }
+            writeLock.withLock {
+                runCatching {
+                    if (oversizedFrame.get()) {
+                        WebSocketServerUtil.writeCloseFrame(bufferedOut, 1009, "Frame too large")
+                    } else {
+                        WebSocketServerUtil.writeCloseFrame(bufferedOut)
+                    }
+                }
+            }
             runCatching { sock.close() }
             runCatching { rxThread.join(400L) }
             detachAndCloseReader()
@@ -645,11 +700,12 @@ object DirectFrameWsRunner {
             val baos = ByteArrayOutputStream(64 * 1024)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG)
             var seq = 0L
-            var hasFrame = false
 
             while (isServerRunning() && !sock.isClosed && !revoked.get()) {
                 val bmp = if (useRealScreen) {
-                    if (!imageAvailable && hasFrame) {
+                    if (!imageAvailable) {
+                        // L-26: throttle whenever no frame is pending (including before the first
+                        // frame) — otherwise the loop tight-spins on acquireLatestImage.
                         wakeLock.withLock { runCatching { wakeCond.await(50L, TimeUnit.MILLISECONDS) } }
                         if (!imageAvailable) continue
                     }
@@ -696,7 +752,6 @@ object DirectFrameWsRunner {
                 bufferedOut.write(bytes)
                 bufferedOut.write("\r\n".toByteArray(Charsets.US_ASCII))
                 bufferedOut.flush()
-                hasFrame = true
             }
         } catch (_: Throwable) {
             // Client closed MJPEG stream

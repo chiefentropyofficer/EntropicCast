@@ -333,6 +333,7 @@ class TestStreamServer(
                 var rangeStart = -1L
                 var rangeEnd = -1L
                 var wsKey = ""
+                var wsVersion = ""
                 var isWsUpgrade = false
                 val headers = StringBuilder()
                 while (true) {
@@ -347,6 +348,8 @@ class TestStreamServer(
                         }
                     } else if (x.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
                         wsKey = x.substringAfter(':').trim()
+                    } else if (x.startsWith("Sec-WebSocket-Version:", ignoreCase = true)) {
+                        wsVersion = x.substringAfter(':').trim()
                     } else if (x.startsWith("Upgrade:", ignoreCase = true) && x.contains("websocket", ignoreCase = true)) {
                         isWsUpgrade = true
                     }
@@ -414,6 +417,13 @@ class TestStreamServer(
                             out.flush()
                             return
                         }
+                        if (wsVersion.isNotBlank() && wsVersion != "13") {
+                            // RFC 6455 §4.2.1: only version 13 is supported — decline older draft
+                            // clients with 426 + the supported version instead of upgrading.
+                            out.write("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                            return
+                        }
                         if (!acquireTsEncoderSlot(sock, "$remote:$srcPort", path, connId)) {
                             out.write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                             out.flush()
@@ -448,6 +458,13 @@ class TestStreamServer(
                     path == "/ws/cast" -> {
                         if (!isWsUpgrade || wsKey.isBlank()) {
                             out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            out.flush()
+                            return
+                        }
+                        if (wsVersion.isNotBlank() && wsVersion != "13") {
+                            // RFC 6455 §4.2.1: only version 13 is supported — decline older draft
+                            // clients with 426 + the supported version instead of upgrading.
+                            out.write("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                             out.flush()
                             return
                         }
@@ -1086,7 +1103,7 @@ video{position:fixed;left:0;top:0;width:100vw;height:100vh;object-fit:contain;ba
       }
       var bytes=new Uint8Array(ev.data);
       if(!initChunk){initChunk=bytes;pump();return;}
-      if(q.length>24){q.length=0;}
+      if(q.length>24){q.length=0;sendInfo('{"type":"idr"}');}
       q.push(bytes);
       pump();
     };

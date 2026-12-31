@@ -68,6 +68,9 @@ class RtspH264LiveServer(
         @Volatile var seq: Int = Random.nextInt(1000, 30000)
         @Volatile var baseRtpTs: Long = Random.nextInt(10000, 900000).toLong()
         @Volatile var lastRtpTs: Long = baseRtpTs
+        // L-18: actual first-dispatched RTP timestamp/seq after the IDR wait (for RTP-Info, RFC 2326 §12.33)
+        @Volatile var firstRtpTsSent: Long = -1L
+        @Volatile var firstSeqSent: Int = -1
         @Volatile var sentPackets: Long = 0L
         @Volatile var sentOctets: Long = 0L
         @Volatile var lastSrMs: Long = 0L
@@ -384,9 +387,14 @@ class RtspH264LiveServer(
             if (!cli.playing) continue
             if (cli.waitingFirstIdr && !isKey) continue
             val firstIdrNow = cli.waitingFirstIdr && isKey
-            if (firstIdrNow) cli.waitingFirstIdr = false
-
             val rtpTs = (cli.baseRtpTs + relTs90k) and 0xFFFFFFFFL
+            if (firstIdrNow) {
+                cli.waitingFirstIdr = false
+                // L-18: remember the first actually-dispatched RTP timestamp/seq (the IDR wait
+                // offsets both from the random base) so PLAY's RTP-Info matches the wire.
+                cli.firstRtpTsSent = rtpTs
+                cli.firstSeqSent = cli.seq
+            }
             val (packets, nextSeq) = RtpH264Packetizer.packetizeAccessUnit(
                 nalus = nalus,
                 sps = cachedSps,
@@ -520,20 +528,28 @@ class RtspH264LiveServer(
                         )
                     }
                     "DESCRIBE" -> {
-                        runCatching { csdLatch.await(1_800L, TimeUnit.MILLISECONDS) }
-                        val sps = cachedSps ?: DEFAULT_FALLBACK_SPS
-                        val pps = cachedPps ?: DEFAULT_FALLBACK_PPS
-                        val sdp = RtpH264Packetizer.buildSdp(advertisedIp, sps, pps, activeWidth, activeHeight, activeFps)
-                        val base = "rtsp://$advertisedIp:$boundPort/live/"
-                        val sdpBytes = sdp.toByteArray(Charsets.UTF_8)
-                        val reply = "RTSP/1.0 200 OK\r\n" +
-                            "CSeq: $cseq\r\n" +
-                            "Content-Base: $base\r\n" +
-                            "Content-Type: application/sdp\r\n" +
-                            "Content-Length: ${sdpBytes.size}\r\n\r\n" +
-                            sdp
-                        sendRtspReply(cli, reply)
-                        SessionTimeline.tx("RTSP_SDP", "Sent SDP (${sdpBytes.size}B, realCsd=${cachedSps != null})", connId)
+                        val csdTimedOut = !runCatching { csdLatch.await(1_800L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                        val sps = cachedSps
+                        val pps = cachedPps
+                        if (csdTimedOut || sps == null || pps == null) {
+                            // L-20: never advertise the mismatched 720p fallback SPS/PPS for the
+                            // actual up-to-1080p stream — reply 503 and let the client retry once
+                            // the real encoder CSD is available.
+                            sendRtspReply(cli, "RTSP/1.0 503 Service Unavailable\r\nCSeq: $cseq\r\nRetry-After: 1\r\n\r\n")
+                            SessionTimeline.tx("RTSP_SDP", "CSD not ready - replied 503 Service Unavailable (Retry-After: 1)", connId)
+                        } else {
+                            val sdp = RtpH264Packetizer.buildSdp(advertisedIp, sps, pps, activeWidth, activeHeight, activeFps)
+                            val base = "rtsp://$advertisedIp:$boundPort/live/"
+                            val sdpBytes = sdp.toByteArray(Charsets.UTF_8)
+                            val reply = "RTSP/1.0 200 OK\r\n" +
+                                "CSeq: $cseq\r\n" +
+                                "Content-Base: $base\r\n" +
+                                "Content-Type: application/sdp\r\n" +
+                                "Content-Length: ${sdpBytes.size}\r\n\r\n" +
+                                sdp
+                            sendRtspReply(cli, reply)
+                            SessionTimeline.tx("RTSP_SDP", "Sent SDP (${sdpBytes.size}B, realCsd=${cachedSps != null})", connId)
+                        }
                     }
                     "SETUP" -> {
                         val tr = RtpH264Packetizer.parseRtspTransport(headers["transport"].orEmpty())
@@ -554,16 +570,33 @@ class RtspH264LiveServer(
                             "RTP/AVP;unicast;client_port=${tr.clientRtpPort}-${tr.clientRtcpPort};server_port=${rtpSock.localPort}-${rtcpSock.localPort};ssrc=$ssrcHex"
                         }
                         if (cli !in clients) clients += cli
+                        // L-19: socket read timeout is 30s — advertise 25 so keepalives paced at
+                        // timeout/2 (~12.5s) land well inside the deadline instead of exactly on it.
                         val reply = "RTSP/1.0 200 OK\r\n" +
                             "CSeq: $cseq\r\n" +
                             "Transport: $transportReply\r\n" +
-                            "Session: ${cli.sessionId};timeout=60\r\n\r\n"
+                            "Session: ${cli.sessionId};timeout=25\r\n\r\n"
                         sendRtspReply(cli, reply)
                         SessionTimeline.tx("RTSP_SETUP", transportReply, connId)
                     }
                     "PLAY" -> {
-                        val startSeq = cli.seq
-                        val startTs = cli.baseRtpTs
+                        cli.waitingFirstIdr = true
+                        cli.playing = true
+                        cli.firstRtpTsSent = -1L
+                        cli.firstSeqSent = -1
+                        clientPlayCounter.incrementAndGet()
+                        requestSyncFrame()
+                        // L-18: RTP-Info (RFC 2326 §12.33) must carry the timestamp/seq of the
+                        // first packet actually dispatched after this PLAY (the post-IDR-wait AU),
+                        // not the random base — wait briefly for the requested IDR to go out.
+                        val playDeadlineMs = SystemClock.elapsedRealtime() + 2_000L
+                        while (cli.firstRtpTsSent < 0L && SystemClock.elapsedRealtime() < playDeadlineMs &&
+                            running.get() && gen.get() == myGen && !sock.isClosed
+                        ) {
+                            runCatching { Thread.sleep(20L) }
+                        }
+                        val startSeq = if (cli.firstSeqSent >= 0) cli.firstSeqSent else cli.seq
+                        val startTs = if (cli.firstRtpTsSent >= 0L) cli.firstRtpTsSent else cli.baseRtpTs
                         val trackUrl = "rtsp://$advertisedIp:$boundPort/live/trackID=0"
                         val reply = "RTSP/1.0 200 OK\r\n" +
                             "CSeq: $cseq\r\n" +
@@ -571,10 +604,6 @@ class RtspH264LiveServer(
                             "Range: npt=0.000-\r\n" +
                             "RTP-Info: url=$trackUrl;seq=$startSeq;rtptime=$startTs\r\n\r\n"
                         sendRtspReply(cli, reply)
-                        cli.waitingFirstIdr = true
-                        cli.playing = true
-                        clientPlayCounter.incrementAndGet()
-                        requestSyncFrame()
                         SessionTimeline.state(
                             "RTSP_PLAY",
                             "Streaming ${if (cli.isTcpInterleaved) "TCP" else "UDP"} RTP/H.264 to $remoteIp (seq=$startSeq rtptime=$startTs)",
@@ -636,8 +665,5 @@ class RtspH264LiveServer(
 
     companion object {
         private val WHITESPACE_RX = Regex("\\s+")
-        // Minimal Main L3.1 720p fallback SPS/PPS only if hardware encoder did not emit CSD within 1.8s
-        private val DEFAULT_FALLBACK_SPS = byteArrayOf(0x67, 0x4D, 0x40, 0x1F, 0x96.toByte(), 0x54, 0x02, 0x80.toByte(), 0x2D, 0xD8.toByte(), 0x08, 0x80.toByte(), 0x00, 0x00, 0x03, 0x00, 0x80.toByte(), 0x00, 0x00, 0x1E, 0x07, 0x8C.toByte(), 0x18, 0xCB.toByte())
-        private val DEFAULT_FALLBACK_PPS = byteArrayOf(0x68, 0xEE.toByte(), 0x3C, 0x80.toByte())
     }
 }

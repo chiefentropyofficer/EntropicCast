@@ -65,10 +65,17 @@ data class MuxProfile(
         return " size=\"$len\" duration=\"$dur\""
     }
 
-    /** Wall-clock due time (ms) for video frame [frameIndex] anchored at [t0Ms]. */
+    /**
+     * Wall-clock due time (ms) for video frame [frameIndex] anchored at [t0Ms].
+     *
+     * ALWAYS exact-rational: `(1000 * frameIndex) / fps`. Integer-dividing the frame period
+     * first (`1000 / fps`, e.g. 33 ms at 30 fps) produced frames at 30.303 fps while the muxer
+     * stamps a fixed `90000 / fps` tick step (a 30.000 fps timeline) — a ~1% video-vs-audio
+     * PTS clock skew (0.6 s A/V drift per minute in the sized-TS pattern mode), since audio
+     * pacing is exact-rational by construction. Never reintroduce the lossy form.
+     */
     fun videoFrameDueMs(t0Ms: Long, frameIndex: Long, fps: Int): Long =
-        if (exactRationalPacing) t0Ms + (1000L * frameIndex) / fps
-        else t0Ms + frameIndex * (1000L / fps)
+        t0Ms + (1000L * frameIndex) / fps
 
     /** Target cumulative byte count after [elapsedMs] for null-packet CBR padding. */
     fun targetBytesForElapsedMs(elapsedMs: Long): Long {

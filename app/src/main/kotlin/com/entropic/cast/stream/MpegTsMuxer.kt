@@ -137,7 +137,8 @@ class MpegTsMuxer(
             val trailerMux = MpegTsMuxer(trailerBuf, profile = MuxProfile.MPEG_TS)
             trailerMux.writePatAndPmt()
             val finalPts = durationSeconds * 90_000L + MuxProfile.MPEG_TS.ptsLeadsPcrTicks
-            // Minimal valid H.264 IDR/AUD marker carrying the final PCR & PTS at durationSeconds
+            // Duration-probe trailer AU, not a decodable IDR: the NAL byte 0x0C is type 12
+            // (filler data) — it exists only to carry the final PCR & PTS at durationSeconds.
             trailerMux.writeAccessUnit(
                 nalData = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x0C, 0xFF.toByte(), 0x80.toByte()),
                 isKeyframe = true,

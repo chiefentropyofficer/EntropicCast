@@ -84,6 +84,7 @@ object Fmp4WsStreamRunner {
 
         val stopped = AtomicBoolean(false)
         val revoked = AtomicBoolean(false)
+        val oversizedFrame = AtomicBoolean(false)
         val writeLock = ReentrantLock()
         val queueLock = ReentrantLock()
         val queueCond = queueLock.newCondition()
@@ -114,9 +115,16 @@ object Fmp4WsStreamRunner {
                         WebSocketServerUtil.OPCODE_TEXT -> {
                             val msg = String(frame.payload, Charsets.UTF_8).take(200)
                             SessionTimeline.rx("WS_MSE_CLIENT", msg, connId)
+                            // Client flushed its own jitter queue: force an IDR on the next encode,
+                            // exactly like the server-side needIdrAfterDrop drop path.
+                            if (msg.contains("\"type\":\"idr\"")) needIdrAfterDrop.set(true)
                         }
                     }
                 }
+            } catch (_: IllegalStateException) {
+                // Oversized frame (payload above readFrame's cap): fail with a proper
+                // RFC 6455 §7.4.1 1009 close instead of a bare TCP teardown.
+                oversizedFrame.set(true)
             } catch (_: Throwable) {
                 // Socket closed
             } finally {
@@ -173,6 +181,14 @@ object Fmp4WsStreamRunner {
                             txQueue.removeAt(dropIdx)
                             txDropped++
                             removed++
+                        }
+                        // L-25: after a mid-queue drop, also flush leading non-keyframe chunks —
+                        // mid-GOP P-frames whose predecessors were dropped must never reach MSE.
+                        while (true) {
+                            val headIdx = txQueue.indexOfFirst { !it.critical }
+                            if (headIdx < 0 || txQueue[headIdx].isKeyframe) break
+                            txQueue.removeAt(headIdx)
+                            txDropped++
                         }
                         if (removed > 0 && !chunk.isKeyframe) {
                             needIdrAfterDrop.set(true)
@@ -384,7 +400,15 @@ object Fmp4WsStreamRunner {
         } finally {
             stopped.set(true)
             queueLock.withLock { queueCond.signalAll() }
-            writeLock.withLock { runCatching { WebSocketServerUtil.writeCloseFrame(bufferedOut) } }
+            writeLock.withLock {
+                runCatching {
+                    if (oversizedFrame.get()) {
+                        WebSocketServerUtil.writeCloseFrame(bufferedOut, 1009, "Frame too large")
+                    } else {
+                        WebSocketServerUtil.writeCloseFrame(bufferedOut)
+                    }
+                }
+            }
             runCatching { sock.close() }
             runCatching { rxThread.join(400L) }
             runCatching { txThread.join(400L) }

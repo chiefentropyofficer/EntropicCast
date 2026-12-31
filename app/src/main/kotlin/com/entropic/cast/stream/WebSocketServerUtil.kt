@@ -2,6 +2,7 @@ package com.entropic.cast.stream
 
 import android.util.Base64
 import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
@@ -56,6 +57,17 @@ object WebSocketServerUtil {
         writeServerFrame(out, OPCODE_CLOSE, ByteArray(0))
     }
 
+    /** Writes a close frame carrying a status code (RFC 6455 §7.4.1) plus optional UTF-8 reason. */
+    fun writeCloseFrame(out: OutputStream, status: Int, reason: String) {
+        val reasonBytes = reason.toByteArray(Charsets.UTF_8)
+        // Control frames cap at 125 payload bytes: 2-byte status + at most 123 reason bytes.
+        val payload = ByteArray(2 + reasonBytes.size.coerceAtMost(123))
+        payload[0] = ((status shr 8) and 0xFF).toByte()
+        payload[1] = (status and 0xFF).toByte()
+        if (payload.size > 2) System.arraycopy(reasonBytes, 0, payload, 2, payload.size - 2)
+        writeServerFrame(out, OPCODE_CLOSE, payload)
+    }
+
     /** Writes a single unmasked server -> client RFC 6455 frame. */
     fun writeServerFrame(out: OutputStream, opcode: Int, payload: ByteArray) {
         val len = payload.size
@@ -103,6 +115,12 @@ object WebSocketServerUtil {
         val fin = (b0 and 0x80) != 0
         val opcode = b0 and 0x0F
         val masked = (b1 and 0x80) != 0
+        // RFC 6455 §5.1: client -> server frames MUST be masked; fail the session otherwise.
+        if (!masked) throw IOException("Unmasked client frame (RFC 6455 §5.1)")
+        // RFC 6455 §5.5: control frames must set FIN and carry at most 125 payload bytes.
+        if (opcode >= 0x8 && (!fin || (b1 and 0x7F) > 125)) {
+            throw IOException("Invalid control frame (RFC 6455 §5.5): opcode=$opcode fin=$fin len=${b1 and 0x7F}")
+        }
         var len = (b1 and 0x7F).toLong()
         if (len == 126L) {
             val hi = readExactByte(input)

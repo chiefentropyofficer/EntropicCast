@@ -49,12 +49,18 @@ class HlsStreamProducer(
     @Volatile private var activeSegmentSec = 2
     @Volatile private var activeStartSegments = 2
     @Volatile private var activeWindowSize = 3
+    @Volatile private var activeVideoPlan: VideoPlan? = null
+    @Volatile private var activeCaptureHub: ScreenCaptureHub? = null
     private val hlsSegments = ConcurrentHashMap<Int, ByteArray>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
     fun reset() {
         synchronized(startLock) {
             sessionGen.incrementAndGet()
+            // M-10(a): a reset during an active encoder must clear the active flag too — the
+            // generation-guarded encoder finally never clears it on a gen change, which wedged
+            // ensureStarted() into a permanent no-op.
+            hlsActive.set(false)
             hlsSeq = 0
             hlsSegments.clear()
         }
@@ -75,19 +81,32 @@ class HlsStreamProducer(
         captureHub: ScreenCaptureHub? = null
     ) {
         synchronized(startLock) {
-            if (!hlsActive.get()) {
-                activeSegmentSec = segmentDurationSec.coerceIn(1, 4)
-                activeStartSegments = startSegments.coerceIn(1, 6)
-                activeWindowSize = windowSize.coerceIn(3, 8)
-                hlsSeq = 0
-                hlsSegments.clear()
-                val myGen = sessionGen.incrementAndGet()
-                val prevLatch = activeDoneLatch
-                val myLatch = CountDownLatch(1)
-                activeDoneLatch = myLatch
-                hlsActive.set(true)
-                startEncoder(myGen, prevLatch, myLatch, videoPlan, activeSegmentSec, captureHub)
+            if (hlsActive.get()) {
+                val segSec = segmentDurationSec.coerceIn(1, 4)
+                val win = windowSize.coerceIn(3, 8)
+                if (segSec == activeSegmentSec && win == activeWindowSize &&
+                    videoPlan == activeVideoPlan && captureHub === activeCaptureHub
+                ) {
+                    // M-10(b): identical parameters — keep today's no-op.
+                    return
+                }
+                // M-10(b): supersede the stale loop with the new parameters. The generation
+                // bump below makes the old loop observe staleness and exit; startEncoder then
+                // gives it a brief moment to hand off via the previous done-latch.
             }
+            activeVideoPlan = videoPlan
+            activeCaptureHub = captureHub
+            activeSegmentSec = segmentDurationSec.coerceIn(1, 4)
+            activeStartSegments = startSegments.coerceIn(1, 6)
+            activeWindowSize = windowSize.coerceIn(3, 8)
+            hlsSeq = 0
+            hlsSegments.clear()
+            val myGen = sessionGen.incrementAndGet()
+            val prevLatch = activeDoneLatch
+            val myLatch = CountDownLatch(1)
+            activeDoneLatch = myLatch
+            hlsActive.set(true)
+            startEncoder(myGen, prevLatch, myLatch, videoPlan, activeSegmentSec, captureHub)
         }
     }
 
@@ -349,6 +368,9 @@ class HlsStreamProducer(
                         val syncReqBundle = Bundle().apply {
                             putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
                         }
+                        var cachedCodecConfig: ByteArray? = null
+                        val overtimeHold = ArrayList<Triple<ByteArray, Long, Boolean>>()
+                        var holdingOvertime = false
 
                         fun finalizeSegment() {
                             if (segFrames <= 0) return
@@ -386,7 +408,7 @@ class HlsStreamProducer(
                                     audioIndex++
                                 }
                             }
-                            if (segFrames > 0 && !syncRequestedForSeg && (nowMs - segStartMs) >= (segTargetMs - 80L).coerceAtLeast(200L)) {
+                            if ((segFrames > 0 || overtimeHold.isNotEmpty()) && !syncRequestedForSeg && (nowMs - segStartMs) >= (segTargetMs - 80L).coerceAtLeast(200L)) {
                                 syncRequestedForSeg = true
                                 runCatching { enc.setParameters(syncReqBundle) }
                             }
@@ -399,12 +421,15 @@ class HlsStreamProducer(
                                     val outBuf = enc.getOutputBuffer(outIndex)
                                     if (outBuf != null && bufferInfo.size > 0) {
                                         val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                                        if (!isConfig) {
+                                        if (isConfig) {
+                                            // M-9(a): cache CSD like TsStreamRunner so IDR AUs lacking
+                                            // in-band SPS/PPS can be repaired before muxing.
+                                            outBuf.position(bufferInfo.offset)
+                                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                            cachedCodecConfig = ByteArray(bufferInfo.size).also { outBuf.get(it) }
+                                        } else {
                                             val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                                             val elapsedSegMs = SystemClock.elapsedRealtime() - segStartMs
-                                            if (segFrames > 0 && ((isKey && elapsedSegMs >= (segTargetMs - 100L).coerceAtLeast(300L)) || elapsedSegMs >= segTargetMs + 1200L)) {
-                                                finalizeSegment()
-                                            }
                                             if (firstPtsUs < 0L) {
                                                 firstPtsUs = bufferInfo.presentationTimeUs
                                                 audioBaseMs = SystemClock.elapsedRealtime()
@@ -414,11 +439,59 @@ class HlsStreamProducer(
                                             val explicitPts = (relUs * 90L) / 1000L
                                             outBuf.position(bufferInfo.offset)
                                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                            val nalData = ByteArray(bufferInfo.size)
+                                            var nalData = ByteArray(bufferInfo.size)
                                             outBuf.get(nalData)
-                                            if (isKey) muxer.writePatAndPmt()
-                                            muxer.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps, explicitPtsTick = explicitPts)
-                                            segFrames++
+                                            val csd = cachedCodecConfig
+                                            if (isKey && csd != null && !hasSpsNal(nalData)) {
+                                                nalData = ByteArray(csd.size + nalData.size).also {
+                                                    System.arraycopy(csd, 0, it, 0, csd.size)
+                                                    System.arraycopy(nalData, 0, it, csd.size, nalData.size)
+                                                }
+                                            }
+                                            // M-9(b): a segment must never begin with a non-key AU.
+                                            // When the forced-cut timeout hits on a P-frame, hold incoming
+                                            // frames (bounded ~2s) and only finalize once the next IDR
+                                            // arrives so the fresh segment starts with that keyframe.
+                                            var muxThisAu = true
+                                            if (segFrames > 0 && !isKey && elapsedSegMs >= segTargetMs + 1200L) {
+                                                holdingOvertime = true
+                                            }
+                                            if (holdingOvertime) {
+                                                muxThisAu = false
+                                                if (isKey) {
+                                                    if (segFrames > 0) {
+                                                        for (held in overtimeHold) {
+                                                            if (held.third) muxer.writePatAndPmt()
+                                                            muxer.writeAccessUnit(held.first, isKeyframe = held.third, fps = fps, explicitPtsTick = held.second)
+                                                        }
+                                                        overtimeHold.clear()
+                                                        finalizeSegment()
+                                                    } else {
+                                                        // Segment already cut at the hold bound: these
+                                                        // pre-IDR AUs are orphaned mid-GOP frames — drop.
+                                                        overtimeHold.clear()
+                                                    }
+                                                    holdingOvertime = false
+                                                    muxThisAu = true
+                                                } else if (overtimeHold.size < fps * 2) {
+                                                    overtimeHold.add(Triple(nalData, explicitPts, isKey))
+                                                } else if (segFrames > 0) {
+                                                    // No IDR within the ~2s bound: drop held mid-GOP frames,
+                                                    // cut, and keep holding so the next segment stays empty
+                                                    // until a keyframe starts it.
+                                                    overtimeHold.clear()
+                                                    finalizeSegment()
+                                                } else {
+                                                    overtimeHold.clear()
+                                                }
+                                            } else if (segFrames > 0 && isKey && elapsedSegMs >= (segTargetMs - 100L).coerceAtLeast(300L)) {
+                                                finalizeSegment()
+                                            }
+                                            if (muxThisAu) {
+                                                if (isKey) muxer.writePatAndPmt()
+                                                muxer.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps, explicitPtsTick = explicitPts)
+                                                segFrames++
+                                            }
                                         }
                                     }
                                     enc.releaseOutputBuffer(outIndex, false)
@@ -509,7 +582,10 @@ class HlsStreamProducer(
                     runCatching { codec?.release() }
                     runCatching { inputSurface?.release() }
                     synchronized(startLock) {
-                        if (sessionGen.get() == myGen) {
+                        // M-10: also clear hlsActive when this loop exits on a generation change
+                        // (reset/supersede), but only while this session still owns the done-latch
+                        // so a superseding session's freshly-set flag survives.
+                        if (sessionGen.get() == myGen || activeDoneLatch === myLatch) {
                             hlsActive.set(false)
                         }
                         if (activeDoneLatch === myLatch) {
@@ -531,6 +607,28 @@ class HlsStreamProducer(
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
+    }
+
+    /** M-9(a): ported from TsStreamRunner — true when the AU already carries an in-band SPS NAL. */
+    private fun hasSpsNal(data: ByteArray): Boolean {
+        var i = 0
+        while (i < data.size - 4) {
+            if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
+                val hdrIdx = when {
+                    data[i + 2] == 1.toByte() -> i + 3
+                    data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() -> i + 4
+                    else -> -1
+                }
+                if (hdrIdx in data.indices) {
+                    val nalType = data[hdrIdx].toInt() and 0x1F
+                    if (nalType == 7) return true
+                    i = hdrIdx + 1
+                    continue
+                }
+            }
+            i++
+        }
+        return false
     }
 
     companion object {
