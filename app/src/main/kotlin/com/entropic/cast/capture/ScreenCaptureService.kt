@@ -37,11 +37,21 @@ class ScreenCaptureService : Service() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             )
             SessionTimeline.state("CAPTURE_SVC", "Foreground service active (mediaProjection, gen=$gen)")
+            var minGen = 0L
             synchronized(stateLock) {
                 if (gen >= readyGen) readyGen = gen
                 if (gen >= minRequiredGen) isForeground = true
                 activeGen = gen
+                minGen = minRequiredGen
                 releaseWaitersLocked(readyGen)
+            }
+            if (gen < minGen) {
+                // P-3: this start raced a stop()/timeout — minRequiredGen already moved past
+                // us, so no caller is waiting and no mirroring will ever attach to this
+                // instance. stopSelf() immediately or the "Mirroring screen" notification
+                // lingers forever with nothing behind it.
+                SessionTimeline.state("CAPTURE_SVC", "Stopping orphaned foreground start (gen=$gen < min=$minGen)")
+                stopSelf()
             }
         } catch (t: Throwable) {
             SessionTimeline.err("CAPTURE_SVC", "startForeground failed", t)

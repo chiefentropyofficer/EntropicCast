@@ -40,9 +40,7 @@ data class CastBridgeState(
     val activePack: String = "",
     val sealed: Boolean = false,
     val verifiedLive: Boolean = false,
-    val bitrateKbps: Int = 0,
-    val fps: Float = 0f,
-    val lastWriteMs: Float = 0f,
+    // P-5: bitrate/fps/last-write telemetry fields removed — nothing ever produced them.
     val activeSsid: String = "",
     val activeFingerprint: String = "",
     val activeAdapterKey: String = "",
@@ -61,6 +59,9 @@ data class CastBridgeState(
  * EntropicCast's full Activity or exposing shell logs.
  */
 object CastBridgeRuntime {
+    /** Stable requestCode for the screen-capture consent PendingIntent handed to EntropicUI (P-2). */
+    private const val PERMISSION_PI_REQUEST_CODE = 0x4550
+
     private val lock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { r ->
@@ -117,6 +118,25 @@ object CastBridgeRuntime {
             val known = KnownLanDisplayStore(ctx)
             val hub = ScreenCaptureHub(ctx)
             val handler = CastStreamHandler { /* headless: keep silent */ }
+            // P-1: fold stream lifecycle back into bridge state. Without these, a bridge-started
+            // cast that died on its own (TV powered off, socket death, receiver-initiated
+            // teardown) left the dropdown at PHASE_CASTING with verifiedLive=true forever.
+            // The handler manages exactly one live stream, so "the stream ended while we
+            // believe we're CASTING" is authoritative; other phases (PROBING/ERROR) keep
+            // their more specific state. Mirrors MainActivity's registration of the same
+            // two callbacks.
+            handler.onCastStopped = { _, _ ->
+                val ctx2 = appCtx
+                if (ctx2 != null && state.phase == CastBridgeContract.PHASE_CASTING) {
+                    updateState(ctx2) { it.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false) }
+                }
+            }
+            handler.onActiveModeChanged = { active ->
+                val ctx2 = appCtx
+                if (ctx2 != null && active == null && state.phase == CastBridgeContract.PHASE_CASTING) {
+                    updateState(ctx2) { it.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false) }
+                }
+            }
             val testServer = TestStreamServer(ctx) { /* headless */ }
             val audit = AuditRunner(testServer, {}, {
                 handler.stopMode(CastStreamHandler.Mode.AUDIT, "audit finished")
@@ -188,9 +208,6 @@ object CastBridgeRuntime {
             putString(CastBridgeContract.KEY_ACTIVE_PACK, s.activePack)
             putBoolean(CastBridgeContract.KEY_SEALED, s.sealed)
             putBoolean(CastBridgeContract.KEY_VERIFIED_LIVE, s.verifiedLive)
-            putInt(CastBridgeContract.KEY_BITRATE_KBPS, s.bitrateKbps)
-            putFloat(CastBridgeContract.KEY_FPS, s.fps)
-            putFloat(CastBridgeContract.KEY_LAST_WRITE_MS, s.lastWriteMs)
             putString(CastBridgeContract.KEY_ACTIVE_SSID, s.activeSsid)
             putString(CastBridgeContract.KEY_ACTIVE_FINGERPRINT, s.activeFingerprint)
             putString(CastBridgeContract.KEY_ACTIVE_ADAPTER_KEY, s.activeAdapterKey)
@@ -573,14 +590,24 @@ object CastBridgeRuntime {
         pendingStartLabel = label
         val perm = cachedPermission
         if (perm == null) {
+            // P-2: this runs inside ContentProvider.call() on a binder thread of a BACKGROUND
+            // process — startActivity() here is a background-activity launch that Android 10+
+            // (i.e. every device this app supports, minSdk 30) silently blocks without
+            // throwing. Hand the FOREGROUND EntropicUI a PendingIntent instead: launching it
+            // from a foreground process is always allowed, and the trampoline's
+            // onActivityResult flow back into onMediaProjectionResult() is unchanged.
             val intent = Intent(context, CastPermissionTrampolineActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
             }
-            val launched = runCatching {
-                context.startActivity(intent)
-                true
-            }.getOrDefault(false)
-            if (!launched) {
+            val pendingIntent = runCatching {
+                android.app.PendingIntent.getActivity(
+                    context,
+                    PERMISSION_PI_REQUEST_CODE,
+                    intent,
+                    android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                )
+            }.getOrNull()
+            if (pendingIntent == null) {
                 return errorBundle(
                     code = "PERMISSION_LAUNCH_FAILED",
                     title = "Screen Capture Permission Needed",
@@ -592,6 +619,7 @@ object CastBridgeRuntime {
             return Bundle().apply {
                 putBoolean(CastBridgeContract.KEY_OK, true)
                 putBoolean(CastBridgeContract.KEY_NEEDS_PERMISSION, true)
+                putParcelable(CastBridgeContract.KEY_PERMISSION_PENDING_INTENT, pendingIntent)
                 putString(CastBridgeContract.KEY_PHASE, CastBridgeContract.PHASE_PROBING)
             }
         }

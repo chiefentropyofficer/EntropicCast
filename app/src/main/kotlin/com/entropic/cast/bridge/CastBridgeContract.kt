@@ -58,15 +58,20 @@ object CastBridgeContract {
     const val KEY_ACTIVE_PACK = "active_pack"
     const val KEY_SEALED = "sealed"
     const val KEY_VERIFIED_LIVE = "verified_live"
-    const val KEY_BITRATE_KBPS = "bitrate_kbps"
-    const val KEY_FPS = "fps"
-    const val KEY_LAST_WRITE_MS = "last_write_ms"
+    // P-5: the phantom "live telemetry" keys (bitrate_kbps / fps / last_write_ms) were removed —
+    // no code ever produced them (every bundle carried constant zeros). Readers fall back to
+    // Bundle defaults, so nothing breaks; re-add deliberately alongside a real stats source.
     const val KEY_ACTIVE_SSID = "active_ssid"
     const val KEY_ACTIVE_FINGERPRINT = "active_fingerprint"
     const val KEY_ACTIVE_ADAPTER_KEY = "active_adapter_key"
     const val KEY_ACTIVE_HOST_IP = "active_host_ip"
     const val KEY_ACTIVE_SHORT_LABEL = "active_short_label"
     const val KEY_NEEDS_PERMISSION = "needs_permission"
+    // P-2: the provider cannot startActivity() from ContentProvider.call() — Android 10+
+    // silently blocks background-activity launches without throwing, so the consent dialog
+    // never appeared and the dropdown hung in PROBING. start_cast instead returns a
+    // PendingIntent for the FOREGROUND EntropicUI to launch from its own process.
+    const val KEY_PERMISSION_PENDING_INTENT = "permission_pending_intent"
     const val KEY_CONNECTED = "connected"
     const val KEY_HAS_INTERNET = "has_internet"
     const val KEY_VPN_ACTIVE = "vpn_active"
