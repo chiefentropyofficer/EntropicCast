@@ -312,7 +312,11 @@ data class SinkVector(
     val phoneIp: String = "",
     val gatewayIp: String = "",
     val frequencyMhz: Int = 0,
-    val rssiDbm: Int = 0,
+    // R7-M2: the "no measurement" sentinel — matches WifiTargetManager's
+    // `info?.rssi ?: -127`. A 0 default deserialized to +0 dBm (physically absurd,
+    // a fully saturated signal) and flowed into the lan_24g bitrate tier as
+    // "measured excellent". Unknown must not mean excellent.
+    val rssiDbm: Int = -127,
     val linkSpeedMbps: Int = 0,
     val proxyIntercepted: Boolean = false,
     // Tier P2 & P3: Probed receiver wire feature facts
@@ -614,7 +618,9 @@ data class SinkVector(
                 phoneIp = o.optString("phone_ip", ""),
                 gatewayIp = o.optString("gateway_ip", ""),
                 frequencyMhz = o.optInt("frequency_mhz", 0),
-                rssiDbm = o.optInt("rssi_dbm", 0),
+                // R7-M2: absent rssi_dbm (legacy persisted vector) is the -127 no-
+                // measurement sentinel, never a phantom +0 dBm "excellent" reading.
+                rssiDbm = o.optInt("rssi_dbm", -127),
                 linkSpeedMbps = o.optInt("link_speed_mbps", 0),
                 proxyIntercepted = o.optBoolean("proxy_intercepted", false),
                 openPorts = intList("open_ports"),

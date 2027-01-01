@@ -52,7 +52,21 @@ class AirPlayRtspClient(
         }
 
         disconnect()
-        ioInFlight.set(true)
+        // R7-M1: CAS-claim and REMEMBER it. The old plain set(true) raced the TEARDOWN
+        // writer possibly spawned by the disconnect() above: the writer's finally
+        // set(false) cleared OUR claim mid-handshake, after which a concurrent
+        // disconnect()'s CAS succeeded against our in-flight exchange and spliced a
+        // second TEARDOWN writer onto the handshake socket. With a bounded CAS-wait
+        // the handshake either holds the claim (release below is conditional) or —
+        // after the budget — proceeds without ever touching the flag; the writer's
+        // eventual release then cannot strangle us, and a disconnect() during the
+        // wait window fails its CAS and closes the socket instead of splicing.
+        var claimed = ioInFlight.compareAndSet(false, true)
+        var claimTries = 0
+        while (!claimed && claimTries++ < 150) {
+            runCatching { Thread.sleep(10L) }
+            claimed = ioInFlight.compareAndSet(false, true)
+        }
         log(ProbeLevel.STEP, "RTSP", "Initiating AirPlay RTSP Handshake to $host:$port ...")
 
         var sock: Socket? = null
@@ -139,7 +153,8 @@ class AirPlayRtspClient(
             log(ProbeLevel.FAIL, "RTSP", "RTSP Handshake error ($reason): ${t.message}")
             RtspSessionInfo(false, summary = "Error ($reason): ${t.message}")
         } finally {
-            ioInFlight.set(false)
+            // R7-M1: release only a claim WE hold.
+            if (claimed) ioInFlight.set(false)
         }
     }
 

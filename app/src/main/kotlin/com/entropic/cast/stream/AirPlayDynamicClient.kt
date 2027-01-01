@@ -111,12 +111,21 @@ class AirPlayDynamicClient(
         cseq.set(1)
         rtspSession = ""
 
-        // R6 (L-3): CAS-claim the wire. A plain set() could stomp a prior disconnect's
-        // still-draining TEARDOWN writer (its finally then cleared OUR claim mid-flight,
-        // reopening the splice window the flag exists to close) — wait it out instead.
+        // R6 (L-3) + R7-M1: CAS-claim the wire AND REMEMBER whether we hold the claim.
+        // The old loop could exhaust its ~1.5 s budget without claiming and proceed
+        // anyway, and the negotiation's unconditional `finally { set(false) }` then
+        // released the OTHER holder's claim — reopening the exact two-writers-one-
+        // stream splice window the flag exists to close. Now the release is
+        // conditional on `claimed`, and a budget-exhausted start proceeds WITHOUT
+        // ever touching the flag again: its fresh socket is disjoint from the
+        // draining holder's stream, and a disconnect() arriving mid-flight fails its
+        // CAS (the stale holder still pins the flag) and aborts us via socket close
+        // instead of splicing a TEARDOWN writer into our exchange.
+        var claimed = ioInFlight.compareAndSet(false, true)
         var claimTries = 0
-        while (!ioInFlight.compareAndSet(false, true) && claimTries++ < 150) {
+        while (!claimed && claimTries++ < 150) {
             runCatching { Thread.sleep(10L) }
+            claimed = ioInFlight.compareAndSet(false, true)
         }
         var sock: Socket? = null
         try {
@@ -424,7 +433,9 @@ class AirPlayDynamicClient(
         } catch (t: Throwable) {
             failDynamic(sock, "Dynamic AirPlay error: ${t.javaClass.simpleName}: ${t.message}")
         } finally {
-            ioInFlight.set(false)
+            // R7-M1: release only a claim WE hold — an unconditional set(false) here
+            // would clear a concurrent holder's flag and reopen the splice window.
+            if (claimed) ioInFlight.set(false)
         }
     }
 

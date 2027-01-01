@@ -33,6 +33,9 @@ object LgWebOsLauncher {
     const val PORT_WSS: Int = 3001
     const val PORT_WS: Int = 3000
 
+    /** R7-LM2: cap for a reassembled WS text message (per-frame cap is 256 KiB). */
+    private const val MAX_WS_MESSAGE_BYTES = 1_048_576
+
     data class WebOsResult(
         val ok: Boolean,
         val clientKey: String = "",
@@ -251,7 +254,12 @@ object LgWebOsLauncher {
         // returned the first TEXT frame's payload regardless of FIN, so a TV that
         // split its SSAP `registered` reply across frames yielded partial JSON and
         // the pairing timed out. Control frames stay answered between fragments.
+        // R7-LM2: the REASSEMBLED message is capped — each frame is bounded
+        // (maxPayloadBytes) but endless CONTINUATION fragments would otherwise grow
+        // the buffer without limit (these TVs sit on untrusted hotel/venue LANs by
+        // design; the repo's own hardening standard bounds every read).
         var pending: java.io.ByteArrayOutputStream? = null
+        var pendingBytes = 0
         while (true) {
             val frame = try {
                 WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: return null
@@ -264,9 +272,12 @@ object LgWebOsLauncher {
                 WebSocketServerUtil.OPCODE_TEXT -> {
                     if (frame.fin) return String(frame.payload, Charsets.UTF_8)
                     pending = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
+                    pendingBytes = frame.payload.size
                 }
                 WebSocketServerUtil.OPCODE_CONTINUATION -> {
                     val buf = pending ?: return null // stray continuation: protocol violation
+                    pendingBytes += frame.payload.size
+                    if (pendingBytes > MAX_WS_MESSAGE_BYTES) return null // unbounded reassembly: protocol violation
                     buf.write(frame.payload)
                     if (frame.fin) return buf.toString("UTF-8")
                 }

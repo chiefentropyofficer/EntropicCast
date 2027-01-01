@@ -445,6 +445,11 @@ class RtspH264LiveServer(
             cli.seq = nextSeq
             cli.lastRtpTs = rtpTs
 
+            // R7-LM1: remember which UDP sockets this dispatch actually sent on so the
+            // catch can distinguish a re-SETUP swap (pair closed+replaced under us —
+            // benign; the next iteration uses the new pair) from real client death.
+            var usedRtpSock: DatagramSocket? = null
+            var usedRtcpSock: DatagramSocket? = null
             try {
                 if (cli.isTcpInterleaved) {
                     synchronized(cli.writeLock) {
@@ -465,6 +470,7 @@ class RtspH264LiveServer(
                     }
                 } else {
                     val rtpSock = cli.udpRtpSocket ?: continue
+                    usedRtpSock = rtpSock
                     val dstPort = cli.clientRtpPort
                     for (pkt in packets) {
                         rtpSock.send(DatagramPacket(pkt, pkt.size, cli.remoteAddr, dstPort))
@@ -474,6 +480,7 @@ class RtspH264LiveServer(
                     if (firstIdrNow || nowMs - cli.lastSrMs >= 1_000L) {
                         val rtcpSock = cli.udpRtcpSocket
                         if (rtcpSock != null && cli.clientRtcpPort > 0) {
+                            usedRtcpSock = rtcpSock
                             val (ntpS, ntpF) = RtpH264Packetizer.unixMsToNtp(nowEpochMs)
                             val sr = RtpH264Packetizer.buildRtcpSenderReport(
                                 cli.ssrc, ntpS, ntpF, rtpTs, cli.sentPackets, cli.sentOctets
@@ -484,9 +491,26 @@ class RtspH264LiveServer(
                     }
                 }
             } catch (t: Throwable) {
-                SessionTimeline.state("RTSP_TX", "Client TX closed (${cli.remoteAddr.hostAddress}): ${t.message}", cli.connId)
-                cli.closeQuietly()
-                clients.remove(cli)
+                // R7-LM1: a re-SETUP's assign-then-close swap (see the SETUP handler)
+                // can retire the pair this dispatch was mid-send on — identity-mismatch
+                // against the client's CURRENT pair means "swapped", not "dead". The
+                // worst wire effect is one partial AU (the receiver's decoder drops the
+                // incomplete frame); the session must survive a benign re-SETUP.
+                val swappedByReSetup = !cli.isTcpInterleaved && (
+                    (usedRtpSock != null && usedRtpSock !== cli.udpRtpSocket) ||
+                        (usedRtcpSock != null && usedRtcpSock !== cli.udpRtcpSocket)
+                    )
+                if (swappedByReSetup) {
+                    SessionTimeline.state(
+                        "RTSP_TX",
+                        "UDP pair swapped by re-SETUP mid-dispatch (client kept alive): ${t.message}",
+                        cli.connId
+                    )
+                } else {
+                    SessionTimeline.state("RTSP_TX", "Client TX closed (${cli.remoteAddr.hostAddress}): ${t.message}", cli.connId)
+                    cli.closeQuietly()
+                    clients.remove(cli)
+                }
             }
         }
     }
@@ -602,15 +626,23 @@ class RtspH264LiveServer(
                             cli.clientRtpPort = tr.clientRtpPort
                             cli.clientRtcpPort = tr.clientRtcpPort
                             // R6: a re-SETUP (resume after pause, redirect) replaces the
-                            // previous UDP pair — close the OLD sockets first or they leak
-                            // for the session's lifetime (closeQuietly only ever sees the
-                            // latest pair).
-                            runCatching { cli.udpRtpSocket?.close() }
-                            runCatching { cli.udpRtcpSocket?.close() }
+                            // previous UDP pair — the old pair leaked for the session's
+                            // lifetime (closeQuietly only ever saw the latest pair).
+                            // R7-LM1: ASSIGN the new pair BEFORE closing the old one. The
+                            // old close-first order left a window in which the TX loop
+                            // could read the still-assigned OLD (already closed) socket
+                            // and its send() failure was indistinguishable from client
+                            // death — killing the whole session on a benign re-SETUP.
+                            // Assign-first guarantees the field never holds a closed
+                            // socket, so the TX catch can detect the swap by identity.
                             val rtpSock = DatagramSocket()
                             val rtcpSock = DatagramSocket()
+                            val oldRtp = cli.udpRtpSocket
+                            val oldRtcp = cli.udpRtcpSocket
                             cli.udpRtpSocket = rtpSock
                             cli.udpRtcpSocket = rtcpSock
+                            runCatching { oldRtp?.close() }
+                            runCatching { oldRtcp?.close() }
                             "RTP/AVP;unicast;client_port=${tr.clientRtpPort}-${tr.clientRtcpPort};server_port=${rtpSock.localPort}-${rtcpSock.localPort};ssrc=$ssrcHex"
                         }
                         if (cli !in clients) clients += cli

@@ -30,6 +30,9 @@ import javax.net.ssl.X509TrustManager
  */
 object SamsungTizenLauncher {
 
+    /** R7-LM2: cap for a reassembled WS text message (per-frame cap is 256 KiB). */
+    private const val MAX_WS_MESSAGE_BYTES = 1_048_576
+
     data class LaunchResult(
         val ok: Boolean,
         val token: String = "",
@@ -94,6 +97,9 @@ object SamsungTizenLauncher {
                 val deadline = System.currentTimeMillis() + 1800L
                 var connected = false
                 var pendingText: java.io.ByteArrayOutputStream? = null
+                // R7-LM2: cap the REASSEMBLED message — frames are individually bounded
+                // but endless CONTINUATION fragments must not grow the buffer without limit.
+                var pendingTextBytes = 0
                 while (System.currentTimeMillis() < deadline) {
                     val frame = try {
                         WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: break
@@ -109,8 +115,12 @@ object SamsungTizenLauncher {
                         // old reader matched on the first TEXT fragment only.
                         if (frame.opcode == WebSocketServerUtil.OPCODE_TEXT) {
                             pendingText = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
+                            pendingTextBytes = frame.payload.size
                         } else {
-                            pendingText?.write(frame.payload) ?: continue
+                            if (pendingText == null) continue
+                            pendingTextBytes += frame.payload.size
+                            if (pendingTextBytes > MAX_WS_MESSAGE_BYTES) break // protocol violation
+                            pendingText.write(frame.payload)
                         }
                         if (frame.fin) {
                             val txt = pendingText!!.toString("UTF-8")
@@ -180,6 +190,8 @@ object SamsungTizenLauncher {
                 var unauthorized = false
 
                 var pendingText: java.io.ByteArrayOutputStream? = null
+                // R7-LM2: same reassembled-message cap as the KEY_EXIT loop above.
+                var pendingTextBytes = 0
                 while (System.currentTimeMillis() < connectDeadline && isStillValid()) {
                     val frame = try {
                         WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: break
@@ -203,8 +215,15 @@ object SamsungTizenLauncher {
                             // JSON and the pairing timed out.
                             if (frame.opcode == WebSocketServerUtil.OPCODE_TEXT) {
                                 pendingText = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
+                                pendingTextBytes = frame.payload.size
                             } else {
-                                pendingText?.write(frame.payload) ?: continue
+                                if (pendingText == null) continue
+                                pendingTextBytes += frame.payload.size
+                                if (pendingTextBytes > MAX_WS_MESSAGE_BYTES) {
+                                    SessionTimeline.rx("TIZEN_WS", "reassembled message exceeded ${MAX_WS_MESSAGE_BYTES}B — closing channel", connId)
+                                    break
+                                }
+                                pendingText.write(frame.payload)
                             }
                             if (!frame.fin) continue
                             val txt = pendingText!!.toString("UTF-8")

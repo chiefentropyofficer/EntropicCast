@@ -279,11 +279,17 @@ object Fmp4Muxer {
         val profile = sps[1].toInt() and 0xFF
         // ISO/IEC 14496-15 §5.3.3.1.2 High Profile chroma/bit-depth extension (4:2:0 8-bit)
         if (profile == 100 || profile == 110 || profile == 122 || profile == 144) {
-            // R6: the final numOfSequenceParameterSetExt byte carries 5 reserved bits that
-            // MUST be set (0xE0 for value 0) per ISO/IEC 14496-15 §5.3.3.1.2 — the old
-            // 0x00 wrote them cleared; lenient parsers (Chromium, ffmpeg) ignored it but
-            // strict validators can reject the init segment.
-            val ext = byteArrayOf(0xFD.toByte(), 0xF8.toByte(), 0xF8.toByte(), 0xE0.toByte())
+            // R7-H1: the extension tail is chroma_format (0xFD = 4:2:0),
+            // bit_depth_luma_minus8 (0xF8 = 0), bit_depth_chroma_minus8 (0xF8 = 0),
+            // then numOfSequenceParameterSetExt as a PLAIN FULL BYTE COUNT — 0x00,
+            // byte-identical to ffmpeg's muxer for High/yuv420p (verified against a
+            // libx264 reference). R6's LM-2 misread the final byte as carrying 5
+            // reserved bits and wrote 0xE0, declaring 224 phantom ext-SPS entries
+            // that a strict spec-conformant parser walks past the end of the record.
+            // (Reference muxers extend the same tail for a wider High-family profile
+            // list — 244/44/83/86/118/128/… — Android encoders emit profile 100 for
+            // High, which this gate covers.)
+            val ext = byteArrayOf(0xFD.toByte(), 0xF8.toByte(), 0xF8.toByte(), 0x00)
             return concat(base, ext)
         }
         return base

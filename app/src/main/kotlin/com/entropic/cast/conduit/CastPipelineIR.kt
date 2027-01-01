@@ -209,8 +209,18 @@ object CastPipelineIrCompiler {
             "lan_24g" -> when {
                 vec.rssiDbm in -77..-72 -> 5_000_000
                 vec.rssiDbm in -120..-78 -> 3_000_000
-                vec.rssiDbm <= -126 -> 5_000_000 // no measurement (sentinel) — conservative middle tier
-                else -> 8_000_000               // measured strong (-72..0) — and weakest floor below -120
+                // R7-M2: the -127 sentinel (no measurement — location permission revoked
+                // on API 33+, or a persisted vector from before the sentinel-aware JSON
+                // default) is NOT excellent signal: conservative middle tier.
+                vec.rssiDbm == -127 -> 5_000_000
+                // R7-M2: MEASURED deep-floor readings (-126..-121, below the weak band)
+                // belong to the weakest tier — the old `else` swallowed them into the
+                // TOP ceiling.
+                vec.rssiDbm <= -121 -> 3_000_000
+                // Measured strong (-71..-1). 0/+ is a HAL glitch or a hand-built vector:
+                // physically absurd readings are unknown, not excellent.
+                vec.rssiDbm < 0 -> 8_000_000
+                else -> 5_000_000
             }
             else -> 8_000_000
         }
