@@ -1579,6 +1579,11 @@ class CastConduitCoordinator(
             fp = v.fingerprint
             vec = v
             existingBox = lastGlovebox ?: SinkGloveboxStore.load(context, v.fingerprint)
+            // R5-17: bump the reset counter in the FIRST lock section, BEFORE the file
+            // clears — a heal committing in the gap between the clears and the second
+            // section used to see the old count, ADOPT, and persist pre-reset deltas
+            // onto the freshly cleared files (transient memory/disk divergence).
+            chamberResetCount++
         }
         val cleanChamber = CastEliminationChamber.clear(context, fp)
         val cleanBox = SinkGloveboxStore.clear(context, fp).copy(
@@ -1598,7 +1603,6 @@ class CastConduitCoordinator(
         synchronized(lock) {
             if (targetGen != myGen) return uiSnapshotLocked()
             conduitRev++
-            chamberResetCount++
             lastChamber = cleanChamber
             lastGlovebox = cleanBox
             triedIrHashes.clear()
