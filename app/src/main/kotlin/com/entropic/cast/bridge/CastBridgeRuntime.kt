@@ -62,6 +62,15 @@ object CastBridgeRuntime {
     /** Stable requestCode for the screen-capture consent PendingIntent handed to EntropicUI (P-2). */
     private const val PERMISSION_PI_REQUEST_CODE = 0x4550
 
+    /**
+     * Intent extra carrying the start intent's epoch token into the consent trampoline
+     * (R4-4). Same-process handoff (the trampoline Activity and this runtime share the
+     * cast process), so the extra never crosses the bridge IPC contract — it exists so
+     * the grant resolves against the epoch IT was captured under, not against the
+     * shared pendingStartToken slot.
+     */
+    const val EXTRA_START_TOKEN = "bridge_start_token"
+
     /** Owner tag this runtime registers under the shared single-cast arbiter (M-24). */
     private const val BRIDGE_OWNER_TAG = "bridge"
 
@@ -101,6 +110,14 @@ object CastBridgeRuntime {
     /** Epoch token captured by the start intent currently in flight (M-22). */
     @Volatile
     private var pendingStartToken: Long = 0L
+
+    // R4-4: the consent-window dedup. The single pendingStartToken slot was
+    // overwritten by every startCast, so both consents of a double-tap read the
+    // same latest token and both passed every M-22 gate. While a start intent is
+    // awaiting its screen-capture grant (or is mid-direct-launch), a second
+    // startCast is refused outright (the R3-H3 UI dedup pattern) instead of
+    // stamping a second token over the first.
+    private val startIntentInFlight = AtomicBoolean(false)
 
     @Volatile
     private var cachedPermission: ScreenCapturePermission? = null
@@ -162,7 +179,10 @@ object CastBridgeRuntime {
                 streamServer = testServer,
                 audit = audit,
                 onMasterLog = { _, _ -> },
-                onProbeLog = {}
+                onProbeLog = {},
+                // R4-10: bound-Wi-Fi provider for the Roku launch lane (mirrors the
+                // scanner/probe lanes above).
+                wifiNetworkProvider = { wifi.findActiveWifiNetwork() }
             )
             val coord = CastConduitCoordinator(ctx) { /* headless */ }
             val scanner = LanReceiverScanner(
@@ -605,6 +625,22 @@ object CastBridgeRuntime {
             )
         }
         val label = shortLabel.trim().ifBlank { state.activeTarget.ifBlank { prepared.ir.link.targetHost } }
+        // R4-4: refuse a second start intent while the previous one is still awaiting its
+        // consent grant (or is mid direct-launch). The old single-slot wiring let every
+        // startCast stamp a fresh token over its predecessor's, so both consents of a
+        // double-tap read the same latest token and both passed every M-22 gate — the
+        // second worker's hub.startSession then released the first's in-flight projection
+        // (or published PIPELINE_BUSY over a healthy live cast). Newest-wins is for
+        // STARTS; a still-unresolved consent is not superseded, it is refused.
+        if (!startIntentInFlight.compareAndSet(false, true)) {
+            return errorBundle(
+                code = "START_ALREADY_PENDING",
+                title = "Cast Start Already In Progress",
+                explanation = "A cast start is still waiting for the screen-capture prompt (or finishing startup). Let it finish or stop the cast, then tap Cast again.",
+                fixAction = CastBridgeContract.FIX_RETRY,
+                fixLabel = "Retry"
+            )
+        }
         pendingStartLabel = label
         // M-22: capture the epoch of THIS start intent. A stopCast() while the consent
         // dialog is up (or while the pipeline is starting) bumps the epoch and makes the
@@ -621,6 +657,11 @@ object CastBridgeRuntime {
             // onActivityResult flow back into onMediaProjectionResult() is unchanged.
             val intent = Intent(context, CastPermissionTrampolineActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+                // R4-4: stamp THIS start intent's token into the trampoline so the grant
+                // resolves against the epoch it was captured under — not against whatever
+                // happens to sit in the shared pendingStartToken slot when the user
+                // finally answers the prompt.
+                putExtra(EXTRA_START_TOKEN, startToken)
             }
             val pendingIntent = runCatching {
                 android.app.PendingIntent.getActivity(
@@ -631,6 +672,8 @@ object CastBridgeRuntime {
                 )
             }.getOrNull()
             if (pendingIntent == null) {
+                startIntentInFlight.set(false)
+                pendingStartToken = 0L
                 return errorBundle(
                     code = "PERMISSION_LAUNCH_FAILED",
                     title = "Screen Capture Permission Needed",
@@ -656,14 +699,34 @@ object CastBridgeRuntime {
         }
     }
 
-    fun onMediaProjectionResult(context: Context, perm: ScreenCapturePermission?) {
+    fun onMediaProjectionResult(context: Context, perm: ScreenCapturePermission?, startTokenExtra: Long = 0L) {
         ensureInitialized(context)
-        val startToken = pendingStartToken
+        // R4-4: resolve the token of THIS grant. The trampoline echoes back the epoch
+        // token stamped into its launching intent; the shared slot is only a fallback
+        // for the legacy no-extra shape. A grant whose extra no longer matches the slot
+        // belongs to a start intent that was already superseded or consumed — under the
+        // old single-slot wiring both consents of a double-tap read the same latest
+        // token and both passed every gate below; now the second is dropped here.
+        val startToken = when {
+            startTokenExtra == 0L -> pendingStartToken
+            startTokenExtra == pendingStartToken -> startTokenExtra
+            else -> {
+                cachedPermission = null
+                SessionTimeline.state("BRIDGE_START", "consent result ignored — grant belongs to a superseded or already-consumed start intent")
+                return
+            }
+        }
+        // Consume the grant either way: exactly one onMediaProjectionResult call
+        // resolves one start intent (R4-4). A denial, a drop, and a successful launch
+        // all end the consent window — a duplicate grant for the same intent cannot
+        // re-enter, and the next startCast begins a fresh token.
+        pendingStartToken = 0L
+        startIntentInFlight.set(false)
         if (!epochGate.isCurrent(startToken)) {
             // M-22 race (a): the user stopped the cast while the system consent dialog was
             // up. The late grant/denial belongs to a cancelled start intent — drop it
-            // (the token stays unconsumed either way) instead of launching a cast that was
-            // explicitly stopped, and leave the IDLE state the stop published untouched.
+            // instead of launching a cast that was explicitly stopped, and leave the
+            // IDLE state the stop published untouched.
             cachedPermission = null
             SessionTimeline.state("BRIDGE_START", "consent result ignored — cast was stopped mid-consent")
             return
@@ -695,13 +758,18 @@ object CastBridgeRuntime {
         label: String,
         startToken: Long
     ) {
+        // R4-4: the launch is underway — past the consent window. From here the epoch
+        // tokens own newest-wins (a newer begin() invalidates this worker at every
+        // gate below), so the next startCast may proceed; a second start while the
+        // FIRST was still consent-pending was already refused in startCast.
+        startIntentInFlight.set(false)
         // M-22: a stop that already landed cancels this start before it touches the
         // arbiter or publishes PROBING — the stop path owns the state from here on.
         if (!epochGate.isCurrent(startToken)) return
         // M-24: single-cast arbitration against the app UI (and any other owner). A new
         // claimant runs the previous owner's hook synchronously; ours is a pure stop path
         // (stopBridgeCast — never claims again), so preemption cannot recurse.
-        ActiveCastArbiter.PROCESS.claim(BRIDGE_OWNER_TAG) {
+        val arbiterClaimToken = ActiveCastArbiter.PROCESS.claim(BRIDGE_OWNER_TAG) {
             val hookCtx = appCtx
             if (hookCtx != null) {
                 stopBridgeCast(hookCtx, "preempted by another cast owner")
@@ -711,7 +779,15 @@ object CastBridgeRuntime {
         // join). A stop that landed during that window bumped the epoch and published
         // IDLE — re-check before publishing PROBING so the stale start cannot wedge the
         // dropdown at "starting" with nothing left to correct it.
-        if (!epochGate.isCurrent(startToken)) return
+        if (!epochGate.isCurrent(startToken)) {
+            // R4-8: this stale start claimed the arbiter a moment ago and now brings
+            // nothing live — release OUR claim (token-checked) instead of stranding it
+            // on owner "bridge" with nothing behind it. The token check is the point: a
+            // NEWER bridge start may have re-claimed the same tag while this one went
+            // stale, and dropping ITS registration would leave its live cast unarbitrated.
+            ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, arbiterClaimToken)
+            return
+        }
         updateState(context) {
             it.copy(
                 phase = CastBridgeContract.PHASE_PROBING,
@@ -870,6 +946,11 @@ object CastBridgeRuntime {
      */
     private fun stopBridgeCast(context: Context, reason: String) {
         epochGate.bump()
+        // R4-4: a stop consumes any start intent still awaiting its consent grant —
+        // the in-flight refusal must not outlive the cast it was guarding, and a late
+        // grant for the stopped intent is dropped by the M-22 gate below anyway.
+        startIntentInFlight.set(false)
+        pendingStartToken = 0L
         cancelVerify()
         runCatching { castHandler?.stopAll(reason) }
         runCatching { captureHub?.release() }

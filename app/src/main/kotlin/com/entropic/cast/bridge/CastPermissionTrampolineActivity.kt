@@ -13,11 +13,21 @@ import com.entropic.cast.capture.ScreenCapturePermission
  */
 class CastPermissionTrampolineActivity : Activity() {
 
+    /**
+     * R4-4: the start-intent epoch token this trampoline was launched under. Echoed
+     * back to CastBridgeRuntime so the grant resolves against the epoch that captured
+     * it — not against whatever sits in the shared pendingStartToken slot when the
+     * user finally answers the prompt.
+     */
+    private fun startTokenExtra(): Long = runCatching {
+        intent.getLongExtra(CastBridgeRuntime.EXTRA_START_TOKEN, 0L)
+    }.getOrDefault(0L)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (mgr == null) {
-            CastBridgeRuntime.onMediaProjectionResult(this, null)
+            CastBridgeRuntime.onMediaProjectionResult(this, null, startTokenExtra())
             finish()
             return
         }
@@ -25,7 +35,7 @@ class CastPermissionTrampolineActivity : Activity() {
             @Suppress("DEPRECATION")
             startActivityForResult(mgr.createScreenCaptureIntent(), REQ_CAPTURE)
         }.onFailure {
-            CastBridgeRuntime.onMediaProjectionResult(this, null)
+            CastBridgeRuntime.onMediaProjectionResult(this, null, startTokenExtra())
             finish()
         }
     }
@@ -39,7 +49,7 @@ class CastPermissionTrampolineActivity : Activity() {
             } else {
                 null
             }
-            CastBridgeRuntime.onMediaProjectionResult(this, perm)
+            CastBridgeRuntime.onMediaProjectionResult(this, perm, startTokenExtra())
         }
         finish()
     }

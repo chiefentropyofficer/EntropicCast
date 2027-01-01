@@ -130,6 +130,35 @@ fun main() {
     check("Concurrent claim/release finishes without deadlock", done.get() == 3)
     check("Concurrent claim/release leaves no owner behind", shared.currentOwner() == null, "got ${shared.currentOwner()}")
 
+    // ------------------------------------------ 8. R4-8 claim tokens
+    // A stale same-tag start must only be able to drop ITS OWN registration — the single
+    // owner tag alone cannot distinguish it from the newer same-tag claim that replaced it.
+    val tok = ActiveCastArbiter()
+    val staleToken = tok.claim("bridge") { }
+    check("Claim returns a token", staleToken > 0, "token=$staleToken")
+    // A newer bridge start re-claims the same tag (hook refresh, no dispatch).
+    var newerHook = 0
+    val newerToken = tok.claim("bridge") { newerHook++ }
+    check("Newer same-tag claim gets a distinct token", newerToken != staleToken, "$staleToken vs $newerToken")
+    check("Newer claim keeps the tag", tok.currentOwner() == "bridge")
+    // The STALE start's token-checked release must NOT drop the newer claim.
+    tok.release("bridge", staleToken)
+    check("R4-8: stale token-checked release leaves the newer same-tag claim in place", tok.currentOwner() == "bridge")
+    // The newer claim's own token-checked release does clear it.
+    tok.release("bridge", newerToken)
+    check("R4-8: current token's release clears the claim", tok.currentOwner() == null)
+    // The token-less stop-path release still drops whatever the tag holds (stopBridgeCast
+    // semantics: nothing of that owner is live anymore).
+    val t2 = tok.claim("bridge") { }
+    tok.release("bridge")
+    check("R4-8: token-less release (stop path) still clears the tag", tok.currentOwner() == null)
+    // Token mismatch across owners stays a no-op (owner check first).
+    val t3 = tok.claim("ui") { }
+    tok.release("bridge", t2)
+    check("R4-8: token release by a non-owner is still a no-op", tok.currentOwner() == "ui")
+    tok.release("ui", t3)
+    check("R4-8: token cleanup", tok.currentOwner() == null)
+
     println(if (failures == 0) "ACTIVE CAST ARBITER M-24: ALL PASS" else "ACTIVE CAST ARBITER M-24: $failures FAILURE(S)")
     if (failures > 0) kotlin.system.exitProcess(1)
 }
