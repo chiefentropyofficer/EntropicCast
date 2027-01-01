@@ -373,11 +373,24 @@ class MainActivity : Activity() {
         castHandler.onCastStopped = null
         consoleLog.clear()
         mainHandler.removeCallbacksAndMessages(null)
-        castHandler.stopAll("app closing")
-        captureHub.release()
-        // R3-M17: the process-wide arbiter singleton otherwise keeps owner "ui" plus this
-        // Activity-capturing onPreempted hook alive for process lifetime.
-        ActiveCastArbiter.PROCESS.release("ui")
+        // R9-3.4 (completes R8-L14): the joining teardown (stopAll's engine-stop thread
+        // joins + captureHub.release's EGL pacer join, up to ~3 s) moves OFF the main
+        // thread exactly like stopCastingCompletely's worker — onDestroy runs on main
+        // during activity close and was the last remaining synchronous stop lane. The
+        // arbiter release snapshots the claim token BEFORE the teardown and releases
+        // token-checked afterwards (R5-2 pattern): a NEW "ui" claim (a recreated
+        // Activity racing this teardown) gets a fresh token and is never dropped by the
+        // stale stop. R3-M17's process-lifetime hook leak is still resolved — the token-
+        // checked release runs in the worker's finally on every exit path.
+        val claimToken = ActiveCastArbiter.PROCESS.currentClaimTokenOf("ui")
+        Thread({
+            try {
+                castHandler.stopAll("app closing")
+                captureHub.release()
+            } finally {
+                ActiveCastArbiter.PROCESS.release("ui", claimToken)
+            }
+        }, "ui-destroy-stop").apply { isDaemon = true; start() }
         sinkServer.shutdown()
         lanScanner.shutdown()
         probeEngine.shutdown()

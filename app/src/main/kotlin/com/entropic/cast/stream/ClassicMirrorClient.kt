@@ -233,7 +233,8 @@ class ClassicMirrorClient(
      * `Transfer-Encoding: chunked` body is now drained (and captured, bounded) too —
      * a chunked GET /stream.xml reply with no Content-Length used to leave its body
      * bytes on the wire, which the next readHttpResponse then misparsed as the POST
-     * /stream status line.
+     * /stream status line. R9-3.1: every chunk is drained IN FULL — only the
+     * CAPTURE is bounded; the drain itself never stops mid-chunk.
      */
     internal fun readHttpResponse(input: InputStream): HttpReply? {
         return try {
@@ -285,7 +286,10 @@ class ClassicMirrorClient(
                 body = sink.toByteArray()
             } else if (chunked) {
                 // R8-L3: drain the chunked body so its bytes can never be misparsed as the
-                // next reply's status line. Bounded by MAX_BODY_BYTES per chunk and in total.
+                // next reply's status line. R9-3.1: the CAPTURE is bounded (MAX_BODY_BYTES)
+                // but the DRAIN is not — the old coerceAtMost(MAX_BODY_BYTES) stopped
+                // mid-chunk on oversized chunks and left the undrained tail to be misparsed
+                // as chunk framing, exactly the stray-byte symptom this drain exists to fix.
                 val sink = ByteArrayOutputStream(1024)
                 chunkDrain@ while (true) {
                     val sizeLine = readLineBounded(input) ?: break@chunkDrain
@@ -298,12 +302,14 @@ class ClassicMirrorClient(
                         }
                         break
                     }
-                    var still = chunkSize.coerceAtMost(MAX_BODY_BYTES)
+                    var still = chunkSize
                     val readBuf = ByteArray(minOf(still, 1024))
                     while (still > 0) {
                         val n = input.read(readBuf, 0, minOf(readBuf.size, still))
                         if (n < 0) break@chunkDrain
-                        if (sink.size() < MAX_BODY_BYTES) sink.write(readBuf, 0, n)
+                        if (sink.size() < MAX_BODY_BYTES) {
+                            sink.write(readBuf, 0, minOf(n, MAX_BODY_BYTES - sink.size()))
+                        }
                         still -= n
                         consumed += n
                     }

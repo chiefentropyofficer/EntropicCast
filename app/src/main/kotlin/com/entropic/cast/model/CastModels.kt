@@ -74,9 +74,17 @@ const val SSID_REDACTED = "<redacted>"
  *   historical block shape).
  */
 fun buildLinkInfoBlock(link: ActiveWifiLink, redactSsid: Boolean, permsLine: String = ""): String = buildString {
-    appendLine(
-        "Wi-Fi: ${if (link.connected) (if (redactSsid) SSID_REDACTED else link.ssid) else "Not connected"} · Internet=${link.hasInternet}"
-    )
+    // R9-3.2: match the app-wide M-20 presence-only convention — a BLANK SSID logs "-"
+    // (no value exists to redact), a present one logs the placeholder. The old line
+    // rendered "<redacted>" even for a blank SSID, falsely implying a value existed.
+    // The display twin (redactSsid=false) keeps the historical raw rendering.
+    val wifiLabel = when {
+        !link.connected -> "Not connected"
+        !redactSsid -> link.ssid
+        link.ssid.isNotBlank() -> SSID_REDACTED
+        else -> "-"
+    }
+    appendLine("Wi-Fi: $wifiLabel · Internet=${link.hasInternet}")
     appendLine("Phone: ${link.phoneIp.ifBlank { "-" }} · Gateway: ${link.gatewayIp.ifBlank { "-" }}")
     appendLine("Radio: ${link.linkSpeedMbps} Mbps · ${link.rssiDbm} dBm · ${link.frequencyMhz} MHz")
     if (permsLine.isNotBlank()) append(permsLine)

@@ -368,7 +368,13 @@ class CastConduitCoordinator(
             // replace is now safe by construction; feedback commits bump conduitRev, not
             // targetGen, so nothing else can interleave invisibly.
             lastChamber = CastEliminationChamber.load(context, fp)
-            lastGlovebox = glovebox
+            // R9-3.3: the glovebox twin of R8-L16 — the entry-time copy read outside the
+            // lock is fine for vec construction and the merge-aware URL refresh above, but
+            // wholesale-replacing lastGlovebox with it dropped any concurrently committed
+            // cooldown counters from memory. A disk-fresh read here includes the URL
+            // refresh (applyAndSave already persisted it) and every transient committed
+            // before this point, so the replace is safe by construction.
+            lastGlovebox = SinkGloveboxStore.load(context, fp)
             lastSealed = sealed
             lastBlueprintMatched = false
             lastHasPrev = hasPrev
