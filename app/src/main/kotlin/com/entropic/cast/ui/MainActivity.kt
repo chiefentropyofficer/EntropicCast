@@ -1115,6 +1115,10 @@ class MainActivity : Activity() {
             captureHub.release()
             postUi {
                 activeLaunch = null
+                // R5-16: an honest label on this null path — a late start outcome
+                // arriving after the preemption is dropped by the R4-6 identity gate,
+                // and without a label here the old "Switching to #N…" text stuck.
+                statusLabel.text = "Stopped — another cast took over"
                 homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
                 refreshHomeStage()
                 refreshPrimaryButton()
@@ -1292,14 +1296,25 @@ class MainActivity : Activity() {
 
                     is FeedbackOutcome.Blocked -> {
                         lastConduitUi = outcome.snapshot
-                        activeLaunch = null
-                        activeBrowserQrUrl = null
-                        captureHub.release()
+                        // R5-15: gate the teardown on the launch this feedback belonged
+                        // to — a superseded heal outcome (target switched / chamber reset
+                        // mid-heal) must not null activeLaunch or release the capture hub
+                        // of the candidate that went live in the meantime.
+                        if (activeLaunch === launch) {
+                            activeLaunch = null
+                            activeBrowserQrUrl = null
+                            captureHub.release()
+                        }
                         homeStage = HomeStage.DECK
-                        statusLabel.text = "Stopped: see diagnosis"
+                        // R5-14: render the actual reason (mirrors Blocked.SealFailed).
+                        // The old "Stopped: see diagnosis" label dropped R4-5's honest
+                        // superseded-heal reasons on the floor, and in the reset case the
+                        // diagnosis surface was blank too (the reset cleared the banner).
+                        statusLabel.text = outcome.reason.ifBlank { "Stopped: see diagnosis" }
                         refreshHomeStage()
                         refreshPrimaryButton()
                         refreshWorkbench()
+                        Toast.makeText(this, outcome.reason, Toast.LENGTH_LONG).show()
                     }
 
                     FeedbackOutcome.NoActive -> {
@@ -1715,6 +1730,10 @@ class MainActivity : Activity() {
             settingsPane.setLanStatus("Wi-Fi switched — tap Run Probe or Scan LAN")
             if (!castHandler.isBusy() && !probingNow) {
                 activeLaunch = null
+                // R5-16: honest label on this null path too — the R4-6 identity gate
+                // drops any late outcome that follows, so the previous label must not
+                // stick.
+                statusLabel.text = "Wi-Fi network switched — stopped"
                 probeGen++
                 lastConduitUi = conduit.clearCurrentTarget(link.ssid.ifBlank { "OS Wi-Fi synced" })
                 homeStage = HomeStage.IDLE
