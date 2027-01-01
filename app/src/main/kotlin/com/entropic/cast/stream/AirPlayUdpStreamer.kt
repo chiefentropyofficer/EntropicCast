@@ -7,9 +7,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.view.Surface
-import com.entropic.cast.capture.ScreenCaptureEngine
 import com.entropic.cast.capture.ScreenCaptureHub
-import com.entropic.cast.capture.ScreenCapturePermission
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
@@ -28,6 +26,12 @@ import java.util.concurrent.atomic.AtomicReference
  * TCP 7100 writes run on a dedicated [AirPlayMirrorWriter] thread with bounded drop-to-IDR (D5),
  * reusable packet slabs from [SessionBufferPool] (D6), parameterized [AirPlayVideoProfile] (D8),
  * and optional shared [ScreenCaptureHub] for zero-reprompt candidate switching.
+ *
+ * LIVE_SCREEN runs demand an active hub: API 29+ consent tokens are single-use, so the
+ * Intent behind the run was already consumed by ScreenCaptureHub.startSession() and no
+ * second projection can ever be created from it. When the hub is inactive at stream
+ * start (projection revoked mid-handshake) the run fails fast and honestly as
+ * projection-revoked — no foreground-service restart, no notification flash (M-21).
  */
 class AirPlayUdpStreamer(
     private val context: Context,
@@ -53,7 +57,6 @@ class AirPlayUdpStreamer(
         val host: String,
         val port: Int,
         val mirror: ClassicMirrorClient.MirrorLink?,
-        val capture: ScreenCapturePermission?,
         val captureHub: ScreenCaptureHub?,
         val useQ3232: Boolean,
         val profile: AirPlayVideoProfile,
@@ -79,7 +82,6 @@ class AirPlayUdpStreamer(
         host: String,
         port: Int,
         mirror: ClassicMirrorClient.MirrorLink? = null,
-        capture: ScreenCapturePermission? = null,
         useQ3232Override: Boolean? = null,
         videoProfileOverride: AirPlayVideoProfile? = null,
         onCloseTransport: (() -> Unit)? = null,
@@ -101,7 +103,6 @@ class AirPlayUdpStreamer(
                 host = host,
                 port = port,
                 mirror = mirror,
-                capture = capture,
                 captureHub = captureHub,
                 useQ3232 = useQ3232Override ?: useQ3232Timestamps,
                 profile = videoProfileOverride ?: videoProfile,
@@ -150,10 +151,12 @@ class AirPlayUdpStreamer(
         val port = run.port
         val mirror = run.mirror
         val connId = mirror?.connId ?: 0
-        val capturePerm = run.capture
         val captureHub = run.captureHub
-        val useHubScreen = mirror != null && captureHub?.isActive() == true
-        val useRealScreen = useHubScreen || (mirror != null && capturePerm != null)
+        // Non-null only while this mirror run has a live projection to feed from. The dead
+        // direct-projection fallback is gone (M-21): single-use consent tokens can never be
+        // re-consumed, so an inactive hub at stream start means "projection revoked".
+        val liveHub: ScreenCaptureHub? = if (mirror != null) captureHub?.takeIf { it.isActive() } else null
+        val useRealScreen = liveHub != null
         val profile = run.profile
         val tsMode = if (run.useQ3232) "q3232" else "bootUs"
 
@@ -167,7 +170,6 @@ class AirPlayUdpStreamer(
         var socket: DatagramSocket? = null
         var codec: MediaCodec? = null
         var inputSurface: Surface? = null
-        var captureEngine: ScreenCaptureEngine? = null
         var attachedToHub = false
         var writer: AirPlayMirrorWriter? = null
         var targetAddr: InetAddress? = null
@@ -182,6 +184,24 @@ class AirPlayUdpStreamer(
         var udpWindowMaxWriteMs = 0L
         var udpSessionMaxWriteMs = 0L
         val stopReason = AtomicReference("user_stop")
+
+        if (mirror != null && captureHub != null && liveHub == null) {
+            // M-21: this run was launched as LIVE_SCREEN, so the consent Intent behind it
+            // was already consumed once by ScreenCaptureHub.startSession() — API 29+ tokens
+            // are single-use and a second getMediaProjection() from the same Intent can
+            // never succeed. An inactive hub at stream start means the projection was
+            // revoked mid-handshake: fail fast and honestly as projection-revoked (no FGS
+            // restart, no notification flash, no test-pattern stand-in) instead of feeding
+            // the dead token to a direct-projection path that always threw.
+            stopReason.compareAndSet("user_stop", "projection_revoked")
+            SessionTimeline.err(
+                "AIRPLAY_STREAM",
+                "Projection revoked before the video stream started — restart the cast to re-consent",
+                connId = connId
+            )
+            log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Screen projection revoked — restart the cast to re-consent")
+            return
+        }
 
         fun wireTimestamp(bootUs: Long): Long =
             if (run.useQ3232) AirPlayPacketFramer.toNtpQ3232(bootUs) else bootUs
@@ -305,8 +325,8 @@ class AirPlayUdpStreamer(
             inputSurface = surf
             activeCodec.start()
 
-            if (useHubScreen && captureHub != null) {
-                val ok = captureHub.attachOutputSurface(
+            if (useRealScreen) {
+                val ok = liveHub.attachOutputSurface(
                     targetSurface = surf,
                     width = width,
                     height = height,
@@ -323,29 +343,6 @@ class AirPlayUdpStreamer(
                 if (!ok) {
                     stopReason.compareAndSet("user_stop", "capture_hub_attach_failed")
                     log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Shared screen capture attach failed")
-                    return
-                }
-            } else if (useRealScreen && capturePerm != null) {
-                val dpi = context.resources.displayMetrics.densityDpi.coerceAtLeast(160)
-                val engine = ScreenCaptureEngine(context)
-                captureEngine = engine
-                val ok = engine.start(
-                    permission = capturePerm,
-                    width = width,
-                    height = height,
-                    densityDpi = dpi,
-                    targetSurface = surf,
-                    connId = connId,
-                    onRevoked = {
-                        if (!run.stopFlag.get()) {
-                            stopReason.compareAndSet("user_stop", "capture_revoked")
-                            run.stopFlag.set(true)
-                        }
-                    }
-                )
-                if (!ok) {
-                    stopReason.compareAndSet("user_stop", "capture_start_failed")
-                    log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Screen capture failed to start")
                     return
                 }
             }
@@ -541,7 +538,6 @@ class AirPlayUdpStreamer(
             if (attachedToHub) {
                 runCatching { captureHub?.detachOutputSurface(inputSurface, connId) }
             }
-            runCatching { captureEngine?.stop(connId) }
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { inputSurface?.release() }

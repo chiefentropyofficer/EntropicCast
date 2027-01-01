@@ -27,6 +27,7 @@ import android.widget.Toast
 import com.entropic.cast.capture.ScreenCaptureHub
 import com.entropic.cast.capture.ScreenCapturePermission
 import com.entropic.cast.codec.CodecToolbox
+import com.entropic.cast.bridge.ActiveCastArbiter
 import com.entropic.cast.conduit.CaptureSource
 import com.entropic.cast.conduit.CastConduitCoordinator
 import com.entropic.cast.conduit.ConduitUiSnapshot
@@ -270,6 +271,7 @@ class MainActivity : Activity() {
         captureHub.setGlobalRevokeListener {
             postUi {
                 castHandler.stopAll("screen capture revoked")
+                ActiveCastArbiter.PROCESS.release("ui")
                 activeLaunch = null
                 if (homeStage == HomeStage.FEEDBACK || homeStage == HomeStage.SEALED_ACTIVE) {
                     homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
@@ -1055,6 +1057,20 @@ class MainActivity : Activity() {
         refreshWorkbench()
         SessionTimeline.setButton("CAST_CAND_${launch.deckIndex + 1}")
 
+        // Single-cast arbitration (audit M-24): claiming here cleanly preempts a
+        // headless bridge cast (its onPreempted hook stops it) before this UI cast
+        // starts. Pure stop path only — never re-claims.
+        ActiveCastArbiter.PROCESS.claim("ui") {
+            castHandler.stopAll("preempted by bridge cast")
+            captureHub.release()
+            postUi {
+                activeLaunch = null
+                homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
+                refreshHomeStage()
+                refreshPrimaryButton()
+            }
+        }
+
         val launchedFp = launch.ir.fingerprint
         val ok = castLauncher.startPipeline(
             ir = launch.ir,
@@ -1190,6 +1206,7 @@ class MainActivity : Activity() {
         SessionTimeline.setButton("STOP_CAST")
         castHandler.stopAll(reason)
         captureHub.release()
+        ActiveCastArbiter.PROCESS.release("ui")
         activeLaunch = null
         activeBrowserQrUrl = null
         if (homeStage == HomeStage.FEEDBACK || homeStage == HomeStage.SEALED_ACTIVE) {

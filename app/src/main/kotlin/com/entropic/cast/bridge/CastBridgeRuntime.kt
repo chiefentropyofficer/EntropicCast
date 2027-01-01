@@ -62,7 +62,11 @@ object CastBridgeRuntime {
     /** Stable requestCode for the screen-capture consent PendingIntent handed to EntropicUI (P-2). */
     private const val PERMISSION_PI_REQUEST_CODE = 0x4550
 
+    /** Owner tag this runtime registers under the shared single-cast arbiter (M-24). */
+    private const val BRIDGE_OWNER_TAG = "bridge"
+
     private val lock = Any()
+    private val epochGate = EpochGate()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "cast-bridge-rt").apply { isDaemon = true }
@@ -93,6 +97,10 @@ object CastBridgeRuntime {
 
     @Volatile
     private var pendingStartLabel: String = ""
+
+    /** Epoch token captured by the start intent currently in flight (M-22). */
+    @Volatile
+    private var pendingStartToken: Long = 0L
 
     @Volatile
     private var cachedPermission: ScreenCapturePermission? = null
@@ -128,12 +136,16 @@ object CastBridgeRuntime {
             handler.onCastStopped = { _, _ ->
                 val ctx2 = appCtx
                 if (ctx2 != null && state.phase == CastBridgeContract.PHASE_CASTING) {
+                    // The bridge's own cast ended (TV off, socket death, teardown): the
+                    // single-cast claim goes back to the pool (M-24, idempotent release).
+                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG)
                     updateState(ctx2) { it.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false) }
                 }
             }
             handler.onActiveModeChanged = { active ->
                 val ctx2 = appCtx
                 if (ctx2 != null && active == null && state.phase == CastBridgeContract.PHASE_CASTING) {
+                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG)
                     updateState(ctx2) { it.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false) }
                 }
             }
@@ -162,7 +174,10 @@ object CastBridgeRuntime {
                     if (link.connected && link.phoneIp.isNotBlank()) {
                         known.recentHostsForPhoneIp(
                             phoneIp = link.phoneIp,
-                            excludeGatewayIp = if (link.hasInternet) link.gatewayIp else ""
+                            excludeGatewayIp = com.entropic.cast.probe.RouterGuardPolicy.excludeGatewayIp(
+                                wifi.isCurrentLinkSoftAp(), link.gatewayIp
+                            ),
+                            prefixLen = wifi.activeLinkPrefixLength()
                         )
                     } else {
                         emptyList()
@@ -175,6 +190,9 @@ object CastBridgeRuntime {
                 handler.stopAll("screen capture revoked")
                 cachedPermission = null
                 cancelVerify()
+                // The projection (and with it the bridge cast) is gone: hand the
+                // single-cast claim back (M-24, idempotent release).
+                ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG)
                 updateState(ctx) {
                     it.copy(
                         phase = CastBridgeContract.PHASE_IDLE,
@@ -588,6 +606,11 @@ object CastBridgeRuntime {
         }
         val label = shortLabel.trim().ifBlank { state.activeTarget.ifBlank { prepared.ir.link.targetHost } }
         pendingStartLabel = label
+        // M-22: capture the epoch of THIS start intent. A stopCast() while the consent
+        // dialog is up (or while the pipeline is starting) bumps the epoch and makes the
+        // late grant/outcome publish nothing.
+        val startToken = epochGate.begin()
+        pendingStartToken = startToken
         val perm = cachedPermission
         if (perm == null) {
             // P-2: this runs inside ContentProvider.call() on a binder thread of a BACKGROUND
@@ -623,16 +646,28 @@ object CastBridgeRuntime {
                 putString(CastBridgeContract.KEY_PHASE, CastBridgeContract.PHASE_PROBING)
             }
         }
-        launchWithPermission(context, prepared, perm, label)
+        launchWithPermission(context, prepared, perm, label, startToken)
         return Bundle().apply {
             putBoolean(CastBridgeContract.KEY_OK, true)
             putBoolean(CastBridgeContract.KEY_NEEDS_PERMISSION, false)
-            putString(CastBridgeContract.KEY_PHASE, CastBridgeContract.PHASE_CASTING)
+            // Low-28: the pipeline outcome arrives seconds later via onStartOutcome; the
+            // synchronous reply must stay at PROBING until the pipeline is confirmed live.
+            putString(CastBridgeContract.KEY_PHASE, CastBridgeContract.PHASE_PROBING)
         }
     }
 
     fun onMediaProjectionResult(context: Context, perm: ScreenCapturePermission?) {
         ensureInitialized(context)
+        val startToken = pendingStartToken
+        if (!epochGate.isCurrent(startToken)) {
+            // M-22 race (a): the user stopped the cast while the system consent dialog was
+            // up. The late grant/denial belongs to a cancelled start intent — drop it
+            // (the token stays unconsumed either way) instead of launching a cast that was
+            // explicitly stopped, and leave the IDLE state the stop published untouched.
+            cachedPermission = null
+            SessionTimeline.state("BRIDGE_START", "consent result ignored — cast was stopped mid-consent")
+            return
+        }
         if (perm == null) {
             updateState(context) {
                 it.copy(
@@ -650,15 +685,28 @@ object CastBridgeRuntime {
         cachedPermission = perm
         val prepared = lastPrepared ?: return
         val label = pendingStartLabel.ifBlank { state.activeTarget }
-        launchWithPermission(context, prepared, perm, label)
+        launchWithPermission(context, prepared, perm, label, startToken)
     }
 
     private fun launchWithPermission(
         context: Context,
         prepared: PreparedLaunch,
         perm: ScreenCapturePermission,
-        label: String
+        label: String,
+        startToken: Long
     ) {
+        // M-22: a stop that already landed cancels this start before it touches the
+        // arbiter or publishes PROBING — the stop path owns the state from here on.
+        if (!epochGate.isCurrent(startToken)) return
+        // M-24: single-cast arbitration against the app UI (and any other owner). A new
+        // claimant runs the previous owner's hook synchronously; ours is a pure stop path
+        // (stopBridgeCast — never claims again), so preemption cannot recurse.
+        ActiveCastArbiter.PROCESS.claim(BRIDGE_OWNER_TAG) {
+            val hookCtx = appCtx
+            if (hookCtx != null) {
+                stopBridgeCast(hookCtx, "preempted by another cast owner")
+            }
+        }
         updateState(context) {
             it.copy(
                 phase = CastBridgeContract.PHASE_PROBING,
@@ -675,11 +723,24 @@ object CastBridgeRuntime {
         worker.execute {
             val launcher = castLauncher ?: return@execute
             val hub = captureHub ?: return@execute
+            // M-22: a stop that already landed makes this whole start a no-op — the stop
+            // path owns the state from here on.
+            if (!epochGate.isCurrent(startToken)) return@execute
             if (prepared.ir.video.captureSource == CaptureSource.LIVE_SCREEN && !hub.isActive()) {
                 // Bridge-owned LIVE_SCREEN decks need the shared VirtualDisplay started here;
                 // runners fall back to the test pattern whenever the hub is not active.
                 // Mirror MainActivity's capture-hub-init path: abort on a failed session start.
                 val hubStarted = hub.startSession(perm)
+                if (!epochGate.isCurrent(startToken)) {
+                    // M-22 race (b): a stop landed mid-startSession. stopBridgeCast's hub
+                    // release saw null fields (they publish at the very end), so release
+                    // whatever startSession just published — no orphan projection may
+                    // survive a start the user already stopped.
+                    runCatching { hub.release() }
+                    cachedPermission = null
+                    cancelVerify()
+                    return@execute
+                }
                 if (!hubStarted) {
                     cachedPermission = null
                     cancelVerify()
@@ -700,9 +761,14 @@ object CastBridgeRuntime {
             val started = launcher.startPipeline(
                 ir = prepared.ir,
                 captureHub = hub,
-                captureFallback = perm,
                 onStartOutcome = { ok, detail ->
-                    if (ok) {
+                    if (!epochGate.isCurrent(startToken)) {
+                        // M-22 race (b): stopCast landed mid-startup. The stop path already
+                        // set IDLE and stopped whatever was live when it ran; anything this
+                        // start brought up after the stop must be torn back down, and no
+                        // state field may be published from here.
+                        runCatching { castHandler?.stopAll("bridge start cancelled by stop") }
+                    } else if (ok) {
                         updateState(context) {
                             it.copy(
                                 phase = CastBridgeContract.PHASE_CASTING,
@@ -734,22 +800,29 @@ object CastBridgeRuntime {
                 }
             )
             if (!started) {
-                // The launch was refused before consuming the consent Intent; drop the cached
-                // token anyway so the retry goes through a fresh trampoline instead of reusing
-                // an Intent that may already have been consumed or gone stale.
-                cachedPermission = null
-                cancelVerify()
-                updateState(context) {
-                    it.copy(
-                        phase = CastBridgeContract.PHASE_ERROR,
-                        verifiedLive = false,
-                        errorCode = "PIPELINE_BUSY",
-                        errorTitle = "Cast Could Not Start",
-                        errorExplanation = "Another stream may still be shutting down. Wait a moment and retry.",
-                        errorFixAction = CastBridgeContract.FIX_RETRY,
-                        errorFixLabel = "Retry"
-                    )
+                if (epochGate.isCurrent(startToken)) {
+                    // The launch was refused before consuming the consent Intent; drop the cached
+                    // token anyway so the retry goes through a fresh trampoline instead of reusing
+                    // an Intent that may already have been consumed or gone stale.
+                    cachedPermission = null
+                    cancelVerify()
+                    updateState(context) {
+                        it.copy(
+                            phase = CastBridgeContract.PHASE_ERROR,
+                            verifiedLive = false,
+                            errorCode = "PIPELINE_BUSY",
+                            errorTitle = "Cast Could Not Start",
+                            errorExplanation = "Another stream may still be shutting down. Wait a moment and retry.",
+                            errorFixAction = CastBridgeContract.FIX_RETRY,
+                            errorFixLabel = "Retry"
+                        )
+                    }
                 }
+                // else: stale refusal after a stop — the stop path owns the state; publish nothing.
+            } else if (!epochGate.isCurrent(startToken)) {
+                // startPipeline accepted the launch but a stop landed right after it: the
+                // pipeline is going live behind the stop's back — kill it now (M-22).
+                runCatching { castHandler?.stopAll("bridge start cancelled by stop") }
             }
         }
     }
@@ -775,6 +848,23 @@ object CastBridgeRuntime {
 
     fun stopCast(context: Context, reason: String = "Stopped by user"): Bundle {
         ensureInitialized(context)
+        stopBridgeCast(context, reason)
+        ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG)
+        return Bundle().apply {
+            putBoolean(CastBridgeContract.KEY_OK, true)
+            putString(CastBridgeContract.KEY_PHASE, CastBridgeContract.PHASE_IDLE)
+        }
+    }
+
+    /**
+     * The one bridge stop path, shared by the user stop ([stopCast]) and the preemption
+     * hook (M-24). Bumps the epoch gate (M-22) so any in-flight start — mid-consent or
+     * mid-startup — publishes nothing afterwards, then stops the stream, releases the
+     * capture hub and lands the state at IDLE. Never claims the arbiter itself, so the
+     * preemption hook cannot recurse.
+     */
+    private fun stopBridgeCast(context: Context, reason: String) {
+        epochGate.bump()
         cancelVerify()
         runCatching { castHandler?.stopAll(reason) }
         runCatching { captureHub?.release() }
@@ -789,10 +879,6 @@ object CastBridgeRuntime {
                 errorFixAction = "",
                 errorFixLabel = ""
             )
-        }
-        return Bundle().apply {
-            putBoolean(CastBridgeContract.KEY_OK, true)
-            putString(CastBridgeContract.KEY_PHASE, CastBridgeContract.PHASE_IDLE)
         }
     }
 

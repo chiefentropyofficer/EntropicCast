@@ -21,11 +21,16 @@ import com.entropic.cast.log.SessionTimeline
  *    stalls in DLNA MPEG-TS & HLS) while keeping AirPlay in immediate frame-wakeup mode (<1 ms copy).
  *  - Transparently falls back to direct `VirtualDisplay.setSurface()` if EGL14 fails on exotic GPUs.
  *  - Starts ScreenCaptureService in foreground BEFORE getMediaProjection() (API 34-36 safe).
+ *  - Refcounts itself in the process-wide [CaptureOwnership] registry (H-5): MainActivity
+ *    and CastBridgeRuntime each own a hub, and a dying session (a second consented
+ *    projection auto-stops the first on Android 14+) must never stop the one foreground
+ *    service a live sibling projection still requires.
  */
 class ScreenCaptureHub(private val context: Context) {
 
     private val lock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val sessionId: Int = CaptureOwnership.newSessionId()
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var projectionCallback: MediaProjection.Callback? = null
@@ -35,6 +40,7 @@ class ScreenCaptureHub(private val context: Context) {
     private var currentSurface: Surface? = null
     private var currentUsedDirectFallback: Boolean = false
     private var currentRevokeListener: (() -> Unit)? = null
+    private var ownershipRegistered: Boolean = false
     @Volatile private var globalRevokeListener: (() -> Unit)? = null
     private var activeWidth: Int = 1280
     private var activeHeight: Int = 720
@@ -64,10 +70,16 @@ class ScreenCaptureHub(private val context: Context) {
             SessionTimeline.err("CAPTURE_HUB", "Foreground service did not become ready", connId = connId)
             return false
         }
+        // H-5: register as a live capture owner BEFORE getMediaProjection(). A second
+        // consented projection auto-stops the first on Android 14+, and the dying
+        // session's onStop must not stop the one foreground service THIS projection
+        // requires — registration makes the shared stop below a no-op while we live.
+        CaptureOwnership.PROCESS.acquire(sessionId)
+        synchronized(lock) { ownershipRegistered = true }
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (mgr == null) {
             SessionTimeline.err("CAPTURE_HUB", "MediaProjectionManager unavailable", connId = connId)
-            ScreenCaptureService.stop(context)
+            abandonOwnershipAndStopService()
             return false
         }
         // Locals created below are published to hub fields only at the very end; track them
@@ -86,7 +98,7 @@ class ScreenCaptureHub(private val context: Context) {
             val mp = mgr.getMediaProjection(permission.resultCode, permission.data)
             if (mp == null) {
                 SessionTimeline.err("CAPTURE_HUB", "getMediaProjection() returned null", connId = connId)
-                ScreenCaptureService.stop(context)
+                abandonOwnershipAndStopService()
                 return false
             }
             localMp = mp
@@ -154,7 +166,7 @@ class ScreenCaptureHub(private val context: Context) {
             val initialVdSurface = activePacer?.inputSurface ?: parkSurf
             if (initialVdSurface == null) {
                 runCatching { mp.stop() }
-                ScreenCaptureService.stop(context)
+                abandonOwnershipAndStopService()
                 return false
             }
 
@@ -177,7 +189,7 @@ class ScreenCaptureHub(private val context: Context) {
                 runCatching { tex?.release() }
                 runCatching { mp.unregisterCallback(cb) }
                 runCatching { mp.stop() }
-                ScreenCaptureService.stop(context)
+                abandonOwnershipAndStopService()
                 return false
             }
             synchronized(lock) {
@@ -209,7 +221,9 @@ class ScreenCaptureHub(private val context: Context) {
                 runCatching { deadMp.unregisterCallback(deadCb) }
             }
             runCatching { deadMp?.stop() }
-            ScreenCaptureService.stop(context)
+            // H-5: this session never went live — drop our capture-ownership registration
+            // so the refcounted service stop can run, and so we never pin the FGS ourselves.
+            abandonOwnershipAndStopService()
             release(connId)
             false
         }
@@ -263,19 +277,36 @@ class ScreenCaptureHub(private val context: Context) {
                 connId = connId
             )
             if (attached) {
+                var revokedWhileAttaching = false
                 synchronized(lock) {
                     if (projection == null || virtualDisplay == null) {
                         // Projection was revoked concurrently while attaching
-                        return false
+                        revokedWhileAttaching = true
+                    } else {
+                        if (w != activeWidth || h != activeHeight) {
+                            runCatching { vd.resize(w, h, dpi) }
+                            activeWidth = w
+                            activeHeight = h
+                        }
+                        currentSurface = targetSurface
+                        currentUsedDirectFallback = false
+                        currentRevokeListener = onRevoked
                     }
-                    if (w != activeWidth || h != activeHeight) {
-                        runCatching { vd.resize(w, h, dpi) }
-                        activeWidth = w
-                        activeHeight = h
-                    }
-                    currentSurface = targetSurface
-                    currentUsedDirectFallback = false
-                    currentRevokeListener = onRevoked
+                }
+                if (revokedWhileAttaching) {
+                    // Low-29: the pacer already created the EGL window surface for
+                    // targetSurface; a plain false return would leave it attached and
+                    // let the pacer discover the dead surface only via the 5-strike
+                    // swap-error park (~5 failed eglSwapBuffers + a spurious CAPTURE_HUB
+                    // error log). Detach immediately — same pacer generation, so any
+                    // still-queued stale Attach is skipped too.
+                    pacer.detachOutput(targetSurface)
+                    SessionTimeline.state(
+                        "CAPTURE_DETACH",
+                        "Projection revoked during pacer attach; EGL output detached",
+                        connId
+                    )
+                    return false
                 }
                 SessionTimeline.state(
                     "CAPTURE_ATTACH",
@@ -357,6 +388,7 @@ class ScreenCaptureHub(private val context: Context) {
         val pacer: EglSurfacePacer?
         val parkSurf: Surface?
         val tex: SurfaceTexture?
+        val wasRegistered: Boolean
         synchronized(lock) {
             vd = virtualDisplay
             mp = projection
@@ -364,6 +396,8 @@ class ScreenCaptureHub(private val context: Context) {
             pacer = eglPacer
             parkSurf = idleSurface
             tex = idleTexture
+            wasRegistered = ownershipRegistered
+            ownershipRegistered = false
             virtualDisplay = null
             projection = null
             projectionCallback = null
@@ -373,6 +407,13 @@ class ScreenCaptureHub(private val context: Context) {
             currentSurface = null
             currentUsedDirectFallback = false
             currentRevokeListener = null
+        }
+        if (wasRegistered) {
+            // H-5: unregister from the process-wide owner set BEFORE touching the service.
+            // ScreenCaptureService.stop() below then runs only when this was the last live
+            // capture session — a dying session must not kill the FGS a sibling projection
+            // (e.g. the one that just replaced us on Android 14+) still requires.
+            CaptureOwnership.PROCESS.release(sessionId)
         }
         if (vd == null && mp == null && pacer == null) return
         // Release VirtualDisplay BEFORE tearing down EglSurfacePacer's input SurfaceTexture!
@@ -388,5 +429,23 @@ class ScreenCaptureHub(private val context: Context) {
         runCatching { tex?.release() }
         ScreenCaptureService.stop(context)
         SessionTimeline.state("CAPTURE_HUB_STOP", "Shared MediaProjection released", connId)
+    }
+
+    /**
+     * Drops this hub's capture-ownership registration (if still held) and asks the shared
+     * foreground service to stop. Used by [startSession] failure paths that never went
+     * live: the registration must not linger (it would pin the FGS forever), and the stop
+     * itself is refcount-guarded inside ScreenCaptureService so a live sibling survives (H-5).
+     */
+    private fun abandonOwnershipAndStopService() {
+        val wasRegistered = synchronized(lock) {
+            val held = ownershipRegistered
+            ownershipRegistered = false
+            held
+        }
+        if (wasRegistered) {
+            CaptureOwnership.PROCESS.release(sessionId)
+        }
+        ScreenCaptureService.stop(context)
     }
 }

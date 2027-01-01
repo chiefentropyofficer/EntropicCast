@@ -13,8 +13,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * Foreground service required by Android 10–17 before calling
- * MediaProjectionManager.getMediaProjection().
+ * Foreground service that must be started (with the mediaProjection foreground service
+ * type) before calling MediaProjectionManager.getMediaProjection() — an Android 10+
+ * platform requirement on every version EntropicCast supports (API 30–36).
  *
  * Uses zero AndroidX dependencies — pure public Android SDK (API 30–36).
  */
@@ -181,6 +182,18 @@ class ScreenCaptureService : Service() {
         }
 
         fun stop(context: Context) {
+            val activeSessions = CaptureOwnership.PROCESS.activeCount
+            if (activeSessions > 0) {
+                // H-5 defense in depth: another live capture session still requires this
+                // foreground service (a second consented projection auto-stops the first on
+                // Android 14+, and the dying session must not take the FGS down with it).
+                // The last session's release reaches count 0 and stops the service here.
+                SessionTimeline.state(
+                    "CAPTURE_SVC",
+                    "stop() skipped — $activeSessions capture session(s) still active"
+                )
+                return
+            }
             synchronized(stateLock) {
                 // Invalidate current foreground state immediately so a back-to-back
                 // startAndAwait waits for a fresh onStartCommand instead of trusting stale state.
