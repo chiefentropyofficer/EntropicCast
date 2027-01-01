@@ -203,10 +203,14 @@ object CastPipelineIrCompiler {
         val linkCeil = when (linkType) {
             "lan_5g" -> 12_000_000
             "softap" -> 8_000_000
+            // R6: unknown RSSI (the -127 sentinel — location permission revoked on API 33+)
+            // is NOT excellent signal: fall to the conservative middle tier instead of the
+            // top 8 Mbps ceiling; measured readings below -120 keep the weakest tier.
             "lan_24g" -> when {
-                vec.rssiDbm in -120..-78 -> 3_000_000
                 vec.rssiDbm in -77..-72 -> 5_000_000
-                else -> 8_000_000
+                vec.rssiDbm in -120..-78 -> 3_000_000
+                vec.rssiDbm <= -126 -> 5_000_000 // no measurement (sentinel) — conservative middle tier
+                else -> 8_000_000               // measured strong (-72..0) — and weakest floor below -120
             }
             else -> 8_000_000
         }

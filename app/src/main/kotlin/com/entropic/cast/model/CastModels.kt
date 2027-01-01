@@ -41,7 +41,19 @@ data class ActiveWifiLink(
     val linkSpeedMbps: Int,
     val rssiDbm: Int,
     val frequencyMhz: Int,
-    val hasInternet: Boolean
+    /** R6: true when the OS VALIDATED the link (honest internet telemetry — can lag or
+     *  fail behind [internetClaimed] during captive portals / ISP outages / join lag). */
+    val hasInternet: Boolean,
+    /**
+     * R6-H2: true when the connected network CLAIMS NET_CAPABILITY_INTERNET — the
+     * infrastructure-WLAN vs direct-SoftAP-dongle distinction (audit M-12, same basis as
+     * WifiTargetManager.isCurrentLinkSoftAp). An infrastructure WLAN keeps the CLAIM while
+     * only losing VALIDATION (ISP outage, captive portal, validation pending after join);
+     * a SoftAP dongle never claims it. Link-CLASSIFICATION sites (conduit link recipes,
+     * Universal QR gating, gateway auto-fill, SoftAP direct-probe flow) must key on THIS
+     * flag, never on hasInternet.
+     */
+    val internetClaimed: Boolean
 )
 
 data class WifiTarget(

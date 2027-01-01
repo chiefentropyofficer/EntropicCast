@@ -302,6 +302,13 @@ data class SinkVector(
     // Tier P1: Host Link & Encoder facts
     val wifiConnected: Boolean = false,
     val hasInternet: Boolean = false,
+    /**
+     * R6-H2: the network CLAIMED NET_CAPABILITY_INTERNET (infrastructure WLAN) vs not
+     * (direct SoftAP dongle). Null = legacy vector/persisted JSON predating the field —
+     * falls back to [hasInternet] semantics via [internetClaimedOrValidated] so existing
+     * fixtures and stored blueprints keep their historical classification.
+     */
+    val internetClaimed: Boolean? = null,
     val phoneIp: String = "",
     val gatewayIp: String = "",
     val frequencyMhz: Int = 0,
@@ -354,6 +361,15 @@ data class SinkVector(
     val encoderMaxHeight: Int = 720,
     val encoderMaxBitrateBps: Int = 8_000_000
 ) {
+    /**
+     * R6-H2: link-kind classification basis — the internet CLAIM when the probe measured
+     * it, hasInternet (validation) as the legacy fallback. An infrastructure WLAN that
+     * lost validation (ISP outage / captive portal / join lag) keeps its LAN identity;
+     * only a true SoftAP dongle (no claim at all) classifies as direct.
+     */
+    val internetClaimedOrValidated: Boolean
+        get() = internetClaimed ?: hasInternet
+
     val hasUpnpAvTransport: Boolean
         get() = upnpServices.any { it.contains("AVTransport", ignoreCase = true) } || avTransportControlUrl.isNotBlank()
 
@@ -507,6 +523,9 @@ data class SinkVector(
         put("stack_archetype", stackArchetype)
         put("wifi_connected", wifiConnected)
         put("has_internet", hasInternet)
+        // R6-H2: tri-state — only serialized when the probe actually measured the claim,
+        // so legacy JSON (no key) parses back to the null legacy fallback.
+        internetClaimed?.let { put("internet_claimed", it) }
         put("phone_ip", phoneIp)
         put("gateway_ip", gatewayIp)
         put("frequency_mhz", frequencyMhz)
@@ -591,6 +610,7 @@ data class SinkVector(
                 stackArchetype = o.optString("stack_archetype", ""),
                 wifiConnected = o.optBoolean("wifi_connected", false),
                 hasInternet = o.optBoolean("has_internet", false),
+                internetClaimed = if (o.has("internet_claimed")) o.optBoolean("internet_claimed") else null,
                 phoneIp = o.optString("phone_ip", ""),
                 gatewayIp = o.optString("gateway_ip", ""),
                 frequencyMhz = o.optInt("frequency_mhz", 0),

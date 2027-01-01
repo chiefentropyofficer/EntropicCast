@@ -299,7 +299,12 @@ class WifiTargetManager(private val context: Context) {
             linkSpeedMbps = info?.linkSpeed ?: -1,
             rssiDbm = info?.rssi ?: -127,
             frequencyMhz = info?.frequency ?: -1,
-            hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            // R6-H2: VALIDATED is honest internet TELEMETRY; the CLAIM (below) is the
+            // link-kind truth — classification must never key on validation (an ISP
+            // outage / captive portal / join-lag WLAN still claims INTERNET and must keep
+            // its LAN recipes, QR lane, and bitrate ceilings).
+            hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+            internetClaimed = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
         )
     }
 

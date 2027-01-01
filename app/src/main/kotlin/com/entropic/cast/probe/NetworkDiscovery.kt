@@ -203,18 +203,20 @@ object NetworkDiscovery {
         "${rec.hostIp}|${rec.serviceType}|${rec.instanceName}"
 
     /**
-     * Pure merge decision for the mDNS dedup map (conditions preserved from the legacy
-     * merge branch): returns the record to store under [mdnsDedupKey] — [rec] itself when
-     * it is new, a merged upgrade when it carries a bigger TXT set or upgrades a port-0
-     * record, or null when it adds nothing (caller keeps the existing record and does not
-     * log a duplicate row). A merged record takes the newer SRV port when [rec] has one.
-     * Public + pure for JVM tests.
+     * Pure merge decision for the mDNS dedup map: returns the record to store under
+     * [mdnsDedupKey] — [rec] itself when it is new, a merged upgrade when it carries a
+     * bigger TXT set, upgrades a port-0 record, or REFRESHES a changed SRV port (R6: a
+     * dynamic-port receiver that restarted on a new port with an unchanged TXT key count
+     * must not keep pointing at the dead port), or null when it adds nothing (caller keeps
+     * the existing record and does not log a duplicate row). A merged record takes the
+     * newer SRV port when [rec] has one. Public + pure for JVM tests.
      */
     fun mergeMdnsRecord(existing: MdnsServiceRecord?, rec: MdnsServiceRecord): MdnsServiceRecord? {
         if (existing == null) return rec
         val addsTxt = rec.txt.size > existing.txt.size
         val addsPort = existing.port == 0 && rec.port > 0
-        if (!addsTxt && !addsPort) return null
+        val changesPort = rec.port > 0 && existing.port > 0 && rec.port != existing.port
+        if (!addsTxt && !addsPort && !changesPort) return null
         val mergedPort = if (rec.port > 0) rec.port else existing.port
         val mergedTxt = LinkedHashMap(existing.txt).apply { putAll(rec.txt) }
         return existing.copy(
@@ -516,7 +518,17 @@ object NetworkDiscovery {
                         while (p < rdataEnd) {
                             val slen = data[p].toInt() and 0xFF
                             p++
-                            if (slen == 0 || p + slen > rdataEnd) break
+                            if (slen == 0) {
+                                // R6: RFC 6763 §6.1 — a zero-length string is a LEGAL
+                                // "empty" entry (a known padding convention among
+                                // AirPlay/RAOP emitters); §6.4 says malformed entries are
+                                // ignored INDIVIDUALLY. The old `break` aborted the whole
+                                // TXT parse and silently dropped every key after it,
+                                // blinding the FairPlay `et` warning path for exactly
+                                // those devices.
+                                continue
+                            }
+                            if (p + slen > rdataEnd) break
                             val entry = String(data, p, slen, Charsets.UTF_8)
                             p += slen
                             val eq = entry.indexOf('=')

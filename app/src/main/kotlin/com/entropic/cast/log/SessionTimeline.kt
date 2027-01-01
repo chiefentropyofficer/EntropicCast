@@ -326,6 +326,11 @@ object SessionTimeline {
             } catch (_: InterruptedException) {
                 return
             } catch (_: Throwable) {
+                // R6: the honest-accounting contract (Low-25) counts EVERY lost event —
+                // a Throwable mid-batch used to clear up to 128 lines with
+                // droppedEvents unchanged, so a later heal audit sliced a causal window
+                // that silently omitted them.
+                droppedEvents.addAndGet(batch.size.toLong())
                 batch.clear()
             }
         }

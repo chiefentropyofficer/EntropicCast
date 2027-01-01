@@ -93,6 +93,7 @@ object SamsungTizenLauncher {
                 if (!performWsHandshake(host, port, savedToken, input, out)) return
                 val deadline = System.currentTimeMillis() + 1800L
                 var connected = false
+                var pendingText: java.io.ByteArrayOutputStream? = null
                 while (System.currentTimeMillis() < deadline) {
                     val frame = try {
                         WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: break
@@ -103,13 +104,23 @@ object SamsungTizenLauncher {
                     }
                     if (frame.opcode == WebSocketServerUtil.OPCODE_PING) {
                         writeMaskedFrame(out, WebSocketServerUtil.OPCODE_PONG, frame.payload)
-                    } else if (frame.opcode == WebSocketServerUtil.OPCODE_TEXT) {
-                        val txt = String(frame.payload, Charsets.UTF_8)
-                        if (txt.contains("ms.channel.connect")) {
-                            connected = true
-                            break
+                    } else if (frame.opcode == WebSocketServerUtil.OPCODE_TEXT || frame.opcode == WebSocketServerUtil.OPCODE_CONTINUATION) {
+                        // R6: reassemble fragmented text messages (RFC 6455 §5.4) — the
+                        // old reader matched on the first TEXT fragment only.
+                        if (frame.opcode == WebSocketServerUtil.OPCODE_TEXT) {
+                            pendingText = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
+                        } else {
+                            pendingText?.write(frame.payload) ?: continue
                         }
-                        if (txt.contains("ms.channel.unauthorized")) break
+                        if (frame.fin) {
+                            val txt = pendingText!!.toString("UTF-8")
+                            pendingText = null
+                            if (txt.contains("ms.channel.connect")) {
+                                connected = true
+                                break
+                            }
+                            if (txt.contains("ms.channel.unauthorized")) break
+                        }
                     } else if (frame.opcode == WebSocketServerUtil.OPCODE_CLOSE) {
                         break
                     }
@@ -168,6 +179,7 @@ object SamsungTizenLauncher {
                 var receivedToken = token
                 var unauthorized = false
 
+                var pendingText: java.io.ByteArrayOutputStream? = null
                 while (System.currentTimeMillis() < connectDeadline && isStillValid()) {
                     val frame = try {
                         WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: break
@@ -184,8 +196,19 @@ object SamsungTizenLauncher {
                             SessionTimeline.rx("TIZEN_WS", "TV closed remote channel before connect", connId)
                             break
                         }
-                        WebSocketServerUtil.OPCODE_TEXT -> {
-                            val txt = String(frame.payload, Charsets.UTF_8)
+                        WebSocketServerUtil.OPCODE_TEXT, WebSocketServerUtil.OPCODE_CONTINUATION -> {
+                            // R6: reassemble fragmented text messages (RFC 6455 §5.4) —
+                            // the old reader parsed the first TEXT fragment only, so a
+                            // TV that split its ms.channel.connect reply yielded partial
+                            // JSON and the pairing timed out.
+                            if (frame.opcode == WebSocketServerUtil.OPCODE_TEXT) {
+                                pendingText = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
+                            } else {
+                                pendingText?.write(frame.payload) ?: continue
+                            }
+                            if (!frame.fin) continue
+                            val txt = pendingText!!.toString("UTF-8")
+                            pendingText = null
                             SessionTimeline.rx("TIZEN_WS", txt.take(400), connId)
                             val json = runCatching { JSONObject(txt) }.getOrNull()
                             val event = json?.optString("event", "").orEmpty()
@@ -328,8 +351,17 @@ object SamsungTizenLauncher {
         }
         val ssl = sslCtx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
         ssl.soTimeout = connectTimeoutMs
-        ssl.startHandshake()
-        return ssl
+        return try {
+            ssl.startHandshake()
+            ssl
+        } catch (t: Throwable) {
+            // R6: a failed TLS handshake must close the wrapped raw socket too — the
+            // Samsung :8002 TLS / :8001 plain fallback hits this on every launch
+            // against plain-only TVs, leaking the already-connected fd.
+            runCatching { ssl.close() }
+            runCatching { raw.close() }
+            throw t
+        }
     }
 
     private fun performWsHandshake(

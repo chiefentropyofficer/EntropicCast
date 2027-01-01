@@ -131,10 +131,20 @@ class ScreenCaptureService : Service() {
          * startForeground() call completes so getMediaProjection() is legal.
          */
         fun startAndAwait(context: Context, timeoutMs: Long = 3_000L): Boolean {
+            // R6 (L-15): the fast path is checked under the ownership transition lock —
+            // a dying session's (ownership release -> stop) pair must complete (or not
+            // have started) before this trusts the current foreground state. After our
+            // caller's CaptureOwnership.acquire, any concurrent stop() sees our
+            // registration and no-ops, so this check is the only window that mattered.
+            val fastPathOk = synchronized(CaptureOwnership.PROCESS.transitionLock) {
+                synchronized(stateLock) {
+                    isForeground && readyGen >= minRequiredGen
+                }
+            }
+            if (fastPathOk) return true
             val myGen: Long
             val latch: CountDownLatch
             synchronized(stateLock) {
-                if (isForeground && readyGen >= minRequiredGen) return true
                 myGen = ++nextGen
                 latch = CountDownLatch(1)
                 waiters.add(myGen to latch)

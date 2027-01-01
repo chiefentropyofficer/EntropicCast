@@ -24,6 +24,20 @@ class CaptureOwnership {
     private val activeSessions = LinkedHashSet<Int>()
 
     /**
+     * R6 (L-15): serializes a dying session's (ownership release -> service stop) pair
+     * against a NEW session's foreground fast-path check in
+     * `ScreenCaptureService.startAndAwait`. Without this, the fast path could observe
+     * stale foreground state in the gap between an old session's ownership release and
+     * its service stop (the arbiter's same-tag refresh path is the one window the
+     * process-wide single-cast lock does not cover), hand the new projection a service
+     * that is about to die, and fail `getMediaProjection()` spuriously.
+     *
+     * Lock order: transitionLock -> {ownership lock, service stateLock} — never the
+     * reverse anywhere.
+     */
+    val transitionLock = Any()
+
+    /**
      * Registers [sessionId] as a live capture owner and returns the number of active
      * sessions (>= 1). Re-registering an already-active session keeps the count
      * unchanged — one hub owns at most one projection at a time.

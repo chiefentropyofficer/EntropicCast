@@ -352,13 +352,21 @@ object AirPlayOpenCrypto {
     }
 
     /**
-     * Derives the AES-128-CTR mirror stream key & IV from our ephemeral ECDH shared secret
-     * and the unsigned 64-bit streamConnectionID (AirPlay mirroring stream encryption).
+     * Derives the AES-128-CTR mirror stream key & IV from the SETUP-negotiated 16-byte
+     * session key and the unsigned 64-bit streamConnectionID — the receiver-side scheme
+     * (UxPlay mirror_buffer.c `mirror_buffer_init_aes`, verified against working
+     * reference senders):
+     *     key = SHA512("AirPlayStreamKey" + id ‖ sessionKey16)[:16]
+     *     iv  = SHA512("AirPlayStreamIV"  + id ‖ sessionKey16)[:16]
+     * R6 (H-5): the secret input is the SESSION key the receiver derives from its ekey
+     * transport (for this app's open lane: 16 zero bytes, or SHA512(zeros ‖ pair-verify
+     * ECDH shared)[:16] when pair-verify ran) — never the SRP-6a session key K the old
+     * implementation used (no receiver derives the video key from SRP K).
      */
-    fun deriveMirrorStreamAes(streamConnectionIdUnsigned: Long, sharedSecret32: ByteArray): AesKeyIv {
+    fun deriveMirrorStreamAes(streamConnectionIdUnsigned: Long, sessionKey16: ByteArray): AesKeyIv {
         val idDecimal = java.lang.Long.toUnsignedString(streamConnectionIdUnsigned)
-        val key = sha512("AirPlayStreamKey$idDecimal".toByteArray(Charsets.US_ASCII), sharedSecret32).copyOf(16)
-        val iv = sha512("AirPlayStreamIV$idDecimal".toByteArray(Charsets.US_ASCII), sharedSecret32).copyOf(16)
+        val key = sha512("AirPlayStreamKey$idDecimal".toByteArray(Charsets.US_ASCII), sessionKey16).copyOf(16)
+        val iv = sha512("AirPlayStreamIV$idDecimal".toByteArray(Charsets.US_ASCII), sessionKey16).copyOf(16)
         return AesKeyIv(key, iv)
     }
 

@@ -204,8 +204,18 @@ object LgWebOsLauncher {
         if (!useTls) return raw
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(null, arrayOf(TrustAllLgCert), SecureRandom())
-        return (ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket).apply {
-            startHandshake()
+        val ssl = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
+        return try {
+            ssl.startHandshake()
+            ssl
+        } catch (t: Throwable) {
+            // R6: a failed TLS handshake must close the wrapped raw socket too —
+            // throwing here without closing leaked the already-connected fd (the
+            // LG :3001 TLS-first / :3000 plain fallback hits this on every launch
+            // against plain-only TVs).
+            runCatching { ssl.close() }
+            runCatching { raw.close() }
+            throw t
         }
     }
 
@@ -237,6 +247,11 @@ object LgWebOsLauncher {
     }
 
     private fun readNextTextFrame(input: InputStream, out: OutputStream): String? {
+        // R6: reassemble fragmented text messages (RFC 6455 §5.4) — the old reader
+        // returned the first TEXT frame's payload regardless of FIN, so a TV that
+        // split its SSAP `registered` reply across frames yielded partial JSON and
+        // the pairing timed out. Control frames stay answered between fragments.
+        var pending: java.io.ByteArrayOutputStream? = null
         while (true) {
             val frame = try {
                 WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: return null
@@ -246,7 +261,15 @@ object LgWebOsLauncher {
             when (frame.opcode) {
                 WebSocketServerUtil.OPCODE_PING -> writeMaskedFrame(out, WebSocketServerUtil.OPCODE_PONG, frame.payload)
                 WebSocketServerUtil.OPCODE_CLOSE -> return null
-                WebSocketServerUtil.OPCODE_TEXT -> return String(frame.payload, Charsets.UTF_8)
+                WebSocketServerUtil.OPCODE_TEXT -> {
+                    if (frame.fin) return String(frame.payload, Charsets.UTF_8)
+                    pending = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
+                }
+                WebSocketServerUtil.OPCODE_CONTINUATION -> {
+                    val buf = pending ?: return null // stray continuation: protocol violation
+                    buf.write(frame.payload)
+                    if (frame.fin) return buf.toString("UTF-8")
+                }
             }
         }
     }

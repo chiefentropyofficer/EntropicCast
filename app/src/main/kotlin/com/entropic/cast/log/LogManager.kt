@@ -35,6 +35,8 @@ object LogManager {
     private const val MASTER_LOG_FILENAME = "EntropicCast_Master_Log.txt"
     private const val SAVE_ERROR_FILENAME = "EntropicCast_Save_Errors.log"
     private const val MASTER_LOG_MAX_BYTES = 2L * 1024L * 1024L // ~2 MiB rotation cap
+    /** R6: hard cap for the save-error lane — truncation (not rotation) keeps recent errors. */
+    private const val SAVE_ERROR_MAX_BYTES = 256L * 1024L
     private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
     private val fileLock = Any()
     private val writerExecutor = Executors.newSingleThreadExecutor { r ->
@@ -292,6 +294,13 @@ object LogManager {
         val text = "[$stamp] SAVE_ERROR: $errorDetails\n"
         runCatching {
             val file = File(context.filesDir, SAVE_ERROR_FILENAME)
+            // R6: bound the error lane exactly like the master-log fallback (R3-Low5) —
+            // this file is most written when everything else is failing (one line per
+            // timeline batch while MediaStore is down), which used to grow it without
+            // any cap for the lifetime of the failure.
+            if (file.exists() && file.length() > SAVE_ERROR_MAX_BYTES) {
+                file.delete()
+            }
             FileOutputStream(file, true).use { out -> out.write(text.toByteArray(Charsets.UTF_8)) }
         }
     }

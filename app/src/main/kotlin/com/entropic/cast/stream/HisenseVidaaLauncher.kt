@@ -132,8 +132,19 @@ object HisenseVidaaLauncher {
             sock = if (useTls) {
                 val ctx = SSLContext.getInstance("TLS")
                 ctx.init(null, arrayOf<TrustManager>(TrustAllVidaaCert), SecureRandom())
-                (ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket).apply {
-                    startHandshake()
+                val ssl = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
+                try {
+                    ssl.startHandshake()
+                    ssl
+                } catch (t: Throwable) {
+                    // R6: a failed TLS handshake must still close the wrapped RAW socket —
+                    // `sock` is still null here (the assignment never completed), so the
+                    // finally below only saw the SSLSocket-less leak; VIDAA U2.5-U3 TVs
+                    // speak plain MQTT and fail the TLS attempt on EVERY launch, so this
+                    // leaked one fd per cast on exactly the TVs the plain fallback serves.
+                    runCatching { ssl.close() }
+                    runCatching { raw.close() }
+                    throw t
                 }
             } else {
                 raw

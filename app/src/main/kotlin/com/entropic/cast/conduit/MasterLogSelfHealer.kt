@@ -154,7 +154,16 @@ object LogCausalAnalyzer {
         events: List<SessionTimeline.TimelineEvent>,
         ir: CastPipelineIR,
         feedback: VisualFeedback,
-        vec: SinkVector
+        vec: SinkVector,
+        /**
+         * R6: true when the attempt's causal slice lost its OPENING events to ring
+         * wraparound (see [AttemptRecord.sliceWrapped]). Absence-of-early-evidence
+         * symptoms (ZERO_HTTP_FETCH_AFTER_PLAY) are then suppressed — the Play-200 and
+         * the receiver's first HTTP fetches may have been evicted from the ring, so
+         * "no fetch after play" would fire on incomplete evidence and drive permanent
+         * glovebox mutations from a misdiagnosis.
+         */
+        headEvidenceWrapped: Boolean = false
     ): CausalAnalysis {
         val symptoms = LinkedHashSet<WireSymptom>()
         val soapErrors = LinkedHashSet<String>()
@@ -168,6 +177,11 @@ object LogCausalAnalyzer {
         var maxTcpBytes = 0L
         var sawTcpClose = false
         var earlyClientFin = false
+        // R6: mid-stream receiver FIN/RST observed on TCP_RX — recorded but NOT decided
+        // here: at that point maxTcpBytes is still 0 (TCP_CLOSE carries the authoritative
+        // final totalBytes), so the old code set earlyClientFin unconditionally and the
+        // 1 MiB "closed early" threshold never applied on the primary path.
+        var receiverFinOrRstSeen = false
         var playlistWithheld = 0
         var sawAirPlayWriteOrRx = false
         var sawRtspRefused = false
@@ -267,13 +281,21 @@ object LogCausalAnalyzer {
                     sawTcpClose = true
                     val b = totalBytesRegex.find(d)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
                     if (b > maxTcpBytes) maxTcpBytes = b
-                    if (("receiver_fin" in dl || "receiver_rst" in dl) && b < 1_048_576L) {
+                    // R6: decide "closed early" HERE, against the authoritative final byte
+                    // count — the receiver may stream tens of MB and only then close.
+                    if (("receiver_fin" in dl || "receiver_rst" in dl || receiverFinOrRstSeen) && b < 1_048_576L) {
                         earlyClientFin = true
                     }
                 }
+                "TCP_STAT" -> {
+                    // R6: periodic throughput stats carry the running totalBytes — keep
+                    // maxTcpBytes fresh so the summary's txBytes reflects the whole session.
+                    val b = totalBytesRegex.find(d)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    if (b > maxTcpBytes) maxTcpBytes = b
+                }
                 "TCP_RX" -> {
                     if ("fin (eof)" in dl || "reset" in dl) {
-                        if (maxTcpBytes < 1_048_576L) earlyClientFin = true
+                        receiverFinOrRstSeen = true
                     }
                 }
                 "AIRPLAY_7100_RX", "AIRPLAY_DYN_RX", "AIRPLAY_CODEC", "AIRPLAY_STREAM" -> {
@@ -364,7 +386,11 @@ object LogCausalAnalyzer {
         if (soap404OrRefused) {
             symptoms += WireSymptom.UPNP_CONTROL_404_OR_REFUSED
         }
-        if (ir.talk.protocol == TalkProtocol.UPNP_AVTRANSPORT && ir.pack.container != PackContainer.RTSP_RTP_H264 && (sawNoFetch || (soapPlayOk && httpReqCount == 0))) {
+        if (ir.talk.protocol == TalkProtocol.UPNP_AVTRANSPORT && ir.pack.container != PackContainer.RTSP_RTP_H264 &&
+            !headEvidenceWrapped && (sawNoFetch || (soapPlayOk && httpReqCount == 0))
+        ) {
+            // (headEvidenceWrapped gates the absence-of-early-evidence form: with the
+            // slice's opening events evicted, httpReqCount==0 proves nothing.)
             symptoms += WireSymptom.ZERO_HTTP_FETCH_AFTER_PLAY
         }
         if (earlyClientFin && ir.talk.protocol == TalkProtocol.UPNP_AVTRANSPORT) {
@@ -756,10 +782,30 @@ object MasterLogSelfHealer {
             }
         }
 
-        // Lift quarantines ONLY on slots directly repaired by glovebox mutations (keeping permanent self_heal:* quarantines).
-        val remainingQuarantine = nextChamber.quarantined.filterValues { entry ->
-            if (entry.reason.startsWith("self_heal:")) true
-            else entry.slot !in slotsPatchedByGlovebox
+        // R6-H1: lift ONLY the healer's OWN STALE quarantines — self_heal:* entries that
+        // PREDATE this pass (reference-identical to the input chamber's entry, i.e. never
+        // re-written below) on slots whose parameters the glovebox mutations just changed.
+        // A stale verdict recorded against the OLD parameters must not block the repaired
+        // construction. Two hard boundaries:
+        //  - Explicit user/feedback eliminations (every non-self_heal reason, written by
+        //    CastEliminationChamber.recordFailure) are PERMANENT per the chamber's own
+        //    contract (QuarantineEntry.quarantinedAtMs KDoc + ChamberTtlTest T1b) and are
+        //    NEVER lifted here — the old filter kept exactly the wrong half (it preserved
+        //    the temporary self_heal:* entries and deleted the permanent user verdicts,
+        //    letting the recompile re-propose the recipe the user had just rejected).
+        //  - self_heal:* quarantines WRITTEN (or re-written) by THIS pass survive even on
+        //    patched slots: they are this pass's surgical steering of the recompile, e.g.
+        //    TAIL_RANGE_SEEK_STORM quarantines CONT_MPEGTS_SIZED_1H and patches PACK in
+        //    the same breath precisely so the recompile picks Live TS / HLS instead
+        //    (PostAuditRegressionTest R2b).
+        val preExistingQuarantine = chamber.quarantined
+        val remainingQuarantine = nextChamber.quarantined.filter { (key, entry) ->
+            when {
+                !entry.reason.startsWith("self_heal:") -> true  // user/feedback verdict: permanent
+                preExistingQuarantine[key] === entry ->         // untouched pre-pass healer verdict…
+                    entry.slot !in slotsPatchedByGlovebox       // …lift only when its slot was re-patched
+                else -> true                                  // written/re-written by THIS pass: keep
+            }
         }
         nextChamber = nextChamber.copy(
             quarantined = remainingQuarantine,

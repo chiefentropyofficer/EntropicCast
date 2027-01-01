@@ -160,7 +160,7 @@ class MainActivity : Activity() {
         knownDisplays = KnownLanDisplayStore(this)
         captureHub = ScreenCaptureHub(this)
         castHandler = CastStreamHandler { entry -> postUi { appendLog(entry) } }
-        testStreamServer = TestStreamServer(this) { entry -> postUi { appendLog(entry) } }
+        testStreamServer = TestStreamServer(this, wifiNetworkProvider = { wifiManager.findActiveWifiNetwork() }) { entry -> postUi { appendLog(entry) } }
         audit = AuditRunner(
             testStreamServer,
             { e -> postUi { appendLog(e) } },
@@ -241,10 +241,12 @@ class MainActivity : Activity() {
                         warningBadge = ui.warningBadge,
                         warningDetail = ui.warningDetail,
                         overwriteWarning = true,
-                        // R3-H2: the LAST remaining hasInternet-keyed guard — and the most
-                        // authoritative one (this write is overwriteWarning=true, so a
-                        // poisoned router row overwrites any prior warning). Key the
-                        // exclusion on link kind like every other site.
+                        // R3-H2 + R6: this write is overwriteWarning=true, so a poisoned
+                        // router row overwrites any prior warning — key the exclusion on
+                        // link KIND (the SoftAP claim test), like every other site; the
+                        // R6 sweep moved the last hasInternet-keyed CLASSIFICATION sites
+                        // (banks, QR gate, gateway auto-fill, direct-probe flow) to the
+                        // claim as well.
                         excludeGatewayIp = RouterGuardPolicy.excludeGatewayIp(
                             wifiManager.isCurrentLinkSoftAp(), link.gatewayIp
                         )
@@ -815,7 +817,7 @@ class MainActivity : Activity() {
             ProbeLogEntry(
                 System.currentTimeMillis(), ProbeLevel.STEP, "PROBE",
                 // Network names are personal; only log SSID presence, never the value (M-20).
-                "Run Probe: ssid=${if (link.ssid.isBlank()) "?" else "<redacted>"} ip=${link.phoneIp.ifBlank { "?" }} gw=${link.gatewayIp.ifBlank { "?" }} internet=${link.hasInternet} lanBind=$lanBound"
+                "Run Probe: ssid=${if (link.ssid.isBlank()) "?" else "<redacted>"} ip=${link.phoneIp.ifBlank { "?" }} gw=${link.gatewayIp.ifBlank { "?" }} internet=${link.hasInternet} claimed=${link.internetClaimed} lanBind=$lanBound"
             )
         )
         // Non-blocking read-only Wi-Fi Direct / Miracast peer scan (spots Kindlink / Miracast TVs nearby)
@@ -842,8 +844,10 @@ class MainActivity : Activity() {
         )
 
         val manualHost = settingsPane.getHostText()
-        // Case 1: SoftAP / Direct Wi-Fi dongle (no internet, gateway is the dongle)
-        if (!link.hasInternet && link.gatewayIp.isNotBlank()) {
+        // Case 1: SoftAP / Direct Wi-Fi dongle (no internet CLAIM, gateway is the dongle).
+        // R6-H2: keyed on the claim, not validation — a captive-portal / ISP-outage WLAN
+        // must fall through to the LAN scan flow, not be treated as a dongle.
+        if (!link.internetClaimed && link.gatewayIp.isNotBlank()) {
             val manualMatchesSubnet = manualHost.isNotBlank() &&
                 link.phoneIp.isNotBlank() &&
                 wifiManager.isSameSubnet(manualHost, link.phoneIp, wifiManager.activeLinkPrefixLength())
@@ -1711,7 +1715,7 @@ class MainActivity : Activity() {
     }
 
     private fun onOsWifiLinkSynced(link: ActiveWifiLink, fromCallback: Boolean) {
-        val sig = "${link.connected}|${link.ssid}|${link.phoneIp}|${link.gatewayIp}|${link.hasInternet}"
+        val sig = "${link.connected}|${link.ssid}|${link.phoneIp}|${link.gatewayIp}|${link.internetClaimed}|${link.hasInternet}"
         val changed = sig != lastLinkSig
         val subnetChanged = link.phoneIp.isNotBlank() &&
             lastPhoneIp.isNotBlank() &&
@@ -1743,13 +1747,15 @@ class MainActivity : Activity() {
             }
         }
 
-        // Only auto-fill gateway IP on true no-internet SoftAP dongles; if WLAN finishes
-        // internet validation 1s later, immediately clear any transient router gateway IP!
-        if (link.connected && link.hasInternet && link.gatewayIp.isNotBlank()) {
+        // Only auto-fill gateway IP on true no-internet-CLAIM SoftAP dongles; a WLAN that
+        // claims internet (even unvalidated — captive portal / outage) never pre-fills its
+        // router gateway (R6-H2), and any transient dongle prefill clears the moment the
+        // claim appears.
+        if (link.connected && link.internetClaimed && link.gatewayIp.isNotBlank()) {
             if (settingsPane.getHostText().equals(link.gatewayIp, ignoreCase = true)) {
                 settingsPane.setHostText("")
             }
-        } else if (link.connected && !link.hasInternet && link.gatewayIp.isNotBlank() && settingsPane.getHostText().isBlank()) {
+        } else if (link.connected && !link.internetClaimed && link.gatewayIp.isNotBlank() && settingsPane.getHostText().isBlank()) {
             val hasRememberedWlanDisplays = link.phoneIp.isNotBlank() &&
                 knownDisplays.recentHostsForPhoneIp(
                     link.phoneIp, excludeGatewayIp = link.gatewayIp, prefixLen = wifiManager.activeLinkPrefixLength()
@@ -1766,7 +1772,7 @@ class MainActivity : Activity() {
         )
         homeWifiText.text = when {
             !link.connected -> "Wi-Fi: Not connected (tap Switch Wi-Fi)"
-            !link.hasInternet && link.gatewayIp.isNotBlank() ->
+            !link.internetClaimed && link.gatewayIp.isNotBlank() ->
                 "Direct Wi-Fi: ${link.ssid} · ${link.gatewayIp}"
             else ->
                 "WLAN: ${link.ssid} · ${link.phoneIp}"
@@ -1775,7 +1781,13 @@ class MainActivity : Activity() {
 
         // Update Settings OS Wi-Fi summary & Diagnostics link block
         val osSummary = if (link.connected) {
-            val modeLabel = if (link.hasInternet) "WLAN (internet)" else "Direct SoftAP (no internet)"
+            // R6-H2: three-way kind label — the claim decides WLAN vs SoftAP; validation
+            // only refines the WLAN label (honest about captive portals / outages).
+            val modeLabel = when {
+                link.internetClaimed && link.hasInternet -> "WLAN (internet)"
+                link.internetClaimed -> "WLAN (unvalidated/no internet)"
+                else -> "Direct SoftAP (no internet)"
+            }
             "SSID: ${link.ssid} · $modeLabel\nPhone: ${link.phoneIp} · Gateway: ${link.gatewayIp.ifBlank { "-" }}"
         } else {
             "Not connected to Wi-Fi.\nTap Switch Wi-Fi in OS Settings to connect."
@@ -1796,7 +1808,12 @@ class MainActivity : Activity() {
             if (link.phoneIp.isNotBlank()) lastPhoneIp = link.phoneIp
             if (fromCallback || hadPrevious) {
                 val msg = if (link.connected) {
-                    val kind = if (link.hasInternet) "WLAN" else "Direct SoftAP"
+                    // R6-H2: the claim decides the kind; validation only refines the label.
+                    val kind = when {
+                        link.internetClaimed && link.hasInternet -> "WLAN"
+                        link.internetClaimed -> "WLAN (unvalidated)"
+                        else -> "Direct SoftAP"
+                    }
                     // SSID is personal and reaches the public Downloads master log; log presence only (M-20).
                     "OS Wi-Fi synced ($kind): ssid=${if (link.ssid.isBlank()) "-" else "<redacted>"} ip=${link.phoneIp} gw=${link.gatewayIp.ifBlank { "-" }}"
                 } else {
