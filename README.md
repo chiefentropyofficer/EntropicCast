@@ -135,7 +135,7 @@ flowchart LR
     S0 --> S1 --> S2 --> S3
     S3 --> R1 & R2 & R3 & R4 & R5
     R1 & R2 & R3 & R4 & R5 --> S4 --> S5 --> S6 --> RX
-    S7 -. "closes TV control channel first" .-> RX
+    S7 -. "DLNA/browser: control first; AirPlay: mirror + TEARDOWN fail-safe" .-> RX
 ```
 
 | Slot | Tag | Owned By | Responsibility |
@@ -144,10 +144,10 @@ flowchart LR
 | **1** | `AUTH` | `ControlSurfaceBank` | Auth / encryption gate (Cast TLS, AirPlay Clear, AirPlay Open Crypto, Tizen Remote, webOS SSAP, VIDAA Open MQTT, Open LAN, or honest FairPlay DRM block) + `W1_PROTOCOL_FEATURE` |
 | **2** | `CTRL` | `ControlSurfaceBank` | Thin protocol-feature control atom (`0F5096E8`, `CC1AD845`, `84912283`, AirPlay Classic/Dynamic, Tizen/webOS/VIDAA Browser, UPnP AVTransport, Roku ECP, Universal QR, Miracast OS) |
 | **3** | `SURF` | `ControlSurfaceBank` | Translates any Control protocol into one of **5 universal RenderSurfaces** + typed wire constraints (`CONSTR_*`) |
-| **4** | `ENC` | `MediaPipelineBank` | **100% brand-blind** capture & hardware `MediaCodec` H.264 / HD WebP / MJPEG encoder matched strictly to `SURFACE_*` + `W2_ENCODER_CAP` |
+| **4** | `ENC` | `MediaPipelineBank` | **100% brand-blind** capture & hardware `MediaCodec` H.264 / HD JPEG (WebP frame types are wire-typed but encoding is disabled) / MJPEG encoder matched strictly to `SURFACE_*` + `W2_ENCODER_CAP` |
 | **5** | `CONT` | `MediaPipelineBank` | **100% brand-blind** framing & container (`Cast RTP AES-128-CTR`, `AirPlay 128B AVCC`, `EntropicDirect v2 Canvas`, `fMP4 MSE`, `RTSP/RTP H.264`, `Live/Sized MPEG-TS`, `CORS Live HLS`, `CORS Live fMP4`, `Zero-JS MJPEG`, `OS WFD`) + `W3_ENGINE_BIND` |
 | **6** | `TX` | `MediaPipelineBank` | **100% brand-blind** transport & pacing (`UDP Cast RTP + RTCP ACK/NACK/PLI`, `TCP AirPlay`, `WS Paint-ACK`, `WS MSE`, `RTSP :8554`, `HTTP/1.1 CORS`, `HTTP Sized 206`) |
-| **7** | `LIFE` | `ControlSurfaceBank` | Keepalive heartbeats + ordered graceful teardown (closes TV control channel **before** cutting local media sockets) |
+| **7** | `LIFE` | `ControlSurfaceBank` | Keepalive heartbeats + ordered graceful teardown. Control-first ordering holds on the DLNA/browser lanes (TV control channel closes **before** local media sockets); AirPlay sessions close the mirror data socket first and rely on the fail-safe RTSP `TEARDOWN` for control |
 
 ### Core Subsystems
 
@@ -164,13 +164,13 @@ flowchart LR
 #### 5.3 Composable `ConduitRuntime` & Graceful Teardown
 - **Problem:** duplicated per-brand session classes and TCP-RST popups when the local server dies before the TV's control channel.
 - **Mechanism:** one `ControlDriver` interface plus an atomic `ConduitSession` in [`stream/ConduitRuntime.kt`](app/src/main/kotlin/com/entropic/cast/stream/ConduitRuntime.kt), launched through `CastLauncher`.
-- **Invariant:** control-first teardown, then local HTTP/WS server stop.
+- **Invariant:** control-first teardown on the DLNA/browser lanes, then local HTTP/WS server stop (AirPlay closes the mirror socket first; the fail-safe `TEARDOWN` covers control).
 
 #### 5.4 Master Blueprints, Elimination Chamber & Self-Healer
 - **Mechanism:** `CastAdapterStore` persists per-sink primaries and stack-keyed blueprints (`blueprints/<bpKey>.json`) for fast validated cloning across matching TV models; `CastEliminationChamber` (schema v3) records per-constructor status; `MasterLogSelfHealer` heals `CAST_STREAMING_FAILED` and `BROWSER_DIRECT_FAILED`; `SinkGlovebox` scopes per-sink quirks.
 
 #### 5.5 Screen Capture & Encode Path
-- **Mechanism:** `ScreenCaptureService` (foreground service type `mediaProjection`) feeds `ScreenCaptureEngine` / `ScreenCaptureHub`, paced by `EglSurfacePacer`; `CodecToolbox` drives hardware `MediaCodec`.
+- **Mechanism:** `ScreenCaptureService` (foreground service type `mediaProjection`) feeds the refcounted `ScreenCaptureHub` (process-wide capture ownership so a revoked predecessor session can never kill the successor's foreground service), paced by `EglSurfacePacer`; `CodecToolbox` queries hardware `MediaCodec` capabilities.
 
 <img src="assets/rule.svg" alt="" width="880">
 
@@ -182,16 +182,16 @@ flowchart LR
 | Receiver Family | Measured Wire Gate (`W1`) | Composed Pipelines (Ranked by Physical `DeliveryTier`) |
 |---|---|---|
 | **Chromecast / Xiaomi Mi TV Stick & Box (Cast lane) / Shield / Android TV / Google TV** | `:8009` TLS + `GET_APP_AVAILABILITY` (`0F5096E8`, `CC1AD845`, `84912283`) | `#1` Stock OpenScreen **Cast Streaming (`0F5096E8`)** AES-128-CTR H.264 RTP over UDP + RTCP ACK/NACK/PLI (`~120 ms` HW decode), `#2` `CC1AD845` CORS Live HLS, `#3` `CC1AD845` CORS Live fMP4 (`/live.mp4`) — never proposes invalid `video/mp2t` |
-| **Xiaomi Mi TV Stick & Box — web UI lane** | Always available (`AUTH_OPEN_LAN`); no Cast channel needed | Universal QR + LAN URL opens the receiver's own browser → EntropicDirect v2 HD web casting (brand-blind `SURFACE_BROWSER_DOM` pipeline) |
+| **Xiaomi Mi TV Stick & Box — web UI lane** | Available on shared WLANs (`AUTH_OPEN_LAN`; the QR lane is SoftAP-guarded — a direct HDMI dongle has no browser) | Universal QR + LAN URL opens the receiver's own browser → EntropicDirect v2 HD web casting (brand-blind `SURFACE_BROWSER_DOM` pipeline) |
 | **Andowl Q-713 / Classic AirPlay Dongles** | `:7000` RTSP + `:7100/stream.xml` `200 OK`, `MicroStack` UPnP | `#1` Classic AirPlay `7000+7100` (`DEFAULT_720P` `bootUs` baseline preserved verbatim), `#2` Legacy `1h` Sized CBR MPEG-TS (`206` tail probe) |
 | **Open AirPlay 2 / UxPlay / Dynamic** | Dynamic mDNS port + `et=0` / HAP Transient `3939` | `#1` AirPlay Dynamic (`bootUs`), `#2` AirPlay Dynamic Open-Crypto (`AES-128-CTR`) |
-| **Samsung Tizen (2016–2026)** | `:8001/:8002` Tizen REST/WSS + UPnP | `#1` `SURFACE_BROWSER_DOM` → EntropicDirect v2 HD WebP/JPEG (`~80 ms`), `#2` Single-Frame fMP4 MSE, `#3` DLNA Live TS / HLS / fMP4 |
+| **Samsung Tizen (2016–2026)** | `:8001/:8002` Tizen REST/WSS + UPnP | `#1` `SURFACE_BROWSER_DOM` → EntropicDirect v2 HD JPEG (`~80 ms`; WebP frame types are wire-typed but encoding is disabled pending a Tizen 4.0 software-decode artifact fix), `#2` Single-Frame fMP4 MSE, `#3` DLNA Live TS / HLS / fMP4 |
 | **LG webOS (2015–2026)** | `:3001/:3000` SSAP + cached `client-key` | `#1` EntropicDirect v2 HD, `#2` Browser MSE, `#3` DLNA Live TS |
 | **Hisense VIDAA (2016–2026)** | `:36669` silent `W1` MQTT `CONNACK` probe | Open MQTT → `#1` EntropicDirect v2 HD, `#2` Browser MSE; VIDAA U4+ mTLS → eliminates dead MQTT cleanly, shows **`⚠ VIDAA mTLS`** warning, threads DLNA / Universal QR |
 | **Roku TVs & Players** | `:8060/query/apps` (`782875` / `883989` / `15985`) | Verified media channel → `#1` Roku ECP Fast HLS; Bare Roku → eliminates dead ECP, shows **`⚠ Roku locked`** warning, threads Universal QR + Android Miracast OS |
 | **JVC / Skyworth / Cling / Generic DLNA TVs** | `ConnectionManager#GetProtocolInfo` schemes + MIMEs | RTSP advertised → `#1` Realtime RTSP/RTP H.264 (`:8554`); HTTP-only → `#1` Endless Live MPEG-TS, `#2` Fast 1s HLS, `#3` Sized 1h MPEG-TS (`206` tail probe) |
 | **Any Browser / Fire TV Silk / Console / PC** | Always available (non-DRM) | Offline QR (`QrMatrixEncoder`) + LAN URL → EntropicDirect v2 HD / MSE / Zero-JS MJPEG |
-| **FairPlay-Only Apple TV / VPN Blocked** | FairPlay bitmask / `100.100.*` proxy detection | Honest refusal + prominent **`⚠ Encrypted / DRM`** or **`⚠ VPN blocked`** warning badge directly on the device row & probe card |
+| **FairPlay-Only Apple TV / VPN Blocked** | AirPlay `et`-flags / FairPlay indicators; behavioral VPN-intercept heuristic (open-but-HTTP-dead sweep pattern) plus a `100.64.0.0/10` CGNAT check on the **phone's own link** | Honest refusal + prominent **`⚠ Encrypted / DRM`** or **`⚠ VPN blocked`** warning badge directly on the device row & probe card |
 
 <img src="assets/rule.svg" alt="" width="880">
 
@@ -247,9 +247,10 @@ EntropicCast/
 │       │   ├── sink/ net/ log/ diag/ model/
 │       │   └── ui/        # MainActivity, dialogs, QR encoder, datum/ design system
 │       ├── main/res/ + AndroidManifest.xml
-│       └── test/kotlin/   # Unit tests: conduit, probe, stream protocols
+│       └── test/kotlin/   # Plain-JVM verification gates: conduit, probe, stream protocols
 ├── docs/ARCHITECTURE_STATE.md
-└── probes/andowl_q713_summary.md
+├── probes/andowl_q713_summary.md
+└── scripts/run_jvm_tests.sh  # One-command JVM gate: compile main+test vs a real android.jar, run every suite
 ```
 
 ### Build Contract
