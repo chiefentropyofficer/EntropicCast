@@ -110,7 +110,12 @@ object CastAdapterStore {
     /** Parses one adapter JSON file; null when missing, too short, corrupt, or schema-stale. */
     private fun readAdapterJson(f: File): ResolvedCastAdapter? {
         if (!f.isFile || f.length() < 16L) return null
-        val loaded = AdapterJsonCodec.decode(f.readText(Charsets.UTF_8)) ?: return null
+        val loaded = readAdapterJsonFromText(f.readText(Charsets.UTF_8)) ?: return null
+        return loaded
+    }
+
+    private fun readAdapterJsonFromText(text: String): ResolvedCastAdapter? {
+        val loaded = AdapterJsonCodec.decode(text) ?: return null
         if (loaded.schemaVersion < ResolvedCastAdapter.CURRENT_SCHEMA_VERSION) return null
         return loaded
     }
@@ -297,10 +302,15 @@ object CastAdapterStore {
 
     /**
      * Restores the sealed `.prev` rollback as the Primary. M-6: the rolled-back-from
-     * adapter's Master Blueprint is retired FIRST — the user's "this adapter is broken"
-     * verdict must propagate to every same-model TV that would otherwise clone the rejected
-     * tuple at rank #1 and silently undo the rollback. Cross-instance safe via the Primary's
-     * sidecar file lock (H-1c).
+     * adapter's Master Blueprint is retired — the user's "this adapter is broken" verdict
+     * must propagate to every same-model TV that would otherwise clone the rejected tuple
+     * at rank #1 and silently undo the rollback. R3-Low13 hardening:
+     *  - a SECOND rollback tap is refused when the current Primary is byte-identical to
+     *    `.prev` (the old code would "restore" the adapter the user just rejected, and
+     *    retire the GOOD adapter's blueprint in the process);
+     *  - the blueprint retire happens only AFTER the primary write succeeds (a failed
+     *    write no longer retires a blueprint without taking effect).
+     * Cross-instance safe via the Primary's sidecar file lock (H-1c).
      */
     fun rollbackToPrevious(storeRoot: File, fingerprint: String): ResolvedCastAdapter? {
         val primary = primaryFile(storeRoot, fingerprint)
@@ -310,10 +320,20 @@ object CastAdapterStore {
             val restored = readAdapterJson(prev) ?: return@withStateFileLock null
             if (restored.fingerprint != fingerprint || !restored.scorecard.sightGatePassed) return@withStateFileLock null
             val prevPrimaryText = if (primary.isFile && primary.length() >= 16L) primary.readText(Charsets.UTF_8) else null
-            retireBlueprintForPrimaryLocked(storeRoot, prevPrimaryText)
+            // R3-Low13: the current Primary was ITSELF produced by a rollback (source
+            // marker) — the only thing left in .prev is the adapter the user just
+            // rejected. A second tap must refuse instead of ping-ponging the bad adapter
+            // back in as Primary (and retiring the good one's blueprint with it).
+            val currentPrimary = prevPrimaryText?.let { readAdapterJsonFromText(it) }
+            if (currentPrimary?.source == "rollback") {
+                SessionTimeline.state("CONDUIT_ROLLBACK", "fp=$fingerprint refused: already rolled back once (.prev holds the rejected adapter)")
+                return@withStateFileLock null
+            }
             val updated = restored.copy(source = "rollback")
             val ok = atomicWriteText(primary, AdapterJsonCodec.encode(updated))
             if (ok) {
+                // M-6 retire AFTER the primary write succeeded (R3-Low13 ordering).
+                retireBlueprintForPrimaryLocked(storeRoot, prevPrimaryText)
                 if (prevPrimaryText != null) atomicWriteText(prev, prevPrimaryText)
                 updateIndexLocked(storeRoot, updated)
                 updated

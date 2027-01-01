@@ -148,6 +148,15 @@ class CastConduitCoordinator(
      */
     private var conduitRev: Long = 0L
 
+    /**
+     * R3-M8: bumped (under [lock]) every time the user explicitly resets the chamber.
+     * An in-flight heal that started BEFORE a Reset snapshots this counter; its commit
+     * drops the heal's deltas when the counter moved — re-applying pre-Reset quarantine
+     * conclusions onto the freshly cleaned state silently undid the recovery path the
+     * Reset exists for.
+     */
+    private var chamberResetCount: Long = 0L
+
     private var lastVector: SinkVector? = null
     private var lastCandidates: List<CompiledCastAdapter> = emptyList()
     private var selectedIndex: Int = 0
@@ -600,7 +609,12 @@ class CastConduitCoordinator(
             if (chamber !== chamberRaw && lastChamber != null) {
                 conduitRev++
                 lastChamber = chamber
-                CastEliminationChamber.save(context, chamber)
+                // R3-M5: merge-aware persist — a wholesale save of the (possibly stale vs
+                // disk) in-memory chamber here erased quarantines the OTHER coordinator
+                // instance had concurrently committed to the same fingerprint's file.
+                CastEliminationChamber.applyAndSave(context, vec.fingerprint) {
+                    CastEliminationChamber.liftExpiredSelfHealQuarantines(it, System.currentTimeMillis())
+                }
                 SessionTimeline.state("CONDUIT_CHAMBER", "fp=${vec.fingerprint} lifted ${chamberRaw.quarantined.size - chamber.quarantined.size} expired self_heal quarantine(s) (24h TTL)")
             }
             val sealedRecipeEliminated = sealed.chosenRecipeIds.any { (slot, id) ->
@@ -905,6 +919,7 @@ class CastConduitCoordinator(
         var chamberCommitted = updatedChamber
         var chamberReMerged = false
         val healBaseRev: Long
+        val resetCountAtHealStart: Long
         synchronized(lock) {
             if (targetGen != myGen) {
                 // Target switched mid-attempt: the failure still happened on the OLD
@@ -949,6 +964,7 @@ class CastConduitCoordinator(
             triedHashesSnapshot = triedIrHashes.toSet()
             nextHealPass = sessionHealPass + 1
             healBaseRev = conduitRev
+            resetCountAtHealStart = chamberResetCount
         }
         if (chamberReMerged) {
             SessionTimeline.state("CONDUIT_AUDIT", "Chamber re-merged onto a newer committed state (lost-update guard)")
@@ -1018,7 +1034,7 @@ class CastConduitCoordinator(
                     lastDiagnosis = "Repaired (pass ${healResult.healPass})"
                 )
             }
-            val healReMerged = commitHealResult(myGen, healBaseRev, vec, healResult, chamberDelta, gloveboxDelta) {
+            val healReMerged = commitHealResult(myGen, healBaseRev, vec, healResult, chamberDelta, gloveboxDelta, resetCountAtHealStart) {
                 sessionHealPass = healResult.healPass
                 lastCandidates = healResult.healedCandidates
                 selectedIndex = 0
@@ -1043,7 +1059,7 @@ class CastConduitCoordinator(
             )
         } else {
             val reason = healResult.blockerReason.ifBlank { healResult.summary }
-            commitHealResult(myGen, healBaseRev, vec, healResult, chamberDelta, gloveboxDelta) {
+            commitHealResult(myGen, healBaseRev, vec, healResult, chamberDelta, gloveboxDelta, resetCountAtHealStart) {
                 sessionHealPass = healResult.healPass
                 lastHealBanner = healResult.summary
                 lastBlockerReason = reason
@@ -1074,11 +1090,25 @@ class CastConduitCoordinator(
         healResult: HealResult,
         chamberDelta: ConduitRevisionGate.ChamberDelta,
         gloveboxDelta: ConduitRevisionGate.GloveboxDelta,
+        resetCountAtStart: Long,
         applyDeck: () -> Unit
     ): Boolean {
         val chamberMutator = { st: CastEliminationChamberState -> ConduitRevisionGate.applyChamberDelta(st, chamberDelta) }
         val boxMutator = { st: SinkGlovebox -> ConduitRevisionGate.applyGloveboxDelta(st, gloveboxDelta) }
         synchronized(lock) {
+            if (chamberResetCount != resetCountAtStart) {
+                // R3-M8: the user reset the chamber while this heal was running. The heal's
+                // deltas were derived from the pre-Reset state the user explicitly discarded
+                // — re-applying them (quarantine adds, self-heal glovebox overrides) would
+                // silently resurrect what the Reset erased. Drop them and report the base
+                // as stale so the caller knows the heal did not land as-is.
+                SessionTimeline.state(
+                    "SELF_HEAL",
+                    "Chamber was reset while the heal ran — dropping its pre-reset deltas (re-solve picks up the clean state)"
+                )
+                log(ProbeLevel.WARN, "SELF_HEAL", "Heal discarded: chamber reset landed mid-heal")
+                return true
+            }
             if (targetGen != myGen) {
                 // Target switched mid-heal: the heal's effects still belong to the OLD
                 // fingerprint's files — merge them there without touching the new target.
@@ -1365,6 +1395,11 @@ class CastConduitCoordinator(
         val saved: Boolean
         synchronized(lock) {
             if (targetGen != myGen) return SealAttempt.Stale
+            // R3-Low11: remember the pre-seal in-memory sealed Primary. On a persist
+            // failure the revert must restore THIS value — reverting to null made the
+            // session snapshot claim "no sealed primary" while disk still holds the
+            // previous one (the flip-flop resurfaced on the next probe load).
+            val preSeal = lastSealed
             // H-1: commit IN-MEMORY FIRST (rev-checked; re-applied onto the latest state when
             // the world moved on since the entry snapshot), THEN persist. The pre-fix order
             // (disk first, memory guarded only by targetGen) let a pre-seal snapshot erase a
@@ -1394,9 +1429,10 @@ class CastConduitCoordinator(
                 lastHasPrev = CastAdapterStore.hasPrevious(context, vec.fingerprint)
             } else {
                 // Honest failure (Low-17): the Primary (plus .prev rollback + Blueprint) never
-                // persisted — revert the in-memory seal so the session view matches disk truth.
+                // persisted — revert the in-memory seal to the PRE-SEAL value so the session
+                // view matches disk truth (R3-Low11: disk still holds the previous primary).
                 conduitRev++
-                lastSealed = null
+                lastSealed = preSeal
             }
         }
         if (!saved) {
@@ -1492,6 +1528,7 @@ class CastConduitCoordinator(
         synchronized(lock) {
             if (targetGen != myGen) return uiSnapshotLocked()
             conduitRev++
+            chamberResetCount++
             lastChamber = cleanChamber
             lastGlovebox = cleanBox
             triedIrHashes.clear()
@@ -1524,7 +1561,10 @@ class CastConduitCoordinator(
                 if (cleanedLatest !== latest) {
                     conduitRev++
                     lastChamber = cleanedLatest
-                    CastEliminationChamber.save(context, cleanedLatest)
+                    // R3-M5: merge-aware persist (see the prepareSealedLaunch TTL site).
+                    CastEliminationChamber.applyAndSave(context, fingerprint) {
+                        CastEliminationChamber.liftExpiredSelfHealQuarantines(it, now)
+                    }
                     val lifted = latest.quarantined.size - cleanedLatest.quarantined.size
                     SessionTimeline.state("CONDUIT_CHAMBER", "fp=$fingerprint lifted $lifted expired self_heal quarantine(s) (24h TTL)")
                     log(ProbeLevel.OK, "CONDUIT_CHAMBER", "Lifted $lifted expired self-heal quarantine(s) for $fingerprint (24h TTL elapsed)")
