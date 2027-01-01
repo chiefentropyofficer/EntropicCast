@@ -195,8 +195,10 @@ class RtspH264LiveServer(
 
     fun stop() = stopInternal { true }
 
-    /** The RTSP listener's own generation token — independent of the HTTP server lease (H-2). */
-    fun currentGen(): Long = gen.get()
+    // R4-15: the public currentGen()/currentServerGen() read-backs were removed — they
+    // are the exact API shape that caused R3-C1/R3-M1 (re-reading the generation after
+    // a start returns). Tokens are consumed from start()'s return value only; the raw
+    // gen stays private to this class's own gen-guarded internals.
 
     /**
      * Stops the RTSP listener + hardware encoder iff [expectedGen] is still the current

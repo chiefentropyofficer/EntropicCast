@@ -116,8 +116,12 @@ class DlnaControl(
                     val rtspStart = startRtspServer(phoneIp, ir.talk.rtspServerPort, ir.video, captureHub)
                     if (rtspStart == null) {
                         stopServerIfGen(myHttpGen)
-                        log(ProbeLevel.FAIL, "DLNA_RTSP", "Failed to start local RTSP server")
-                        onDone(false, "RTSP server failed to start")
+                        // R4-7: null also covers "a stop raced our start and legitimately
+                        // cancelled it" (start's post-bind gen guard abandons the socket) —
+                        // say both honestly instead of diagnosing a bind failure that did
+                        // not happen. Either way the outcome is correct: this cast aborts.
+                        log(ProbeLevel.FAIL, "DLNA_RTSP", "Local RTSP server did not start (bind failure, or a stop/preemption raced the start)")
+                        onDone(false, "RTSP server failed to start or was superseded")
                         return@execute
                     }
                     // H-2 + R3-M1: the RTSP listener carries its OWN generation token (the

@@ -138,7 +138,7 @@ class TestStreamServer(
                 // R3-M4: taking over the lease also stops the previous holder's HLS
                 // producer — otherwise the preempted session's segmenter (and its
                 // hardware encoder) keeps running for the entire new cast on the
-                // inherited lease. reset() runs below, outside the lock.
+                // inherited lease.
                 myGen = serverLease.acquire()
                 myEpoch = -1L
                 myLatch = null
@@ -152,8 +152,17 @@ class TestStreamServer(
                 localPort = port
                 reuse = false
             }
+            // R4-2: the takeover reset runs INSIDE the lock. reset() is fast local work
+            // (flag flips + list clear under hls.startLock) and the lock order here is
+            // one-way (lifecycleLock -> hls.startLock, the same order
+            // stopServerUnderLifecycleLock already uses for hls.stop()). With the reset
+            // outside the lock, a reuser descheduled between monitorexit and reset could
+            // resume AFTER a newer session's ensureStarted and kill its live producer —
+            // the exact hazard class R3-M3 closed for hls.stop(), reintroduced by R3-M4.
+            // Inside the lock, reset order == lease-acquisition order, so the newest
+            // generation always resets last.
+            hls.reset()
         }
-        hls.reset()
         if (reuse) {
             return getLocalIpAddress() to myGen
         }
@@ -216,8 +225,6 @@ class TestStreamServer(
         }
         return getLocalIpAddress() to myGen
     }
-
-    fun currentServerGen(): Long = serverLease.currentGen()
 
     /**
      * Hands the HTTP server lease to the calling session WITHOUT starting or disturbing
@@ -449,6 +456,15 @@ class TestStreamServer(
                                 // tail slice when the declared length is known and N fits the
                                 // synthetic-tail window; otherwise ignored (200 full).
                                 suffixRangeLen = suffix.groupValues[1].toLongOrNull() ?: -1L
+                            } else {
+                                // R4-14: an unparseable single-Range header (no comma, matches
+                                // neither regex) must clear any state an EARLIER Range header
+                                // set — the sibling hole of R3-Low2: `Range: bytes=5-99`
+                                // followed by `Range: bytes=xyz` used to serve as a stale
+                                // resume from byte 5.
+                                rangeStart = -1L
+                                rangeEnd = -1L
+                                suffixRangeLen = -1L
                             }
                         }
                     } else if (x.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
