@@ -1,18 +1,73 @@
-# EntropicCast
+<div align="center">
 
-Rootless, pure-Kotlin wireless display casting for Android (API 30–36, targeting 36).
+# ENTROPIC CAST
 
-> Find a wireless display, probe its real wire features, thread orthogonal constructors into a bespoke adapter, and put a live, responsive picture on it. No root, no borrowed libraries, no receiver APKs, and no brand-silo spaghetti.
+**Rootless, pure-Kotlin wireless display casting for stock Android — probes a receiver's real wire features, compiles a bespoke pipeline on the fly, and puts a live, responsive picture on any TV or dongle.**
 
-## Ecosystem
+![Platform](https://img.shields.io/badge/Platform-Android%2011%2B%20(API%2030--36)-191B1E?style=flat-square&labelColor=111214&color=474C54)
+![Privilege](https://img.shields.io/badge/Privilege-100%25%20Rootless-191B1E?style=flat-square&labelColor=111214&color=7DA678)
+![Stack](https://img.shields.io/badge/Stack-Pure%20Kotlin%20%C2%B7%20kotlin--stdlib%20only-191B1E?style=flat-square&labelColor=111214&color=474C54)
+![Build](https://img.shields.io/badge/Build-CodeAssist%20(module.toml)-191B1E?style=flat-square&labelColor=111214&color=D4A14A)
+![Receivers](https://img.shields.io/badge/Receivers-2015%E2%80%932026-191B1E?style=flat-square&labelColor=111214&color=474C54)
+![Suite Role](https://img.shields.io/badge/Suite%20Role-Wireless%20Display%20Sender-191B1E?style=flat-square&labelColor=111214&color=E05A2B)
 
-EntropicCast is part of the Entropic suite:
+</div>
 
-- **[EntropicLinux](https://github.com/chiefentropyofficer/EntropicLinux)** — Android on Linux, origin of the **ConduitCube** pattern (measure feature vector → thread orthogonal slot constructors with live micro-kernels → eliminate failures → persist Master Blueprints).
-- **[EntropicUI](https://github.com/chiefentropyofficer/EntropicUI)** — Entropic Home Launcher, whose top-bar Cast pill integrates with EntropicCast.
-- **EntropicCast** (this repo) — Sender app and 8-slot algebraic display-adapter compiler.
+> Find a wireless display, probe its real wire features, thread orthogonal constructors into a bespoke adapter, and put a live picture on it. EntropicCast relies on **measured protocol features** instead of vendor tables, and refuses receiver APKs, root, borrowed libraries, and DRM circumvention.
 
-## Architectural Walls
+---
+
+## 1. The Entropic Suite
+
+Modern smartphones ship with desktop-grade ARM64 silicon and a native Linux kernel, yet mobile software traps them behind stretched phone grids, remote-desktop lag, and vendor-locked casting silos. **Entropic Suite** is a trio of rootless, standalone-capable Android workstation components built to turn stock unrooted hardware into a modular Linux + Android desktop:
+
+| Pillar | Role | Architecture Spine |
+| :--- | :--- | :--- |
+| **[EntropicLinux](https://github.com/chiefentropyofficer/EntropicLinux)** | Bare-metal ARM64 Linux execution & hardware conduit handler | Multi-Hydrant nodes, direct HWC/Wayland & KGSL Turnip+Zink, 9-slot GPU ConduitCube |
+| **[EntropicCast](https://github.com/chiefentropyofficer/EntropicCast)** *(this repo)* | High-fidelity, low-latency wireless display sender | 8-slot algebraic ConduitCube v2, brand-blind media pipelines, open protocols only |
+| **[EntropicUI](https://github.com/chiefentropyofficer/EntropicUI)** | Multi-distro + native Android desktop workspace shell | Real-time reactive sensing, pointer+keyboard with touch parity, zero-bloat modular grid |
+
+> **EntropicCast (this repo)** runs 100% standalone with zero hard dependency on the other two. Peer features appear only when the peer app is installed (see [§7](#7-suite-integration-contracts)).
+
+---
+
+## 2. Background & Purpose
+
+- **The Wall in Conventional Stacks:**
+  - **Brand-siloed sender code** — one vertical stack per vendor (Cast, AirPlay, Tizen, webOS, VIDAA, Roku, DLNA) that duplicates encoders, muxers, and transports in each silo.
+  - **Receiver APK requirements** — mirroring that only works after installing a companion app on the TV or dongle.
+  - **Hardcoded vendor heuristics** — model/firmware tables that break when a new firmware generation changes a port, app ID, or MIME whitelist (e.g. `CC1AD845` rejects `video/mp2t` with `LOAD_FAILED`; an Android 4.1 `NuPlayer` freezes on Fast HLS).
+  - **Proprietary / DRM lockouts** — FairPlay-only receivers and mTLS-gated TVs silently fail instead of telling the user why.
+- **The Entropic Stance:** don't ask "which brand is this?" — ask "which wire features does it answer right now?" Silent micro-kernels measure the receiver, orthogonal constructor banks compose a pipeline from the measured features, a live elimination chamber removes whatever fails, and unreachable receivers get an honest `⚠` refusal instead of a hack.
+
+| Dimension | Vendor-Table / Companion-APK Casting | Entropic**Cast** |
+| :--- | :--- | :--- |
+| **Receiver identification** | Brand / model lookup tables | Measured wire gates `W0`–`W3` (ports, app availability, `GetProtocolInfo`, MQTT `CONNACK`) |
+| **Architecture** | One vertical stack per brand | 3 orthogonal banks across 8 slots; media code is brand-blind |
+| **New receiver family** | Re-implement encode + mux + transport | Add a thin control bank mapping to an existing `SURFACE_*` and inherit every pipeline |
+| **Receiver software** | Companion APK / app install | Stock receivers only — zero installs |
+| **Failure handling** | Generic "cannot connect" | Per-constructor `VERIFIED` / `ELIMINATED` state, self-healing fallback chain, typed `⚠` warnings |
+| **DRM / VPN** | Silent failure or circumvention | Honest refusal; never cracks FairPlay, HDCP, or Cast TLS device attestation |
+| **Persistence** | Re-pair every session | Sealed per-sink adapters plus stack-keyed Master Receiver Blueprints |
+
+---
+
+## 3. Engineering Methodology
+
+EntropicCast is the **network/display evolution of EntropicLinux's GPU ConduitCube** (`SiliconVector` → `ConduitCubeCompiler` → `EliminationChamber` → `ConduitAdapterStore`). The cube is re-aimed from silicon to receivers: `SinkVector` → `CastCubeCompiler` → `CastEliminationChamber` → `CastAdapterStore`.
+
+**Operational loop:**
+
+1. **Probe** — silent wire micro-kernels `W0_LINK_REACH` → `W1_PROTOCOL_FEATURE` → `W2_ENCODER_CAP` → `W3_ENGINE_BIND` measure the link, the receiver's protocol features, the phone's encoder, and engine binding. Probing never launches a TV app.
+2. **Compose** — three orthogonal banks fill **8 slots** (below).
+3. **Bind** — every Control protocol is translated into one of **5 universal render surfaces**: `SURFACE_CAST_RTP`, `SURFACE_AIRPLAY_AVCC`, `SURFACE_BROWSER_DOM`, `SURFACE_MEDIA_URL_PULL`, `SURFACE_OS_MIRACAST`. Media pipelines match only the surface plus typed `CONSTR_*` wire constraints.
+4. **Verify / Eliminate** — the chamber tracks `VERIFIED` / `ELIMINATED` / `AVAILABLE` per constructor; `MasterLogSelfHealer` steps failures down the ranked chain (e.g. `0F5096E8` → `CC1AD845` CORS HLS/fMP4; EntropicDirect → Browser MSE → MJPEG).
+5. **Persist** — sealed primaries (with `.prev` rollback) and Master Receiver Blueprints clone across matching TV stacks.
+6. **Refuse honestly** — DRM, mTLS, VPN, or locked receivers surface a `⚠` badge on the device row and probe card.
+
+---
+
+## 4. Architectural Walls
 
 | Wall | Reason |
 |---|---|
@@ -24,26 +79,89 @@ EntropicCast is part of the Entropic suite:
 | Stock receivers only (zero receiver APK installs) | Works on untouched TVs, sticks, boxes, and dongles |
 | No passphrases, network names, hardware addresses, or raw logs in the repo | Private details stay private |
 
-## Algebraic ConduitCube v2 (8 Orthogonal Slots × 3 Feature Banks)
+---
 
-Modeled directly after **EntropicLinux**'s 9-slot GPU Conduit Cube (`SiliconVector` → `ConduitCubeCompiler` → `EliminationChamber` → `ConduitAdapterStore`), EntropicCast replaces vertical brand silos with **three strictly orthogonal constructor banks** threaded across **8 topological slots**:
+## 5. System Architecture
+
+```mermaid
+flowchart LR
+    RX[("Stock receiver<br/>TV / stick / dongle")]
+
+    subgraph LINK["Bank 0 — LinkFeatureBank"]
+        S0["Slot 0 LINK<br/>SoftAP / 5 GHz / 2.4 GHz / Direct LAN<br/>W0_LINK_REACH"]
+    end
+
+    subgraph CTRL["Banks 1-3 and 7 — ControlSurfaceBank"]
+        S1["Slot 1 AUTH<br/>W1_PROTOCOL_FEATURE"]
+        S2["Slot 2 CTRL<br/>protocol atom"]
+        S3["Slot 3 SURF<br/>SURFACE_* + CONSTR_*"]
+        S7["Slot 7 LIFE<br/>keepalive + ordered teardown"]
+    end
+
+    subgraph SURF["5 Universal RenderSurfaces"]
+        R1["SURFACE_CAST_RTP"]
+        R2["SURFACE_AIRPLAY_AVCC"]
+        R3["SURFACE_BROWSER_DOM"]
+        R4["SURFACE_MEDIA_URL_PULL"]
+        R5["SURFACE_OS_MIRACAST"]
+    end
+
+    subgraph MEDIA["Banks 4-6 — MediaPipelineBank (100% brand-blind)"]
+        S4["Slot 4 ENC<br/>MediaCodec H.264 / WebP / MJPEG<br/>W2_ENCODER_CAP"]
+        S5["Slot 5 CONT<br/>container + W3_ENGINE_BIND"]
+        S6["Slot 6 TX<br/>transport + pacing"]
+    end
+
+    S0 --> S1 --> S2 --> S3
+    S3 --> R1 & R2 & R3 & R4 & R5
+    R1 & R2 & R3 & R4 & R5 --> S4 --> S5 --> S6 --> RX
+    S7 -. "closes TV control channel first" .-> RX
+```
 
 | Slot | Tag | Owned By | Responsibility |
 |---|---|---|---|
 | **0** | `LINK` | `LinkFeatureBank` | Physical IP / RF envelope (`SoftAP`, `5 GHz`, `2.4 GHz` RSSI cap, Direct LAN) + `W0_LINK_REACH` |
 | **1** | `AUTH` | `ControlSurfaceBank` | Auth / encryption gate (Cast TLS, AirPlay Clear, AirPlay Open Crypto, Tizen Remote, webOS SSAP, VIDAA Open MQTT, Open LAN, or honest FairPlay DRM block) + `W1_PROTOCOL_FEATURE` |
 | **2** | `CTRL` | `ControlSurfaceBank` | Thin protocol-feature control atom (`0F5096E8`, `CC1AD845`, `84912283`, AirPlay Classic/Dynamic, Tizen/webOS/VIDAA Browser, UPnP AVTransport, Roku ECP, Universal QR, Miracast OS) |
-| **3** | `SURF` | `ControlSurfaceBank` | Translates any Control protocol into one of **5 universal RenderSurfaces** (`SURFACE_CAST_RTP`, `SURFACE_AIRPLAY_AVCC`, `SURFACE_BROWSER_DOM`, `SURFACE_MEDIA_URL_PULL`, `SURFACE_OS_MIRACAST`) + typed wire constraints (`CONSTR_*`) |
+| **3** | `SURF` | `ControlSurfaceBank` | Translates any Control protocol into one of **5 universal RenderSurfaces** + typed wire constraints (`CONSTR_*`) |
 | **4** | `ENC` | `MediaPipelineBank` | **100% brand-blind** capture & hardware `MediaCodec` H.264 / HD WebP / MJPEG encoder matched strictly to `SURFACE_*` + `W2_ENCODER_CAP` |
 | **5** | `CONT` | `MediaPipelineBank` | **100% brand-blind** framing & container (`Cast RTP AES-128-CTR`, `AirPlay 128B AVCC`, `EntropicDirect v2 Canvas`, `fMP4 MSE`, `RTSP/RTP H.264`, `Live/Sized MPEG-TS`, `CORS Live HLS`, `CORS Live fMP4`, `Zero-JS MJPEG`, `OS WFD`) + `W3_ENGINE_BIND` |
 | **6** | `TX` | `MediaPipelineBank` | **100% brand-blind** transport & pacing (`UDP Cast RTP + RTCP ACK/NACK/PLI`, `TCP AirPlay`, `WS Paint-ACK`, `WS MSE`, `RTSP :8554`, `HTTP/1.1 CORS`, `HTTP Sized 206`) |
 | **7** | `LIFE` | `ControlSurfaceBank` | Keepalive heartbeats + ordered graceful teardown (closes TV control channel **before** cutting local media sockets) |
 
+### Core Subsystems
+
+#### 5.1 Wire Micro-Kernels & Device Warnings (`probe/`)
+- **Problem:** vendor tables go stale across firmware.
+- **Mechanism:** `WireMicroKernels.kt` parses UPnP `GetProtocolInfo` schemes and MIMEs, runs silent `GET_APP_AVAILABILITY` on Cast `:8009`, probes VIDAA `:36669` for an MQTT `CONNACK`, and classifies `DisplayWarning` badges (`⚠ VPN blocked`, `⚠ Encrypted / DRM`, `⚠ VIDAA mTLS`, `⚠ AirPlay encrypted`, `⚠ Roku locked`, `⚠ Unreachable`).
+- **Invariant:** probing never launches an app on the receiver.
+
+#### 5.2 OpenScreen Cast Streaming (`0F5096E8`)
+- **Problem:** stock Chromecast / Google TV receivers want the real Cast Streaming wire.
+- **Mechanism:** pure-Kotlin OpenScreen implementation — Cast DeviceAuth challenge, `LAUNCH 0F5096E8`, `OFFER`/`ANSWER`, per-frame AES-128-CTR, RTP + Cast packetization, a bounded 64-frame `CastRetransmitRing`, RTCP sender reports, `CAST` ACK/NACK, and RFC 4585 PLI for IDR recovery.
+- **Invariant:** `CC1AD845` never gets `video/mp2t`; it receives only CORS HLS or CORS fMP4.
+
+#### 5.3 Composable `ConduitRuntime` & Graceful Teardown
+- **Problem:** duplicated per-brand session classes and TCP-RST popups when the local server dies before the TV's control channel.
+- **Mechanism:** one `ControlDriver` interface plus an atomic `ConduitSession` in [`stream/ConduitRuntime.kt`](app/src/main/kotlin/com/entropic/cast/stream/ConduitRuntime.kt), launched through `CastLauncher`.
+- **Invariant:** control-first teardown, then local HTTP/WS server stop.
+
+#### 5.4 Master Blueprints, Elimination Chamber & Self-Healer
+- **Mechanism:** `CastAdapterStore` persists per-sink primaries and stack-keyed blueprints (`blueprints/<bpKey>.json`) for fast validated cloning across matching TV models; `CastEliminationChamber` (schema v3) records per-constructor status; `MasterLogSelfHealer` heals `CAST_STREAMING_FAILED` and `BROWSER_DIRECT_FAILED`; `SinkGlovebox` scopes per-sink quirks.
+
+#### 5.5 Screen Capture & Encode Path
+- **Mechanism:** `ScreenCaptureService` (foreground service type `mediaProjection`) feeds `ScreenCaptureEngine` / `ScreenCaptureHub`, paced by `EglSurfacePacer`; `CodecToolbox` drives hardware `MediaCodec`.
+
+---
+
+## 6. Coverage & Capabilities Matrix
+
 ### Universal Receiver Coverage (2015–2026)
 
 | Receiver Family | Measured Wire Gate (`W1`) | Composed Pipelines (Ranked by Physical `DeliveryTier`) |
 |---|---|---|
-| **Chromecast / Xiaomi Mi TV Stick & Box / Shield / Android TV / Google TV** | `:8009` TLS + `GET_APP_AVAILABILITY` (`0F5096E8`, `CC1AD845`, `84912283`) | `#1` Stock OpenScreen **Cast Streaming (`0F5096E8`)** AES-128-CTR H.264 RTP over UDP + RTCP ACK/NACK/PLI (`~120 ms` HW decode), `#2` `CC1AD845` CORS Live HLS, `#3` `CC1AD845` CORS Live fMP4 (`/live.mp4`) — never proposes invalid `video/mp2t` |
+| **Chromecast / Xiaomi Mi TV Stick & Box (Cast lane) / Shield / Android TV / Google TV** | `:8009` TLS + `GET_APP_AVAILABILITY` (`0F5096E8`, `CC1AD845`, `84912283`) | `#1` Stock OpenScreen **Cast Streaming (`0F5096E8`)** AES-128-CTR H.264 RTP over UDP + RTCP ACK/NACK/PLI (`~120 ms` HW decode), `#2` `CC1AD845` CORS Live HLS, `#3` `CC1AD845` CORS Live fMP4 (`/live.mp4`) — never proposes invalid `video/mp2t` |
+| **Xiaomi Mi TV Stick & Box — web UI lane** | Always available (`AUTH_OPEN_LAN`); no Cast channel needed | Universal QR + LAN URL opens the receiver's own browser → EntropicDirect v2 HD web casting (brand-blind `SURFACE_BROWSER_DOM` pipeline) |
 | **Andowl Q-713 / Classic AirPlay Dongles** | `:7000` RTSP + `:7100/stream.xml` `200 OK`, `MicroStack` UPnP | `#1` Classic AirPlay `7000+7100` (`DEFAULT_720P` `bootUs` baseline preserved verbatim), `#2` Legacy `1h` Sized CBR MPEG-TS (`206` tail probe) |
 | **Open AirPlay 2 / UxPlay / Dynamic** | Dynamic mDNS port + `et=0` / HAP Transient `3939` | `#1` AirPlay Dynamic (`bootUs`), `#2` AirPlay Dynamic Open-Crypto (`AES-128-CTR`) |
 | **Samsung Tizen (2016–2026)** | `:8001/:8002` Tizen REST/WSS + UPnP | `#1` `SURFACE_BROWSER_DOM` → EntropicDirect v2 HD WebP/JPEG (`~80 ms`), `#2` Single-Frame fMP4 MSE, `#3` DLNA Live TS / HLS / fMP4 |
@@ -54,12 +172,71 @@ Modeled directly after **EntropicLinux**'s 9-slot GPU Conduit Cube (`SiliconVect
 | **Any Browser / Fire TV Silk / Console / PC** | Always available (non-DRM) | Offline QR (`QrMatrixEncoder`) + LAN URL → EntropicDirect v2 HD / MSE / Zero-JS MJPEG |
 | **FairPlay-Only Apple TV / VPN Blocked** | FairPlay bitmask / `100.100.*` proxy detection | Honest refusal + prominent **`⚠ Encrypted / DRM`** or **`⚠ VPN blocked`** warning badge directly on the device row & probe card |
 
-## UI / UX Design Language (ENTROPIC // DATUM)
+---
 
-Shared across **EntropicLinux**, **EntropicUI**, and **EntropicCast**:
+## 7. Suite Integration Contracts
 
-- **Surface palette:** `#111214` (ground), `#191B1E` (plate), `#0A0B0C` (well), `#2A2D32` (rule), `#474C54` (active rule) (hover plates `#22252A`; signal wash `#24E05A2B`)
-- **Accents:** `#E05A2B` (signal), `#7DA678` (proven), `#D4A14A` (caution), `#C94A4A` (stop)
-- **Typography:** `#ECEAE4` (ink), `#9E9C94` (secondary), `#63615A` (muted)
+**Standalone Mode.** EntropicCast is a full sender on its own: launcher activity `.ui.MainActivity` discovers, probes, seals, and casts. It needs no peer app.
 
-Redacted field notes live in [`probes/andowl_q713_summary.md`](probes/andowl_q713_summary.md) and [`docs/ARCHITECTURE_STATE.md`](docs/ARCHITECTURE_STATE.md).
+**Paired with EntropicUI** (`com.entropic.ui`) — implemented contracts, all in [`bridge/`](app/src/main/kotlin/com/entropic/cast/bridge/CastBridgeContract.kt):
+
+| Surface | Contract |
+| :--- | :--- |
+| **Permission** | `com.entropic.cast.permission.CONTROL_CAST` (`signature`) gates the provider, stop receiver, and trampoline |
+| **State provider** | `content://com.entropic.cast.provider/state` — read-only cursor; `ContentResolver.notifyChange` pushes phase changes (`IDLE` / `PROBING` / `CASTING` / `PAUSED` / `ERROR`) to EntropicUI's top-bar **Cast pill** |
+| **Control calls** | `ContentProvider.call()` methods `check_wifi`, `scan_devices`, `probe_and_solve`, `start_cast`, `stop_cast`, `save_cast`, `get_state` — the 7-step Cast dropdown in EntropicUI |
+| **Consent handoff** | `start_cast` returns a `PendingIntent` for the *foreground* EntropicUI to launch `CastPermissionTrampolineActivity` (the provider cannot start activities from `call()` on Android 10+) |
+| **Intents** | `com.entropic.cast.action.OPEN_PICKER` (opens the picker) and `com.entropic.cast.action.STOP_CAST` (`CastStopReceiver`) |
+| **Errors** | Structured plain-English payloads with a 1-tap fix (`OPEN_WIFI`, `DISABLE_VPN`, `RETRY`, `OPEN_APP`); no raw shell text crosses the bridge |
+
+**Paired with EntropicLinux** (`com.entropic.linux`) — **no direct IPC.** EntropicCast acts as the external-display projection lane for Linux sessions by virtue of screen capture: EntropicLinux composes guest pixels through Android HWC, and `ScreenCaptureService` (`MediaProjection`) projects them like any other Android content. EntropicLinux's `1080p Cast / Monitor` and `Cast 16:10 Workstation` display presets size the surface for that lane. Any code-level Linux ↔ Cast handoff is **not implemented** today.
+
+---
+
+## 8. Design Language (`ENTROPIC // DATUM`)
+
+- **Surfaces:** `#111214` ground · `#191B1E` plate · `#0A0B0C` well · `#22252A` hover · `#2A2D32` rule · `#474C54` active rule
+- **Accents:** `#E05A2B` signal (`#24E05A2B` wash) · `#7DA678` proven · `#D4A14A` caution · `#C94A4A` stop
+- **Ink:** `#ECEAE4` primary · `#9E9C94` secondary · `#63615A` muted
+
+**In-repo implementation:** `ui/datum/DatumTokens.kt`, `DatumDrawables.kt`, `DatumAnchors.kt`, `CastNavBar.kt`, plus `res/values/colors.xml`.
+
+---
+
+## 9. Repository Layout & Building
+
+```text
+EntropicCast/
+├── app/
+│   ├── module.toml                      # CodeAssist build definition (no Gradle files)
+│   └── src/
+│       ├── main/kotlin/com/entropic/cast/
+│       │   ├── bridge/    # EntropicUI IPC: provider, contract, runtime, consent trampoline, stop receiver
+│       │   ├── capture/   # MediaProjection service, capture engine/hub, EGL pacer
+│       │   ├── codec/     # MediaCodec toolbox
+│       │   ├── conduit/   # CastCubeCompiler, SinkVector, Elimination Chamber, AdapterStore, Glovebox, self-healer
+│       │   │   └── banks/ # LinkFeatureBank, ControlSurfaceBank, MediaPipelineBank
+│       │   ├── probe/     # Wire micro-kernels, LAN/P2P scanners, handshake tester
+│       │   ├── stream/    # Protocol clients, muxers, runners: Cast, AirPlay, DLNA, Tizen, webOS, VIDAA, Roku, HLS, fMP4, TS
+│       │   ├── sink/ net/ log/ diag/ model/
+│       │   └── ui/        # MainActivity, dialogs, QR encoder, datum/ design system
+│       ├── main/res/ + AndroidManifest.xml
+│       └── test/kotlin/   # Unit tests: conduit, probe, stream protocols
+├── docs/ARCHITECTURE_STATE.md
+└── probes/andowl_q713_summary.md
+```
+
+### Build Contract
+- **Package ID:** `com.entropic.cast` (`versionName 0.1.0-probe`, `versionCode 1`)
+- **SDK / Java:** `minSdk 30`, `compileSdk 36`, `targetSdk 36`, Java 8
+- **Dependencies:** `kotlin-stdlib` only — no NDK, no AndroidX, no third-party jars
+- **Build Environment:** Android CodeAssist via `app/module.toml`. The `.platform/` directory holds CodeAssist workspace metadata, including a Gradle compatibility backup.
+- **Recommended Host Settings:** Grant Nearby Devices / Location (Wi-Fi discovery and SSID reads on API 33–36), notifications (foreground service), and the MediaProjection consent prompt at cast time.
+
+---
+
+## 10. Deep-Dive Docs & Status
+
+- [`docs/ARCHITECTURE_STATE.md`](docs/ARCHITECTURE_STATE.md) — verified baselines, ConduitCube v2 phases, and measured failure modes.
+- [`probes/andowl_q713_summary.md`](probes/andowl_q713_summary.md) — redacted field notes for the Andowl Q-713 SoftAP dongle.
+- Sibling repos: [EntropicLinux](https://github.com/chiefentropyofficer/EntropicLinux) · [EntropicUI](https://github.com/chiefentropyofficer/EntropicUI).
