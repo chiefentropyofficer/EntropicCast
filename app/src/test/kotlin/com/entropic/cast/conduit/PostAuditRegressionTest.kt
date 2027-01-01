@@ -202,4 +202,5 @@ fun main() {
 
     println("----")
     println(if (failures == 0) "ALL POST-AUDIT REGRESSION CHECKS PASSED" else "$failures POST-AUDIT REGRESSION FAILURES")
+    if (failures > 0) kotlin.system.exitProcess(1)
 }
