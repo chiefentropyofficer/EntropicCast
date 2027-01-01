@@ -200,6 +200,17 @@ class AirPlayUdpStreamer(
                 connId = connId
             )
             log(ProbeLevel.FAIL, "AIRPLAY_UDP", "Screen projection revoked — restart the cast to re-consent")
+            // R3-H1: a bare `return` here bypasses the big try/finally below — the only
+            // place that clears stopFlag/activeRun and invokes onStopped — which wedged
+            // the streamer singleton (isRunning() true forever; every later startStreaming
+            // refused with "already running") and left the AIRPLAY mode live so the UI and
+            // the bridge's verify reported CASTING with zero video. Mirror the
+            // executor-rejection cleanup so the fail-fast honors the teardown contract.
+            run.stopFlag.set(true)
+            synchronized(startLock) {
+                if (activeRun === run) activeRun = null
+            }
+            run.onStopped?.invoke("projection_revoked")
             return
         }
 

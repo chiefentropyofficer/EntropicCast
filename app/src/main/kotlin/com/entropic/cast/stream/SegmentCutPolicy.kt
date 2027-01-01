@@ -13,9 +13,13 @@ package com.entropic.cast.stream
  *    AU and its successors are held (up to [holdBoundFrames]) while waiting for the
  *    anchoring IDR the encoder was asked for;
  *  - when the IDR arrives, the overtime segment finalizes WITHOUT the held frames and
- *    they flush into the NEW segment ahead of that IDR (M-3: no published segment exceeds
- *    its declared EXTINF/TARGETDURATION — the held frames' PTS continues the old
- *    segment's timeline, so the flush is gapless for continuous viewers);
+ *    the held frames are DROPPED, then this IDR anchors the new segment (R3-M2: the held
+ *    P-frames reference the OLD segment's GOP — muxing them into the new segment, in any
+ *    position, produces undecodable AUs and (ahead of the anchor) starts the segment with
+ *    non-key AUs. Dropping ≤ [holdBoundFrames] of mirror frames at a forced-cut boundary
+ *    is the standard live-encoder behavior; the published segment's muxed span stays
+ *    ≤ target + OVERTIME_GRACE_MS + one frame, within the declared EXTINF/TARGETDURATION
+ *    window);
  *  - if no IDR arrives within the bound, the held mid-GOP frames are dropped, the segment
  *    finalizes, and the hold persists so the next segment stays empty until a keyframe
  *    starts it (a segment must never begin with a non-key AU).
@@ -40,10 +44,11 @@ class SegmentCutPolicy(
         CUT_THEN_MUX,
 
         /**
-         * Finalize the current segment WITHOUT the held frames, flush the held frames into
-         * the NEW segment, then mux this keyframe AU behind them (M-3).
+         * Finalize the current segment WITHOUT the held frames, DROP the held frames (they
+         * reference the old segment's GOP and are undecodable in the new one), then mux
+         * this keyframe AU as the new segment's anchor (R3-M2).
          */
-        CUT_FLUSH_HELD_THEN_MUX,
+        CUT_DROP_HELD_THEN_MUX,
 
         /** Current segment already empty (earlier forced cut): drop the orphaned held frames, mux this keyframe. */
         DROP_HELD_THEN_MUX,
@@ -76,7 +81,7 @@ class SegmentCutPolicy(
             if (isKeyframe) {
                 holding = false
                 heldCount = 0
-                return if (framesInCurrentSegment > 0) Plan.CUT_FLUSH_HELD_THEN_MUX else Plan.DROP_HELD_THEN_MUX
+                return if (framesInCurrentSegment > 0) Plan.CUT_DROP_HELD_THEN_MUX else Plan.DROP_HELD_THEN_MUX
             }
             if (heldCount < holdBoundFrames) {
                 heldCount++

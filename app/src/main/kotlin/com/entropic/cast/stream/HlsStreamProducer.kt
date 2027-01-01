@@ -461,18 +461,21 @@ class HlsStreamProducer(
                                                     overtimeHold.add(Triple(nalData, explicitPts, isKey))
                                                 }
                                                 SegmentCutPolicy.Plan.CUT_THEN_MUX -> finalizeSegment()
-                                                SegmentCutPolicy.Plan.CUT_FLUSH_HELD_THEN_MUX -> {
-                                                    // M-3: the overtime segment finalizes WITHOUT the held
-                                                    // frames; they flush into the NEW segment ahead of this
-                                                    // anchoring IDR. Their PTS continues the old segment's
-                                                    // timeline, so the boundary stays gapless.
-                                                    finalizeSegment()
-                                                    for (held in overtimeHold) {
-                                                        if (held.third) muxer.writePatAndPmt()
-                                                        muxer.writeAccessUnit(held.first, isKeyframe = held.third, fps = fps, explicitPtsTick = held.second)
-                                                        segFrames++
+                                                SegmentCutPolicy.Plan.CUT_DROP_HELD_THEN_MUX -> {
+                                                    // R3-M2: the overtime segment finalizes WITHOUT the held
+                                                    // frames, and they are DROPPED — they reference the old
+                                                    // segment's GOP, so muxing them into the new segment (in
+                                                    // any position) yields undecodable AUs and, ahead of the
+                                                    // anchor, starts the segment with non-key AUs. This IDR
+                                                    // anchors the new segment.
+                                                    if (overtimeHold.isNotEmpty()) {
+                                                        SessionTimeline.state(
+                                                            "HLS_CUT",
+                                                            "forced cut: dropped ${overtimeHold.size} held pre-IDR AUs at segment boundary"
+                                                        )
+                                                        overtimeHold.clear()
                                                     }
-                                                    overtimeHold.clear()
+                                                    finalizeSegment()
                                                 }
                                                 SegmentCutPolicy.Plan.DROP_HELD_THEN_MUX -> {
                                                     // Segment already cut at the hold bound: these pre-IDR
@@ -601,17 +604,19 @@ class HlsStreamProducer(
                                                         heldAus.add(nalData to isKey)
                                                     }
                                                     SegmentCutPolicy.Plan.CUT_THEN_MUX -> finalizeSegment()
-                                                    SegmentCutPolicy.Plan.CUT_FLUSH_HELD_THEN_MUX -> {
-                                                        // M-3: finalize the overtime segment without the
-                                                        // held frames, then flush them into the NEW segment
-                                                        // ahead of this anchoring IDR.
-                                                        finalizeSegment()
-                                                        for (held in heldAus) {
-                                                            if (held.second) muxer.writePatAndPmt()
-                                                            muxer.writeAccessUnit(held.first, isKeyframe = held.second, fps = fps)
-                                                            segFrames++
+                                                    SegmentCutPolicy.Plan.CUT_DROP_HELD_THEN_MUX -> {
+                                                        // R3-M2: finalize the overtime segment without the
+                                                        // held frames and DROP them (old-GOP P-frames are
+                                                        // undecodable in the new segment); this IDR anchors
+                                                        // the new segment.
+                                                        if (heldAus.isNotEmpty()) {
+                                                            SessionTimeline.state(
+                                                                "HLS_CUT",
+                                                                "forced cut: dropped ${heldAus.size} held pre-IDR AUs at segment boundary"
+                                                            )
+                                                            heldAus.clear()
                                                         }
-                                                        heldAus.clear()
+                                                        finalizeSegment()
                                                     }
                                                     SegmentCutPolicy.Plan.DROP_HELD_THEN_MUX -> heldAus.clear()
                                                     SegmentCutPolicy.Plan.CUT_DROP_HELD_KEEP_HOLDING -> {

@@ -25,9 +25,8 @@ class DlnaControl(
     private val hls: HlsStreamProducer,
     private val onLog: (ProbeLogEntry) -> Unit,
     private val refreshAvTransportUrl: (String) -> String? = { null },
-    private val startRtspServer: (String, Int, com.entropic.cast.conduit.VideoPlan, ScreenCaptureHub?) -> String? = { _, _, _, _ -> null },
+    private val startRtspServer: (String, Int, com.entropic.cast.conduit.VideoPlan, ScreenCaptureHub?) -> Pair<String, Long>? = { _, _, _, _ -> null },
     private val stopRtspIfGen: (Long) -> Unit = {},
-    private val getRtspGen: () -> Long = { 0L },
     private val getRtspClientConnectCount: () -> Int = { 0 }
 ) {
     private val dlnaMonitor = DlnaMonitor(onLog)
@@ -114,18 +113,21 @@ class DlnaControl(
                     // BEFORE our :8554 listener even exists (stopServer() force-stops
                     // RTSP), while our own deferred stop still owns the HTTP lifecycle.
                     myHttpGen = acquireServerGen()
-                    rtspUrl = startRtspServer(phoneIp, ir.talk.rtspServerPort, ir.video, captureHub)
-                    if (rtspUrl.isNullOrBlank()) {
+                    val rtspStart = startRtspServer(phoneIp, ir.talk.rtspServerPort, ir.video, captureHub)
+                    if (rtspStart == null) {
                         stopServerIfGen(myHttpGen)
                         log(ProbeLevel.FAIL, "DLNA_RTSP", "Failed to start local RTSP server")
                         onDone(false, "RTSP server failed to start")
                         return@execute
                     }
-                    // H-2: the RTSP listener carries its OWN generation token (the HTTP
-                    // lease can still be at its pre-start value when the HTTP server never
-                    // started) — record it so the session's deferred stop stops exactly
-                    // this listener + hardware encoder, while stale tokens no-op.
-                    myRtspGen = getRtspGen()
+                    // H-2 + R3-M1: the RTSP listener carries its OWN generation token (the
+                    // HTTP lease can still be at its pre-start value when the HTTP server
+                    // never started). The token comes from start()'s RETURN value —
+                    // re-reading the current gen here could capture a rival session's
+                    // token after a start/stop interleave and make our deferred stop kill
+                    // the rival's listener + hardware encoder.
+                    rtspUrl = rtspStart.first
+                    myRtspGen = rtspStart.second
                     onRtspGenOwned?.invoke(myRtspGen)
                     onServerGenOwned?.invoke(myHttpGen)
                     if (!isMine()) {

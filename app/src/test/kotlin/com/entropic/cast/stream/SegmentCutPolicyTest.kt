@@ -31,10 +31,11 @@ private class SegmentSim(val policy: SegmentCutPolicy) {
                 finalized.add(current)
                 current = arrayListOf(frame)
             }
-            SegmentCutPolicy.Plan.CUT_FLUSH_HELD_THEN_MUX -> {
+            SegmentCutPolicy.Plan.CUT_DROP_HELD_THEN_MUX -> {
+                // R3-M2: held old-GOP P-frames are DROPPED at the forced cut; the
+                // anchoring IDR starts the new segment alone.
                 finalized.add(current)
-                current = ArrayList(held)
-                current.add(frame)
+                current = arrayListOf(frame)
                 held.clear()
             }
             SegmentCutPolicy.Plan.DROP_HELD_THEN_MUX -> {
@@ -86,13 +87,13 @@ fun main() {
     )
     assertC("hold released after the anchoring IDR", !bounded.isHolding)
 
-    // ---- M-3: IDR within the bound -> held frames go to the NEW segment ----
+    // ---- R3-M2: IDR within the bound -> held frames are DROPPED at the cut ----
     val flush = SegmentCutPolicy(segTargetMs, holdBoundFrames = fps * 2)
     assertC("overtime P-frame engages the hold (IDR-in-bound scenario)", flush.decide(false, segTargetMs + 1_200, 60) == SegmentCutPolicy.Plan.HOLD)
     assertC("further overtime P-frames held", flush.decide(false, segTargetMs + 1_233, 60) == SegmentCutPolicy.Plan.HOLD)
     assertC(
-        "anchoring IDR finalizes the overtime segment and flushes held frames into the NEW segment",
-        flush.decide(true, segTargetMs + 1_266, 60) == SegmentCutPolicy.Plan.CUT_FLUSH_HELD_THEN_MUX
+        "anchoring IDR finalizes the overtime segment, drops held, and muxes as the new anchor",
+        flush.decide(true, segTargetMs + 1_266, 60) == SegmentCutPolicy.Plan.CUT_DROP_HELD_THEN_MUX
     )
 
     // Full bookkeeping simulation: 33 ms frame cadence, IDR arrives ~1.27 s into the hold.
@@ -103,16 +104,16 @@ fun main() {
     }
     val overtimeSegment = sim.finalized.first()
     assertC(
-        "M-3: the overtime segment finalizes WITHOUT the held frames (never exceeds EXTINF/TARGETDURATION)",
+        "R3-M2: the overtime segment finalizes WITHOUT the held frames (never exceeds EXTINF/TARGETDURATION)",
         overtimeSegment == (0..96).toList(),
         "overtimeSegment=$overtimeSegment"
     )
     assertC(
-        "M-3: held frames (97..99) flush into the NEW segment ahead of the anchoring IDR (100)",
-        sim.current == listOf(97, 98, 99, 100),
+        "R3-M2: the new segment starts with the anchoring IDR alone — never a non-key AU",
+        sim.current == listOf(100),
         "newSegment=${sim.current}"
     )
-    assertC("M-3: no held frames remain after the flush", sim.held.isEmpty())
+    assertC("R3-M2: held old-GOP frames (97..99) are dropped, not flushed", sim.held.isEmpty())
 
     // Bound-hit bookkeeping: held frames dropped, next segment starts at a keyframe only.
     val sim2 = SegmentSim(SegmentCutPolicy(2_000L, holdBoundFrames = 2))

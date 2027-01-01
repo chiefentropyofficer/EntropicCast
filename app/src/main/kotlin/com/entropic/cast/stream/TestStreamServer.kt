@@ -81,15 +81,16 @@ class TestStreamServer(
         isServerRunning = { running.get() || rtspServer.isRunning() },
         ensureServerRunning = { desiredPort ->
             if (running.get() && localPort != desiredPort) stopServer()
-            // C-1: always (re)enter startServer — same-port reuse atomically hands the
-            // lease to this session, so the returned generation is strictly newer than
-            // any preempted session's and that session's deferred stop no-ops.
-            startServer(desiredPort)
+            // C-1 + R3-C1: always (re)enter startServer — same-port reuse atomically hands
+            // the lease to this session, and the generation is captured AT acquire time
+            // (returned by startServer). Never re-read currentGen() after a latch await:
+            // a preemption landing during the await would hand back the successor's token.
+            val startGen = startServer(desiredPort).second
             val latch = bindLatch
             if (latch != null) {
                 runCatching { latch.await(2_000, TimeUnit.MILLISECONDS) }
             }
-            serverLease.currentGen()
+            startGen
         },
         stopServerIfGen = { gen -> stopServerIfGen(gen) },
         acquireServerGen = { acquireServerGen() },
@@ -106,7 +107,6 @@ class TestStreamServer(
             rtspServer.start(ip, port, videoPlan, capHub)
         },
         stopRtspIfGen = { gen -> rtspServer.stopIfGen(gen) },
-        getRtspGen = { rtspServer.currentGen() },
         getRtspClientConnectCount = { rtspServer.clientConnectCount() }
     )
 
@@ -116,10 +116,11 @@ class TestStreamServer(
         hls.drawLiveTestPattern(canvas, width, height, seq, paint)
     }
 
-    fun startServer(port: Int = 8088): String {
+    fun startServer(port: Int = 8088): Pair<String, Long> {
         val myGen: Long
         val myEpoch: Long
-        val myLatch: CountDownLatch
+        val myLatch: CountDownLatch?
+        val reuse: Boolean
         synchronized(lifecycleLock) {
             if (running.get() && localPort == port) {
                 // C-1: a caller REUSING the already-running same-port server must still
@@ -128,17 +129,38 @@ class TestStreamServer(
                 // deferred stopServerIfGen(oldGen) no-ops instead of killing this
                 // still-running server out from under the live cast. The accept loop and
                 // bind latch are untouched (a reuser may await an in-flight bind).
-                serverLease.acquire()
-                return getLocalIpAddress()
+                //
+                // R3-C1: the acquired generation is RETURNED to the caller — callers must
+                // never re-read currentGen() after this returns, because a multi-second
+                // prepare (HLS live-start warm-up, bind-latch await) can span a further
+                // preemption, and a late read captures the SUCCESSOR's token.
+                //
+                // R3-M4: taking over the lease also stops the previous holder's HLS
+                // producer — otherwise the preempted session's segmenter (and its
+                // hardware encoder) keeps running for the entire new cast on the
+                // inherited lease. reset() runs below, outside the lock.
+                myGen = serverLease.acquire()
+                myEpoch = -1L
+                myLatch = null
+                reuse = true
+            } else {
+                running.set(true)
+                myGen = serverLease.acquire()
+                myEpoch = serverEpoch.incrementAndGet()
+                myLatch = CountDownLatch(1)
+                bindLatch = myLatch
+                localPort = port
+                reuse = false
             }
-            running.set(true)
-            myGen = serverLease.acquire()
-            myEpoch = serverEpoch.incrementAndGet()
-            myLatch = CountDownLatch(1)
-            bindLatch = myLatch
-            localPort = port
         }
         hls.reset()
+        if (reuse) {
+            return getLocalIpAddress() to myGen
+        }
+        // Fresh path only — the reuse path publishes no latch. The fallback dummy is
+        // unreachable (the fresh branch always assigns a real latch) but keeps the
+        // captured val non-null for the executor lambda below.
+        val latch = myLatch ?: CountDownLatch(0)
         runCatching {
             executor.execute {
                 var ss: ServerSocket? = null
@@ -155,7 +177,7 @@ class TestStreamServer(
                         }
                         serverSocket = bound
                     }
-                    myLatch.countDown()
+                    latch.countDown()
                     log(ProbeLevel.OK, "HTTP_SRV", "Stream server listening on port $localPort")
                     while (running.get() && serverEpoch.get() == myEpoch) {
                         val client = runCatching { bound.accept() }.getOrNull() ?: break
@@ -172,7 +194,7 @@ class TestStreamServer(
                         log(ProbeLevel.FAIL, "HTTP_SRV", "Server error: ${t.message}")
                     }
                 } finally {
-                    myLatch.countDown()
+                    latch.countDown()
                     runCatching { ss?.close() }
                     synchronized(lifecycleLock) {
                         if (serverEpoch.get() == myEpoch) {
@@ -183,7 +205,7 @@ class TestStreamServer(
                 }
             }
         }.onFailure { t ->
-            myLatch.countDown()
+            latch.countDown()
             synchronized(lifecycleLock) {
                 if (serverEpoch.get() == myEpoch) {
                     running.set(false)
@@ -192,7 +214,7 @@ class TestStreamServer(
             }
             log(ProbeLevel.FAIL, "HTTP_SRV", "Failed to start server: ${t.message}")
         }
-        return getLocalIpAddress()
+        return getLocalIpAddress() to myGen
     }
 
     fun currentServerGen(): Long = serverLease.currentGen()
@@ -204,9 +226,6 @@ class TestStreamServer(
      * deferred stop still owns the HTTP server lifecycle they inherited).
      */
     fun acquireServerGen(): Long = synchronized(lifecycleLock) { serverLease.acquire() }
-
-    /** The RTSP listener's own generation token — independent of the HTTP server lease (H-2). */
-    fun currentRtspGen(): Long = rtspServer.currentGen()
 
     /** Stops the RTSP listener + hardware encoder iff [gen] is still its current generation (H-2). */
     fun stopRtspIfGen(gen: Long) {
@@ -232,28 +251,36 @@ class TestStreamServer(
     }
 
     private fun stopServerUnderLifecycleLock(decideUnderLock: () -> Boolean) {
-        val ss: ServerSocket?
         val wasRunning: Boolean
         synchronized(lifecycleLock) {
             if (!decideUnderLock()) return
             wasRunning = running.getAndSet(false)
-            ss = serverSocket
+            val ss = serverSocket
             serverSocket = null
             serverEpoch.incrementAndGet()
             bindLatch?.countDown()
-        }
-        hls.stop()
-        rtspServer.stop()
-        dlna.stopMonitoring()
-        activePipelineIr = null
-        activeCaptureHub = null
-        runCatching { ss?.close() }
-        val clients = activeClientSockets.toList()
-        activeClientSockets.clear()
-        for (c in clients) runCatching { c.close() }
-        tsHandoffLock.withLock {
-            activeTsSocket = null
-            tsHandoffCond.signalAll()
+            // R3-M3: the whole teardown runs INSIDE the lifecycle lock. Previously the
+            // heavy parts ran after releasing it, so a concurrent fresh startServer could
+            // install a new producer/socket and then be killed by this stop's hls.stop()
+            // landing last (dead playlist 503s forever), or hit a BindException against
+            // the not-yet-closed old ServerSocket. Everything below is fast local work
+            // (flag flips, socket closes) except dlna.stopMonitoring()'s bounded
+            // UNSUBSCRIBE — a rare, once-per-stop cost that startServer may briefly wait
+            // for. Lock order is one-way (lifecycleLock -> tsHandoffLock); no path takes
+            // them in the opposite order.
+            hls.stop()
+            rtspServer.stop()
+            dlna.stopMonitoring()
+            activePipelineIr = null
+            activeCaptureHub = null
+            runCatching { ss?.close() }
+            val clients = activeClientSockets.toList()
+            activeClientSockets.clear()
+            for (c in clients) runCatching { c.close() }
+            tsHandoffLock.withLock {
+                activeTsSocket = null
+                tsHandoffCond.signalAll()
+            }
         }
         if (wasRunning) {
             log(ProbeLevel.INFO, "HTTP_SRV", "Stream server stopped")
@@ -275,17 +302,19 @@ class TestStreamServer(
         if (phoneIp.isBlank()) return null
         val desiredPort = ir.send.httpPort
         if (running.get() && localPort != desiredPort) stopServer()
-        // C-1: always (re)enter startServer — same-port reuse atomically hands the lease
-        // to this session, so the returned gen is strictly newer than any preempted
-        // session's and its deferred stopServerIfGen no-ops.
-        startServer(desiredPort)
+        // C-1 + R3-C1: always (re)enter startServer — same-port reuse atomically hands the
+        // lease to this session; the gen is captured AT acquire time (returned by
+        // startServer) and is what this session's deferred stopServerIfGen will use, so a
+        // preemption during the latch await below can no longer make us capture the
+        // successor's token.
+        val startGen = startServer(desiredPort).second
         bindLatch?.let { runCatching { it.await(2_000, TimeUnit.MILLISECONDS) } }
         if (!running.get()) return null
         activePipelineIr = ir
         activeCaptureHub = captureHub
         val path = ir.pack.streamPath.takeIf { it == "/direct" || it == "/cast" || it == "/live.mjpeg" } ?: "/direct"
         val url = "http://$phoneIp:$localPort$path"
-        return url to serverLease.currentGen()
+        return url to startGen
     }
 
     /** Starts the local HTTP server + HLS segmenter for Cast v2 (CC1AD845) / Roku ECP and returns `(streamUrl, serverGen)`. */
@@ -294,10 +323,12 @@ class TestStreamServer(
         if (phoneIp.isBlank()) return null
         val desiredPort = ir.send.httpPort
         if (running.get() && localPort != desiredPort) stopServer()
-        // C-1: always (re)enter startServer — same-port reuse atomically hands the lease
-        // to this session, so the returned gen is strictly newer than any preempted
-        // session's and its deferred stopServerIfGen no-ops.
-        startServer(desiredPort)
+        // C-1 + R3-C1: always (re)enter startServer — same-port reuse atomically hands the
+        // lease to this session; the gen is captured AT acquire time (returned by
+        // startServer), BEFORE the multi-second HLS live-start warm-up below. A
+        // preemption landing during that warm-up leaves our token stale, so our cleanup
+        // no-ops instead of capturing the successor's token and killing its server.
+        val startGen = startServer(desiredPort).second
         bindLatch?.let { runCatching { it.await(2_000, TimeUnit.MILLISECONDS) } }
         if (!running.get()) return null
         activePipelineIr = ir
@@ -314,7 +345,7 @@ class TestStreamServer(
             if (!running.get()) return null
         }
         val path = ir.pack.streamPath.ifBlank { "/live.m3u8" }
-        return "http://$phoneIp:$localPort$path" to serverLease.currentGen()
+        return "http://$phoneIp:$localPort$path" to startGen
     }
 
     fun pushPipelineCast(
@@ -400,6 +431,13 @@ class TestStreamServer(
                         if (rangeValue.contains(',')) {
                             // Low-9: multi-range requests are not supported — ignore the
                             // Range entirely and answer 200 full (RFC 7233-lenient).
+                            // R3-Low2: "ignore" must also CLEAR any state an earlier
+                            // single-Range header already set, so `Range: bytes=5-99`
+                            // followed by a multi-Range header cannot be served as a
+                            // stale resume from byte 5.
+                            rangeStart = -1L
+                            rangeEnd = -1L
+                            suffixRangeLen = -1L
                         } else {
                             val m = RANGE_START_RX.find(rangeValue)
                             val suffix = RANGE_SUFFIX_RX.find(rangeValue)

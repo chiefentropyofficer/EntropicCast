@@ -108,15 +108,29 @@ class RtspH264LiveServer(
     fun clientConnectCount(): Int = clientConnectCounter.get()
     fun clientPlayCount(): Int = clientPlayCounter.get()
 
-    /** Starts the RTSP listener and hardware H.264 encoder, returning the live `rtsp://` URL or null on bind failure. */
+    /**
+     * Starts the RTSP listener and hardware H.264 encoder, returning the live `rtsp://`
+     * URL together with the generation token this start acquired (R3-M1), or null on
+     * bind failure. The token is acquired under [lifecycleLock] and RETURNED — callers
+     * must consume it from the return value, never re-read [currentGen] afterwards
+     * (a rival start landing in that gap would hand back its token instead).
+     */
     fun start(
         serverIp: String,
         preferredPort: Int = 8554,
         videoPlan: VideoPlan? = null,
         captureHub: ScreenCaptureHub? = null
-    ): String? {
-        stop()
-        val myGen = gen.incrementAndGet()
+    ): Pair<String, Long>? {
+        // R3-M1: stop + token acquisition are ONE lifecycleLock section. Previously the
+        // increment ran outside the lock, so a stale stopIfGen could pass its check,
+        // have this increment land between the check and its own transition, and leave
+        // running=true on a closed listener (zombie isRunning/isMine). With both under
+        // the lock, no interleave can split a stale stopIfGen around this increment.
+        val myGen: Long
+        synchronized(lifecycleLock) {
+            stopInternal { true }
+            myGen = gen.incrementAndGet()
+        }
         val ss = runCatching {
             ServerSocket().apply {
                 reuseAddress = true
@@ -132,6 +146,13 @@ class RtspH264LiveServer(
         } ?: return null
 
         synchronized(lifecycleLock) {
+            // An unconditional stop() (or any stopIfGen told a token ≥ ours) raced this
+            // start while the socket was binding: our token is no longer current, so
+            // abandon the fresh socket instead of publishing onto a stopped server.
+            if (gen.get() != myGen) {
+                runCatching { ss.close() }
+                return null
+            }
             serverSocket = ss
             boundPort = ss.localPort
             advertisedIp = serverIp
@@ -169,7 +190,7 @@ class RtspH264LiveServer(
             }
         }, "rtsp-accept").apply { isDaemon = true; start() }
 
-        return url
+        return url to myGen
     }
 
     fun stop() = stopInternal { true }

@@ -323,11 +323,12 @@ object QrMatrixEncoder {
         // Rule 4 (Low-18/ISO 18004): dark-ratio deviation from 50%.
         val darkCount = m.count { it }
         val total = size * size
-        // k = ceil(|dark*20 - total*10| / total) - 1, penalty k*10 — evaluated in exact
-        // integer math ((diff - 1) / total == ceil(diff / total) - 1 for diff > 0, and the
-        // coerceAtLeast covers the perfect-50% case where the raw expression is -1).
+        // R3-Low1: ISO specifies k = floor(|dark*20 - total*10| / total), penalty k*10.
+        // (dark*20 - total*10) is |darkRatio% - 50%| scaled by total/10, so integer
+        // division here is exactly the spec's floor. The previous ceil-1 form diverged
+        // at exact 5 %-quantum boundaries (e.g. diff == 2*total -> floor 2, ceil-1 1).
         val darkRatioDiff = kotlin.math.abs(darkCount * 20L - total * 10L)
-        val k = ((darkRatioDiff - 1L) / total).coerceAtLeast(0L)
+        val k = darkRatioDiff / total
         penalty += (k * 10L).toInt()
         return penalty
     }
