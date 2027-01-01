@@ -31,6 +31,7 @@ import com.entropic.cast.bridge.ActiveCastArbiter
 import com.entropic.cast.conduit.CaptureSource
 import com.entropic.cast.conduit.CastConduitCoordinator
 import com.entropic.cast.conduit.ConduitUiSnapshot
+import com.entropic.cast.conduit.ConduitRollbackResult
 import com.entropic.cast.conduit.FeedbackOutcome
 import com.entropic.cast.conduit.PreparedLaunch
 import com.entropic.cast.conduit.VisualFeedback
@@ -1516,15 +1517,22 @@ class MainActivity : Activity() {
 
         override fun onWorkbenchRollback() {
             Thread({
-                val snap = conduit.rollbackPrevious()
+                val result = conduit.rollbackPrevious()
                 postUi {
-                    if (snap != null) {
-                        lastConduitUi = snap
-                        refreshWorkbench()
-                        refreshHomeStage()
-                        Toast.makeText(this@MainActivity, "Restored .prev adapter", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(this@MainActivity, "No .prev rollback saved", Toast.LENGTH_SHORT).show()
+                    when (result) {
+                        is ConduitRollbackResult.Restored -> {
+                            lastConduitUi = result.snapshot
+                            refreshWorkbench()
+                            refreshHomeStage()
+                            Toast.makeText(this@MainActivity, "Restored .prev adapter", Toast.LENGTH_SHORT).show()
+                        }
+                        is ConduitRollbackResult.Refused -> {
+                            // R4-9: the old toast said "No .prev rollback saved" for every
+                            // refusal — false for the second-tap refusal (the file exists
+                            // and holds the adapter the user just rejected) and for a
+                            // failed write. The store now says which one it was.
+                            Toast.makeText(this@MainActivity, "Rollback refused: ${result.reason}", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
             }, "workbench-rollback").apply { isDaemon = true; start() }

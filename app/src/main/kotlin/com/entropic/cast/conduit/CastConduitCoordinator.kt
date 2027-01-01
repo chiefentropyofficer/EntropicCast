@@ -91,6 +91,16 @@ sealed class FeedbackOutcome {
     data object NoActive : FeedbackOutcome()
 }
 
+/**
+ * R4-9: honest workbench rollback outcome — the refusal reason distinguishes "no .prev
+ * saved", "already rolled back once", "failed validation", and "primary write failed",
+ * which the old null return collapsed into one misleading toast.
+ */
+sealed class ConduitRollbackResult {
+    data class Restored(val snapshot: ConduitUiSnapshot) : ConduitRollbackResult()
+    data class Refused(val reason: String) : ConduitRollbackResult()
+}
+
 data class ConduitUiSnapshot(
     val fingerprint: String = "",
     val label: String = "",
@@ -1034,7 +1044,7 @@ class CastConduitCoordinator(
                     lastDiagnosis = "Repaired (pass ${healResult.healPass})"
                 )
             }
-            val healReMerged = commitHealResult(myGen, healBaseRev, vec, healResult, chamberDelta, gloveboxDelta, resetCountAtHealStart) {
+            val healCommit = commitHealResult(myGen, healBaseRev, vec, healResult, chamberDelta, gloveboxDelta, resetCountAtHealStart) {
                 sessionHealPass = healResult.healPass
                 lastCandidates = healResult.healedCandidates
                 selectedIndex = 0
@@ -1042,19 +1052,50 @@ class CastConduitCoordinator(
                 lastHealBanner = healResult.summary
                 lastBlockerReason = ""
             }
-            if (healReMerged) {
+            if (healCommit == HealCommitStatus.RE_MERGED) {
                 SessionTimeline.state("SELF_HEAL", "Heal re-merged onto a newer committed state (lost-update guard)")
             }
-            for (m in healResult.mutations) {
-                SessionTimeline.state("SELF_HEAL", "PATCH: $m")
-                log(ProbeLevel.OK, "SELF_HEAL", "PATCH: $m")
+            if (healCommit != HealCommitStatus.RESET_DROPPED) {
+                // RESET_DROPPED never applied these mutations — logging PATCH lines for
+                // quarantine adds that were discarded with the pre-reset state would
+                // claim file effects that do not exist (R4-5).
+                for (m in healResult.mutations) {
+                    SessionTimeline.state("SELF_HEAL", "PATCH: $m")
+                    log(ProbeLevel.OK, "SELF_HEAL", "PATCH: $m")
+                }
             }
-            log(ProbeLevel.OK, "SELF_HEAL", healResult.summary)
-            return FeedbackOutcome.SelfHealed(
+            if (healCommit == HealCommitStatus.ADOPTED || healCommit == HealCommitStatus.RE_MERGED) {
+                log(ProbeLevel.OK, "SELF_HEAL", healResult.summary)
+                return FeedbackOutcome.SelfHealed(
+                    snapshot = snapshot(),
+                    healResult = healResult,
+                    nextIndex = 0,
+                    nextEntry = healedDeck.first(),
+                    diagnosis = analysis.summary
+                )
+            }
+            // R4-5: the healed deck was NOT adopted — the chamber was reset mid-heal
+            // (deltas dropped) or the target switched mid-heal (deltas persisted to the
+            // old target's files only). The old code logged "re-merged onto a newer
+            // committed state" (false — nothing was merged) and still returned
+            // SelfHealed, so MainActivity toasted "Self-healed! Trying repaired
+            // adapter #1…" and dispatched Deck(0) — which reads activeDeck[0], the
+            // post-reset fresh candidate or the switched-to target's entry, never the
+            // promised repaired adapter. Emit an honest Blocked instead; the
+            // `is FeedbackOutcome.Blocked` branch already renders it with its fix path.
+            val supersededReason = when (healCommit) {
+                HealCommitStatus.TARGET_SWITCHED ->
+                    "You switched displays while the repair ran — the repair was saved to the previous display's profile, and this display was left untouched. Re-run Solve here to repair it."
+                HealCommitStatus.RESET_DROPPED ->
+                    "The conduit was reset while the repair ran — the repair was discarded together with the pre-reset state. Re-run Solve to repair on the clean state."
+                // ADOPTED / RE_MERGED returned SelfHealed above — K2's flow typing
+                // keeps this when exhaustive without an else.
+            }
+            SessionTimeline.state("SELF_HEAL", "HEAL_SUPERSEDED status=${healCommit.name} reason=$supersededReason")
+            log(ProbeLevel.WARN, "SELF_HEAL", supersededReason)
+            return FeedbackOutcome.Blocked.Generic(
                 snapshot = snapshot(),
-                healResult = healResult,
-                nextIndex = 0,
-                nextEntry = healedDeck.first(),
+                reason = supersededReason,
                 diagnosis = analysis.summary
             )
         } else {
@@ -1076,12 +1117,29 @@ class CastConduitCoordinator(
     }
 
     /**
+     * R4-5: how a heal commit landed. The old Boolean collapsed three very different
+     * endings onto two values and let the reset-guard's DROP masquerade as a re-merge —
+     * the caller then logged "re-merged onto a newer committed state" and emitted
+     * SelfHealed with a deck that was never adopted.
+     */
+    private enum class HealCommitStatus {
+        /** Committed cleanly; [applyDeck] ran. */
+        ADOPTED,
+        /** Committed after re-merging onto a newer committed revision; [applyDeck] ran. */
+        RE_MERGED,
+        /** Target switched mid-heal: deltas persisted to the OLD fingerprint's files only; deck NOT adopted. */
+        TARGET_SWITCHED,
+        /** R3-M8 reset-guard: pre-reset deltas dropped wholesale; deck NOT adopted. */
+        RESET_DROPPED
+    }
+
+    /**
      * H-1 heal commit: merges the heal's pre-computed deltas onto the LATEST committed
      * chamber + glovebox (re-apply, never wholesale replacement), bumps the revision,
      * commits memory FIRST, then persists merge-aware — all under [lock]. [applyDeck] runs
-     * inside the commit to land the deck/session fields. Returns true when the commit
-     * re-merged onto a newer state; false when the target switched mid-heal (the deltas were
-     * still merged into the old fingerprint's files before returning).
+     * inside the commit ONLY on the adopted paths ([HealCommitStatus.ADOPTED] /
+     * [HealCommitStatus.RE_MERGED]); TARGET_SWITCHED and RESET_DROPPED never touch the
+     * session deck (R4-5: the caller must not emit SelfHealed for those).
      */
     private fun commitHealResult(
         myGen: Long,
@@ -1092,7 +1150,7 @@ class CastConduitCoordinator(
         gloveboxDelta: ConduitRevisionGate.GloveboxDelta,
         resetCountAtStart: Long,
         applyDeck: () -> Unit
-    ): Boolean {
+    ): HealCommitStatus {
         val chamberMutator = { st: CastEliminationChamberState -> ConduitRevisionGate.applyChamberDelta(st, chamberDelta) }
         val boxMutator = { st: SinkGlovebox -> ConduitRevisionGate.applyGloveboxDelta(st, gloveboxDelta) }
         synchronized(lock) {
@@ -1107,14 +1165,18 @@ class CastConduitCoordinator(
                     "Chamber was reset while the heal ran — dropping its pre-reset deltas (re-solve picks up the clean state)"
                 )
                 log(ProbeLevel.WARN, "SELF_HEAL", "Heal discarded: chamber reset landed mid-heal")
-                return true
+                return HealCommitStatus.RESET_DROPPED
             }
             if (targetGen != myGen) {
                 // Target switched mid-heal: the heal's effects still belong to the OLD
                 // fingerprint's files — merge them there without touching the new target.
+                SessionTimeline.state(
+                    "SELF_HEAL",
+                    "Target switched while the heal ran — heal deltas persisted to the previous target's files; current target untouched"
+                )
                 CastEliminationChamber.applyAndSave(context, vec.fingerprint, chamberMutator)
                 SinkGloveboxStore.applyAndSave(context, vec.fingerprint, boxMutator)
-                return false
+                return HealCommitStatus.TARGET_SWITCHED
             }
             val commit = ConduitRevisionGate.commit(
                 latestRev = conduitRev,
@@ -1130,7 +1192,7 @@ class CastConduitCoordinator(
             // memory-before-disk; merge-aware persist under the lock (B-14 commit order).
             CastEliminationChamber.applyAndSave(context, vec.fingerprint, chamberMutator)
             SinkGloveboxStore.applyAndSave(context, vec.fingerprint, boxMutator)
-            return commit.baseWasStale
+            return if (commit.baseWasStale) HealCommitStatus.RE_MERGED else HealCommitStatus.ADOPTED
         }
     }
 
@@ -1480,22 +1542,30 @@ class CastConduitCoordinator(
         SessionTimeline.state("CONDUIT_TRANSIENT", "fp=$fp reason=$reason detail=$detail")
     }
 
-    fun rollbackPrevious(): ConduitUiSnapshot? {
+    /**
+     * R4-9: honest rollback outcome. The old null return collapsed every refusal into
+     * one UI toast ("No .prev rollback saved") that was false for the second-tap
+     * refusal — the .prev file exists and holds the adapter the user just rejected —
+     * and for a failed primary write. [ConduitRollbackResult.Refused.reason] is
+     * user-facing plain English.
+     */
+    fun rollbackPrevious(): ConduitRollbackResult {
         val (myGen, fp) = synchronized(lock) {
-            val vec = lastVector ?: return null
+            val vec = lastVector ?: return ConduitRollbackResult.Refused("no active display — solve a connection first")
             targetGen to vec.fingerprint
         }
-        val restored = CastAdapterStore.rollbackToPrevious(context, fp) ?: return null
+        val attempt = CastAdapterStore.rollbackToPreviousDetailed(context, fp)
+        val restored = attempt.restored ?: return ConduitRollbackResult.Refused(attempt.refusalReason)
         val msg = "fp=$fp restoredFromPrev=true key=${restored.adapterKey}"
         SessionTimeline.state("CONDUIT_ROLLBACK", msg)
         log(ProbeLevel.OK, "CONDUIT_ROLLBACK", msg)
         synchronized(lock) {
-            if (targetGen != myGen) return uiSnapshotLocked()
+            if (targetGen != myGen) return ConduitRollbackResult.Restored(uiSnapshotLocked())
             conduitRev++
             lastSealed = restored
             lastHasPrev = CastAdapterStore.hasPrevious(context, fp)
         }
-        return solveTopCandidates(3)
+        return ConduitRollbackResult.Restored(solveTopCandidates(3))
     }
 
     fun resetChamber(): ConduitUiSnapshot? {
