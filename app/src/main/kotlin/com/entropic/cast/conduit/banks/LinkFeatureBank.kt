@@ -28,7 +28,11 @@ object LinkFeatureBank : FeatureConstructorBank {
                 shortLabelTag = "SoftAP",
                 description = "Direct point-to-point dongle/display AP bound to wlan0 without internet validation.",
                 orderHint = 100,
-                requires = { v, _ -> v.wifiConnected && !v.hasInternet && v.targetHost.isNotBlank() },
+                // R6-H2: keyed on the internet CLAIM, not validation — an infrastructure
+                // WLAN during an ISP outage / captive portal / validation lag still claims
+                // INTERNET and must keep its LAN recipes; only a true SoftAP dongle (no
+                // claim at all) solves to the SoftAP envelope.
+                requires = { v, _ -> v.wifiConnected && !v.internetClaimedOrValidated && v.targetHost.isNotBlank() },
                 provides = setOf(CastCapToken.LINK_READY, CastCapToken.LINK_SOFTAP_UNVALIDATED),
                 params = mapOf("linkType" to "softap"),
                 probeKernel = CastProbeKernelId.W0_LINK_REACH
@@ -41,7 +45,7 @@ object LinkFeatureBank : FeatureConstructorBank {
                 shortLabelTag = "5GHz WLAN",
                 description = "High-throughput 5 GHz LAN link (12 Mbps encoder ceiling).",
                 orderHint = 90,
-                requires = { v, _ -> v.wifiConnected && v.hasInternet && v.frequencyMhz >= 4900 && v.targetHost.isNotBlank() },
+                requires = { v, _ -> v.wifiConnected && v.internetClaimedOrValidated && v.frequencyMhz >= 4900 && v.targetHost.isNotBlank() },
                 provides = setOf(CastCapToken.LINK_READY, CastCapToken.LINK_LAN_5G),
                 params = mapOf("linkType" to "lan_5g"),
                 probeKernel = CastProbeKernelId.W0_LINK_REACH
@@ -54,7 +58,7 @@ object LinkFeatureBank : FeatureConstructorBank {
                 shortLabelTag = "2.4GHz WLAN",
                 description = "2.4 GHz LAN link with RSSI-adaptive bitrate ceiling.",
                 orderHint = 80,
-                requires = { v, _ -> v.wifiConnected && v.hasInternet && v.frequencyMhz in 1..4899 && v.targetHost.isNotBlank() },
+                requires = { v, _ -> v.wifiConnected && v.internetClaimedOrValidated && v.frequencyMhz in 1..4899 && v.targetHost.isNotBlank() },
                 provides = setOf(CastCapToken.LINK_READY, CastCapToken.LINK_LAN_24G),
                 params = mapOf("linkType" to "lan_24g"),
                 probeKernel = CastProbeKernelId.W0_LINK_REACH

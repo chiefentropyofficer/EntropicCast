@@ -35,6 +35,13 @@ import kotlin.concurrent.withLock
  */
 class TestStreamServer(
     private val context: Context,
+    /**
+     * R6 (audit H-3 discipline): the active Wi-Fi network every diagnostic lane that
+     * lives inside this server (DLNA GENA/SOAP monitor, audit SOAP polls) must pin its
+     * sockets and HTTP fetches to — mirrors the provider already plumbed into the
+     * scanner/probe/Roku lanes. Default `{ null }` = default-route fallback.
+     */
+    private val wifiNetworkProvider: () -> android.net.Network? = { null },
     private val onLog: (ProbeLogEntry) -> Unit
 ) {
     private val executor = ThreadPoolExecutor(
@@ -79,6 +86,7 @@ class TestStreamServer(
     private val dlna = DlnaControl(
         executor = executor,
         isServerRunning = { running.get() || rtspServer.isRunning() },
+        wifiNetwork = { activeWifiNetwork() },
         ensureServerRunning = { desiredPort ->
             if (running.get() && localPort != desiredPort) stopServer()
             // C-1 + R3-C1: always (re)enter startServer — same-port reuse atomically hands
@@ -111,6 +119,9 @@ class TestStreamServer(
     )
 
     fun isRunning(): Boolean = running.get() || rtspServer.isRunning()
+
+    /** R6: the Wi-Fi network for diagnostic lanes that must not route through a VPN (H-3). */
+    fun activeWifiNetwork(): android.net.Network? = runCatching { wifiNetworkProvider() }.getOrNull()
 
     fun drawTestPattern(canvas: Canvas, width: Int, height: Int, seq: Long, paint: Paint) {
         hls.drawLiveTestPattern(canvas, width, height, seq, paint)
@@ -428,6 +439,7 @@ class TestStreamServer(
                 var wsKey = ""
                 var wsVersion = ""
                 var isWsUpgrade = false
+                var isConnectionUpgrade = false
                 val headers = StringBuilder()
                 while (true) {
                     val x = readAsciiLine(input) ?: break
@@ -475,6 +487,11 @@ class TestStreamServer(
                         wsVersion = x.substringAfter(':').trim()
                     } else if (x.startsWith("Upgrade:", ignoreCase = true) && x.contains("websocket", ignoreCase = true)) {
                         isWsUpgrade = true
+                    } else if (x.startsWith("Connection:", ignoreCase = true) && x.contains("upgrade", ignoreCase = true)) {
+                        // R6: RFC 6455 §4.2.1 requires BOTH `Upgrade: websocket` AND a
+                        // `Connection` header carrying the `Upgrade` token — the old gate
+                        // checked only the Upgrade header.
+                        isConnectionUpgrade = true
                     }
                     log(ProbeLevel.INFO, "HTTP_HDR", x)
                 }
@@ -535,7 +552,7 @@ class TestStreamServer(
                         }
                     }
                     path == "/ws/direct" -> {
-                        if (!isWsUpgrade || wsKey.isBlank()) {
+                        if (!isWsUpgrade || !isConnectionUpgrade || wsKey.isBlank()) {
                             out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                             out.flush()
                             return
@@ -579,7 +596,7 @@ class TestStreamServer(
                     }
                     path == "/cast" -> serveBrowserMsePage(out, isHead)
                     path == "/ws/cast" -> {
-                        if (!isWsUpgrade || wsKey.isBlank()) {
+                        if (!isWsUpgrade || !isConnectionUpgrade || wsKey.isBlank()) {
                             out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                             out.flush()
                             return

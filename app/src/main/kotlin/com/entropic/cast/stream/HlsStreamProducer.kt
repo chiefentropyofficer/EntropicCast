@@ -45,14 +45,39 @@ class HlsStreamProducer(
     private val sessionGen = AtomicLong(0)
     private val hlsActive = AtomicBoolean(false)
     @Volatile private var activeDoneLatch: CountDownLatch? = null
+
+    /**
+     * R6 (M-H): absolute, NEVER-regressing media sequence number (RFC 8216 §4.3.3.2 —
+     * EXT-X-MEDIA-SEQUENCE must not decrease within a session). The old code zeroed it on
+     * every reset/supersede, so a client already live at sequence N saw the number go
+     * backward and its segment_(N+1).ts requests 404'd. A timeline break (parameter
+     * supersede / server takeover reset) is now signaled with EXT-X-DISCONTINUITY instead.
+     */
     @Volatile private var hlsSeq = 0
+
+    /** First segment number of the CURRENT timeline; > 1 means a break happened before it. */
+    @Volatile private var timelineFirstSeq = 1
+
     @Volatile private var activeSegmentSec = 2
     @Volatile private var activeStartSegments = 2
     @Volatile private var activeWindowSize = 3
     @Volatile private var activeVideoPlan: VideoPlan? = null
     @Volatile private var activeCaptureHub: ScreenCaptureHub? = null
-    private val hlsSegments = ConcurrentHashMap<Int, ByteArray>()
+
+    /** R6 (L-12): a segment's bytes plus its REAL produced duration (wall span of the cut). */
+    private data class Seg(val bytes: ByteArray, val durationSec: Double)
+
+    private val hlsSegments = ConcurrentHashMap<Int, Seg>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    /** Segments produced by the CURRENT timeline (0 right after a reset/supersede). */
+    private fun producedThisTimeline(): Int = hlsSeq - timelineFirstSeq + 1
+
+    private fun clearTimelineForRestart() {
+        // Keep hlsSeq monotonic (see field KDoc); the new timeline starts at hlsSeq + 1.
+        timelineFirstSeq = hlsSeq + 1
+        hlsSegments.clear()
+    }
 
     fun reset() {
         synchronized(startLock) {
@@ -61,8 +86,7 @@ class HlsStreamProducer(
             // generation-guarded encoder finally never clears it on a gen change, which wedged
             // ensureStarted() into a permanent no-op.
             hlsActive.set(false)
-            hlsSeq = 0
-            hlsSegments.clear()
+            clearTimelineForRestart()
         }
     }
 
@@ -99,8 +123,9 @@ class HlsStreamProducer(
             activeSegmentSec = segmentDurationSec.coerceIn(1, 4)
             activeStartSegments = startSegments.coerceIn(1, 6)
             activeWindowSize = windowSize.coerceIn(3, 8)
-            hlsSeq = 0
-            hlsSegments.clear()
+            // R6 (M-H): supersedes the previous timeline without regressing the media
+            // sequence — the break is signaled with EXT-X-DISCONTINUITY in the playlist.
+            clearTimelineForRestart()
             val myGen = sessionGen.incrementAndGet()
             val prevLatch = activeDoneLatch
             val myLatch = CountDownLatch(1)
@@ -113,7 +138,9 @@ class HlsStreamProducer(
     fun waitForLiveStartWindow() {
         var waited = 0
         val target = activeStartSegments.coerceIn(1, 6)
-        while (isServerRunning() && hlsActive.get() && hlsSeq < target && waited++ < WAIT_STEPS_BUDGET) {
+        // R6: gate on the CURRENT timeline's produced count — the absolute hlsSeq no
+        // longer resets, so the old comparison would pass instantly after a restart.
+        while (isServerRunning() && hlsActive.get() && producedThisTimeline() < target && waited++ < WAIT_STEPS_BUDGET) {
             runCatching { Thread.sleep(100) }
         }
     }
@@ -121,7 +148,8 @@ class HlsStreamProducer(
     fun servePlaylist(out: OutputStream, connId: Int = 0, isHeadOnly: Boolean = false) {
         val cur = hlsSeq
         val minStart = activeStartSegments.coerceIn(1, 6)
-        if (cur < minStart) {
+        val produced = producedThisTimeline()
+        if (produced < minStart) {
             val header = "HTTP/1.1 503 Service Unavailable\r\n" +
                 "Content-Type: application/vnd.apple.mpegurl\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
@@ -129,23 +157,34 @@ class HlsStreamProducer(
                 "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
                 "Retry-After: 1\r\n" +
                 "Connection: close\r\n\r\n"
-            SessionTimeline.tx("HTTP_RESP", "playlist withheld cur=$cur min=$minStart headers=[$header]", connId)
+            SessionTimeline.tx("HTTP_RESP", "playlist withheld produced=$produced min=$minStart headers=[$header]", connId)
             out.write(header.toByteArray(Charsets.US_ASCII))
             out.flush()
-            log(ProbeLevel.INFO, "HLS", "Live-start: $cur/$minStart segment(s) ready - playlist withheld, receiver retries")
+            log(ProbeLevel.INFO, "HLS", "Live-start: $produced/$minStart segment(s) ready - playlist withheld, receiver retries")
             return
         }
         val windowSize = activeWindowSize.coerceIn(3, 8)
-        val startSeq = (cur - windowSize + 1).coerceAtLeast(1)
+        // R6 (M-H): never advertise a segment from before the timeline break — the map
+        // was cleared, so those numbers 404. The window floors at the timeline's first
+        // segment and the break is signaled with a leading EXT-X-DISCONTINUITY while the
+        // window still touches it.
+        val startSeq = maxOf(cur - windowSize + 1, timelineFirstSeq)
         val segSec = activeSegmentSec.coerceIn(1, 4)
         val targetDur = segSec + 1
+        val timelineBreakInWindow = timelineFirstSeq > 1 && startSeq <= timelineFirstSeq && cur >= timelineFirstSeq
         val playlist = buildString {
             appendLine("#EXTM3U")
             appendLine("#EXT-X-VERSION:3")
             appendLine("#EXT-X-TARGETDURATION:$targetDur")
             appendLine("#EXT-X-MEDIA-SEQUENCE:$startSeq")
+            if (timelineBreakInWindow) appendLine("#EXT-X-DISCONTINUITY")
             for (s in startSeq..cur) {
-                appendLine("#EXTINF:${segSec}.0,")
+                // R6 (L-12): the REAL produced duration (a forced-cut segment can exceed
+                // the nominal segSec by the overtime grace + one frame — the old fixed
+                // `${segSec}.0` misstated it; TARGETDURATION=segSec+1 still bounds the
+                // rounded worst case, verified for 1/2/4s targets).
+                val dur = hlsSegments[s]?.durationSec ?: segSec.toDouble()
+                appendLine("#EXTINF:${"%.3f".format(Locale.US, dur)},")
                 appendLine("segment_$s.ts")
             }
         }
@@ -177,12 +216,12 @@ class HlsStreamProducer(
             return
         }
         var waited = 0
-        var bytes = hlsSegments[num]
-        while (bytes == null && num >= hlsSeq - 30 && isServerRunning() && waited++ < 30) {
+        var seg = hlsSegments[num]
+        while (seg == null && num >= hlsSeq - 30 && isServerRunning() && waited++ < 30) {
             runCatching { Thread.sleep(100) }
-            bytes = hlsSegments[num]
+            seg = hlsSegments[num]
         }
-        if (bytes == null) {
+        if (seg == null) {
             val header = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
             SessionTimeline.tx("HTTP_RESP", "seg=$num headers=[$header]", connId)
             out.write(header.toByteArray(Charsets.US_ASCII))
@@ -190,6 +229,7 @@ class HlsStreamProducer(
             log(ProbeLevel.WARN, "HLS", "segment_$num.ts requested but unavailable - 404")
             return
         }
+        val bytes = seg.bytes
         val header = "HTTP/1.1 200 OK\r\n" +
             "Content-Type: video/mp2t\r\n" +
             "Access-Control-Allow-Origin: *\r\n" +
@@ -201,7 +241,7 @@ class HlsStreamProducer(
         out.write(header.toByteArray(Charsets.US_ASCII))
         if (!isHeadOnly && bytes.isNotEmpty()) out.write(bytes)
         out.flush()
-        log(ProbeLevel.OK, "HLS", "Served segment_$num.ts (${bytes.size}B)")
+        log(ProbeLevel.OK, "HLS", "Served segment_$num.ts (${bytes.size}B, ${"%.2f".format(Locale.US, seg.durationSec)}s)")
     }
 
     fun drawLiveTestPattern(canvas: Canvas, w: Int, h: Int, seq: Long, paint: Paint) {
@@ -388,13 +428,19 @@ class HlsStreamProducer(
                             globalAudioPtsF = muxer.currentAudioPtsF
                             globalCcVideo = muxer.currentCcVideo
                             globalCcAudio = muxer.currentCcAudio
+                            // R6 (L-12): the segment's REAL produced duration (wall span of
+                            // the cut, clamped to the forced-cut worst case the SegmentCutPolicy
+                            // KDoc documents) — served as the honest EXTINF value.
+                            val segDurSec = ((SystemClock.elapsedRealtime() - segStartMs).coerceIn(
+                                100L, segTargetMs + 1_250L
+                            )) / 1000.0
                             val segBytes = segStream.toByteArray()
                             synchronized(startLock) {
                                 if (sessionGen.get() == myGen) {
                                     val curSeq = ++hlsSeq
-                                    hlsSegments[curSeq] = segBytes
+                                    hlsSegments[curSeq] = Seg(segBytes, segDurSec)
                                     if (hlsSegments.size > 30) hlsSegments.remove(curSeq - 30)
-                                    log(ProbeLevel.OK, "HLS", "Generated screen segment_$curSeq.ts (${segBytes.size}B, frames=$segFrames)")
+                                    log(ProbeLevel.OK, "HLS", "Generated screen segment_$curSeq.ts (${segBytes.size}B, frames=$segFrames, ${"%.2f".format(Locale.US, segDurSec)}s)")
                                 }
                             }
                             segStream = ByteArrayOutputStream()
@@ -558,13 +604,17 @@ class HlsStreamProducer(
                             globalAudioPtsF = muxer.currentAudioPtsF
                             globalCcVideo = muxer.currentCcVideo
                             globalCcAudio = muxer.currentCcAudio
+                            // R6 (L-12): same honest-duration treatment as the capture path.
+                            val segDurSec = ((SystemClock.elapsedRealtime() - segStartMs).coerceIn(
+                                100L, segTargetMs + 1_250L
+                            )) / 1000.0
                             val segBytes = segStream.toByteArray()
                             synchronized(startLock) {
                                 if (sessionGen.get() == myGen) {
                                     val curSeq = ++hlsSeq
-                                    hlsSegments[curSeq] = segBytes
+                                    hlsSegments[curSeq] = Seg(segBytes, segDurSec)
                                     if (hlsSegments.size > 30) hlsSegments.remove(curSeq - 30)
-                                    log(ProbeLevel.OK, "HLS", "Generated segment_$curSeq.ts (${segBytes.size}B, PTS: $globalVideoPts)")
+                                    log(ProbeLevel.OK, "HLS", "Generated segment_$curSeq.ts (${segBytes.size}B, PTS: $globalVideoPts, ${"%.2f".format(Locale.US, segDurSec)}s)")
                                 }
                             }
                             segStream = ByteArrayOutputStream()
@@ -717,7 +767,10 @@ class HlsStreamProducer(
     /** M-9(a): ported from TsStreamRunner — true when the AU already carries an in-band SPS NAL. */
     private fun hasSpsNal(data: ByteArray): Boolean {
         var i = 0
-        while (i < data.size - 4) {
+        // R6: bound is size-3, not size-4 — a 3-byte start code (00 00 01) at position
+        // size-4 has its NAL header as the buffer's FINAL byte; the old bound never
+        // examined it (4-byte start codes stay covered by the hdrIdx bounds check).
+        while (i < data.size - 3) {
             if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
                 val hdrIdx = when {
                     data[i + 2] == 1.toByte() -> i + 3

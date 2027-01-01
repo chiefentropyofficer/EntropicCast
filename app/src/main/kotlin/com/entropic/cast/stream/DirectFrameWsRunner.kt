@@ -84,7 +84,9 @@ object DirectFrameWsRunner {
         val writeLock = ReentrantLock()
         val wakeLock = ReentrantLock()
         val wakeCond = wakeLock.newCondition()
-        var imageAvailable = false
+        // R6 (L-9): atomic — written under wakeLock but read unsynchronized at the settle
+        // gate / wait condition; a plain captured var had no visibility guarantee (JMM).
+        val imageAvailable = java.util.concurrent.atomic.AtomicBoolean(false)
 
         val pacing = DirectFrameProtocol.PacingController(initialQuality = 88)
         val clientSupportsWebp = AtomicBoolean(false)
@@ -276,7 +278,7 @@ object DirectFrameWsRunner {
             val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
             r.setOnImageAvailableListener({
                 wakeLock.withLock {
-                    imageAvailable = true
+                    imageAvailable.set(true)
                     wakeCond.signalAll()
                 }
             }, handler)
@@ -418,7 +420,7 @@ object DirectFrameWsRunner {
                 // The dead reader can leave `imageAvailable` stuck true; with useRealScreen
                 // now false the frame path never clears it again, yet crisp-settle requires
                 // !imageAvailable — clear it under the same lock as the reader callback.
-                wakeLock.withLock { imageAvailable = false }
+                wakeLock.withLock { imageAvailable.set(false) }
                 capW = 1280
                 capH = 720
                 allocatePixelBuffers(capW, capH)
@@ -471,7 +473,7 @@ object DirectFrameWsRunner {
                 // Dual-phase crisp settle: 140 ms after motion pauses, push a sharp q=94 full frame
                 val dueForCrispSettle = hasSentFirstFull &&
                     settleNeeded &&
-                    !imageAvailable &&
+                    !imageAvailable.get() &&
                     (nowMs - lastMotionMs >= DirectFrameProtocol.PacingController.SETTLE_IDLE_MS) &&
                     pacing.canSendNow(nowMs)
 
@@ -506,7 +508,7 @@ object DirectFrameWsRunner {
 
                 // Wait cleanly until we have Paint-ACK budget and a fresh frame (or settle timer due)
                 val waitBudgetMs = if (useRealScreen) 25L else minFrameIntervalMs
-                if (!pacing.canSendNow(nowMs) || (nowMs - lastSendMs < minFrameIntervalMs) || (useRealScreen && !imageAvailable && hasSentFirstFull)) {
+                if (!pacing.canSendNow(nowMs) || (nowMs - lastSendMs < minFrameIntervalMs) || (useRealScreen && !imageAvailable.get() && hasSentFirstFull)) {
                     wakeLock.withLock {
                         if (!stopped.get() && !revoked.get()) {
                             runCatching { wakeCond.await(waitBudgetMs, TimeUnit.MILLISECONDS) }
@@ -524,7 +526,7 @@ object DirectFrameWsRunner {
                 }
 
                 val bmp: Bitmap? = if (useRealScreen) {
-                    wakeLock.withLock { imageAvailable = false }
+                    wakeLock.withLock { imageAvailable.set(false) }
                     val img = runCatching { imageReader?.acquireLatestImage() }.getOrNull()
                     if (img == null) {
                         continue
@@ -720,7 +722,9 @@ object DirectFrameWsRunner {
         var attachedToHub = false
         val wakeLock = ReentrantLock()
         val wakeCond = wakeLock.newCondition()
-        var imageAvailable = false
+        // R6 (L-9): atomic — written under wakeLock but read unsynchronized at the settle
+        // gate / wait condition; a plain captured var had no visibility guarantee (JMM).
+        val imageAvailable = java.util.concurrent.atomic.AtomicBoolean(false)
         val revoked = AtomicBoolean(false)
         var capW = 960
         var capH = 544
@@ -738,7 +742,7 @@ object DirectFrameWsRunner {
                 readerThread = ht
                 val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
                 r.setOnImageAvailableListener({
-                    wakeLock.withLock { imageAvailable = true; wakeCond.signalAll() }
+                    wakeLock.withLock { imageAvailable.set(true); wakeCond.signalAll() }
                 }, Handler(ht.looper))
                 val ok = captureHub.attachOutputSurface(r.surface, w, h, 20, steadyPacing = false, connId = connId, preferDirectSurface = true) {
                     revoked.set(true)
@@ -765,13 +769,13 @@ object DirectFrameWsRunner {
 
             while (isServerRunning() && !sock.isClosed && !revoked.get()) {
                 val bmp = if (useRealScreen) {
-                    if (!imageAvailable) {
+                    if (!imageAvailable.get()) {
                         // L-26: throttle whenever no frame is pending (including before the first
                         // frame) — otherwise the loop tight-spins on acquireLatestImage.
                         wakeLock.withLock { runCatching { wakeCond.await(50L, TimeUnit.MILLISECONDS) } }
-                        if (!imageAvailable) continue
+                        if (!imageAvailable.get()) continue
                     }
-                    wakeLock.withLock { imageAvailable = false }
+                    wakeLock.withLock { imageAvailable.set(false) }
                     val img = runCatching { imageReader?.acquireLatestImage() }.getOrNull() ?: continue
                     try {
                         val plane = img.planes.firstOrNull()

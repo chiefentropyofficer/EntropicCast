@@ -153,8 +153,13 @@ object WifiP2pMiracastScanner {
     private fun isLikelyDisplaySink(device: WifiP2pDevice): Boolean {
         if (isWfdSink(device)) return true
         val type = device.primaryDeviceType.orEmpty()
-        // WPS Category 7 = Displays (TV, Projector, Monitor)
-        if (type.startsWith("7-")) return true
+        // WPS category 7 = Displays (TV, projector, monitor). R6: real Miracast sink TVs
+        // overwhelmingly advertise the Wi-Fi Alliance vendor-specific form "8-0050F204-5"
+        // (category 8 + WFA OUI + WFD subcategory — e.g. Roku 4, Realtek dongles, field
+        // wpa_supplicant logs); the old "7-" only check missed them, so the OS-Miracast
+        // guidance recipe never appeared for exactly the Miracast-capable TVs this
+        // scanner exists to find.
+        if (type.startsWith("7-") || type.startsWith("8-0050F204-")) return true
         val name = device.deviceName.orEmpty().lowercase()
         return "tv" in name || "display" in name || "cast" in name || "mirror" in name || "kindlink" in name || "screen" in name
     }

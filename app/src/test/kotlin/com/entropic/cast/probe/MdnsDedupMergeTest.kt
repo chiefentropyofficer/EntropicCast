@@ -74,13 +74,14 @@ fun main() {
         "$txtMerged"
     )
 
-    // A later record with a DIFFERENT port but no new data keeps the stored record — the
-    // original merge conditions (bigger TXT set, or a port-0 upgrade) are preserved exactly;
-    // the dedup-key fix alone removes the duplicate row.
+    // R6: a later record with a DIFFERENT port but no new TXT data REFRESHES the stored
+    // port — a dynamic-port receiver that restarted on a new port (unchanged TXT key
+    // count) must not leave the chooser and stored display row pointing at the dead
+    // port until the deep probe corrects it.
     val portClashNoData = NetworkDiscovery.mergeMdnsRecord(txtMerged, txtMore.copy(port = 49999))
     assertMdns(
-        "A later record with a different port but no new TXT data does NOT overwrite the stored port",
-        portClashNoData == null,
+        "A later record with a different port but no new TXT data refreshes the stored port",
+        portClashNoData != null && portClashNoData.port == 49999,
         "$portClashNoData"
     )
 

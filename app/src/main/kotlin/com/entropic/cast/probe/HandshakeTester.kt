@@ -31,6 +31,14 @@ import java.util.Locale
  */
 object HandshakeTester {
 
+    /**
+     * R6 (audit H-3 discipline): the Wi-Fi network pinned for this run's HTTP fetches and
+     * raw probes — the handshake diagnostic runs while the user investigates a casting
+     * problem (often with a VPN active); unpinned fetches tunnel and time out, writing a
+     * misleading report. Single dialog-scoped run at a time.
+     */
+    @Volatile private var wifiNet: android.net.Network? = null
+
     fun run(
         context: Context,
         targetHost: String,
@@ -40,6 +48,9 @@ object HandshakeTester {
         onComplete: (savedName: String, fullReport: String) -> Unit
     ) {
         val host = targetHost.trim()
+        wifiNet = runCatching {
+            com.entropic.cast.net.WifiTargetManager(context.applicationContext).findActiveWifiNetwork()
+        }.getOrNull()
         val buf = StringBuilder()
         val tsFile = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val tsHuman = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
@@ -165,7 +176,7 @@ object HandshakeTester {
     private fun httpGetText(urlStr: String, emit: (String) -> Unit, label: String): String? {
         var conn: HttpURLConnection? = null
         return try {
-            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNet, URL(urlStr)) as HttpURLConnection).apply {
                 connectTimeout = 2000
                 readTimeout = 2500
                 requestMethod = "GET"
@@ -194,7 +205,7 @@ object HandshakeTester {
     ) {
         var conn: HttpURLConnection? = null
         try {
-            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNet, URL(urlStr)) as HttpURLConnection).apply {
                 connectTimeout = 2000
                 readTimeout = 3000
                 doOutput = true
@@ -239,6 +250,7 @@ object HandshakeTester {
         val t0 = System.nanoTime()
         try {
             Socket().use { sock ->
+                ProbeNet.bindTo(wifiNet, sock) // R6: keep the probe off the VPN tunnel
                 sock.connect(InetSocketAddress(host, port), 1500)
                 sock.soTimeout = 2200
                 OutputStreamWriter(sock.getOutputStream(), Charsets.US_ASCII).apply {
@@ -276,6 +288,7 @@ object HandshakeTester {
     private fun passivePeek(host: String, port: Int, emit: (String) -> Unit) {
         try {
             Socket().use { sock ->
+                ProbeNet.bindTo(wifiNet, sock) // R6: keep the probe off the VPN tunnel
                 sock.connect(InetSocketAddress(host, port), 1500)
                 sock.soTimeout = 1000
                 val b = ByteArray(256)

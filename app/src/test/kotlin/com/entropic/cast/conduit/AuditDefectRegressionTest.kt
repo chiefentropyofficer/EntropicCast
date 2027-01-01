@@ -136,6 +136,8 @@ private fun runDefect2AirPlayDynamicEtConsistencyTest() {
     val dataSrv = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
     val rtspSrv = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
     val observedEt = AtomicLong(-1L)
+    val observedEkeySize = AtomicInteger(-1)
+    val observedEivSize = AtomicInteger(-1)
     val sawTeardown = AtomicInteger(0)
 
     val dataAcceptor = Thread {
@@ -246,7 +248,13 @@ private fun runDefect2AirPlayDynamicEtConsistencyTest() {
                             )
                             writeResp(cseq, s2, "application/x-apple-binary-plist")
                         } else {
+                            // R6 (H-4/H-5): SETUP #1 must carry et=32 plus the 72-byte
+                            // FLY-prefixed ekey and 16-byte eiv — without them UxPlay-lineage
+                            // receivers never create the mirroring stream — and the payload
+                            // cipher is mandatory (receivers decrypt VCL unconditionally).
                             observedEt.set(dict?.getLong("et") ?: -2L)
+                            observedEkeySize.set(dict?.getBytes("ekey")?.size ?: -1)
+                            observedEivSize.set(dict?.getBytes("eiv")?.size ?: -1)
                             writeResp(cseq)
                         }
                     }
@@ -274,9 +282,10 @@ private fun runDefect2AirPlayDynamicEtConsistencyTest() {
         encryptVideo = true
     )
     assertReg(
-        "D2: Legacy Curve25519 pairing with encryptVideo=true negotiates et=0 AND leaves payloadCipher==null",
-        res.success && res.pairingMode == "curve25519_ed25519" && observedEt.get() == 0L && res.payloadCipher == null,
-        "ok=${res.success} mode=${res.pairingMode} et=${observedEt.get()} cipher=${res.payloadCipher != null}"
+        "D2 (R6 H-4/H-5): legacy Curve25519 pairing with encryptVideo=true sends et=32 + 72B ekey + 16B eiv and installs the mandatory open-crypto payload cipher",
+        res.success && res.pairingMode == "curve25519_ed25519" && observedEt.get() == 32L &&
+            observedEkeySize.get() == 72 && observedEivSize.get() == 16 && res.payloadCipher != null,
+        "ok=${res.success} mode=${res.pairingMode} et=${observedEt.get()} ekey=${observedEkeySize.get()}B eiv=${observedEivSize.get()}B cipher=${res.payloadCipher != null}"
     )
     val kaOk = client.sendKeepAlive()
     client.disconnect()

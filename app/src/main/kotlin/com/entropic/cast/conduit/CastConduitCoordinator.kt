@@ -277,6 +277,7 @@ class CastConduitCoordinator(
             stackArchetype = snap.stackArchetype,
             wifiConnected = link.connected,
             hasInternet = link.hasInternet,
+            internetClaimed = link.internetClaimed,
             phoneIp = link.phoneIp,
             gatewayIp = link.gatewayIp,
             frequencyMhz = link.frequencyMhz,
@@ -874,7 +875,7 @@ class CastConduitCoordinator(
                 "Attempt timeline wrapped: ${slice.lostEvents} opening event(s) after seq=${launch.startSeq} were evicted from the ring before feedback — the causal audit runs on the retained tail only"
             )
         }
-        val analysis = LogCausalAnalyzer.analyze(slice.events, launch.ir, feedback, vec)
+        val analysis = LogCausalAnalyzer.analyze(slice.events, launch.ir, feedback, vec, headEvidenceWrapped = slice.wrapped)
         val record = AttemptRecord(
             adapter = launch.adapter,
             ir = launch.ir,

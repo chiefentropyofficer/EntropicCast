@@ -408,26 +408,36 @@ class ScreenCaptureHub(private val context: Context) {
             currentUsedDirectFallback = false
             currentRevokeListener = null
         }
+        if (vd != null || mp != null || pacer != null) {
+            // Release VirtualDisplay BEFORE tearing down EglSurfacePacer's input SurfaceTexture!
+            runCatching { vd?.release() }
+            if (mp != null && cb != null) {
+                runCatching { mp.unregisterCallback(cb) }
+            }
+            if (stopProjection) {
+                runCatching { mp?.stop() }
+            }
+            runCatching { pacer?.release() }
+            runCatching { parkSurf?.release() }
+            runCatching { tex?.release() }
+        }
         if (wasRegistered) {
             // H-5: unregister from the process-wide owner set BEFORE touching the service.
             // ScreenCaptureService.stop() below then runs only when this was the last live
             // capture session — a dying session must not kill the FGS a sibling projection
             // (e.g. the one that just replaced us on Android 14+) still requires.
-            CaptureOwnership.PROCESS.release(sessionId)
+            //
+            // R6 (L-15): the (release -> stop) pair is atomic under the ownership
+            // transition lock — a new session's startAndAwait fast path must never
+            // observe the foreground state in the gap between the two and proceed on a
+            // service this release is about to stop.
+            synchronized(CaptureOwnership.PROCESS.transitionLock) {
+                CaptureOwnership.PROCESS.release(sessionId)
+                ScreenCaptureService.stop(context)
+            }
+        } else {
+            ScreenCaptureService.stop(context)
         }
-        if (vd == null && mp == null && pacer == null) return
-        // Release VirtualDisplay BEFORE tearing down EglSurfacePacer's input SurfaceTexture!
-        runCatching { vd?.release() }
-        if (mp != null && cb != null) {
-            runCatching { mp.unregisterCallback(cb) }
-        }
-        if (stopProjection) {
-            runCatching { mp?.stop() }
-        }
-        runCatching { pacer?.release() }
-        runCatching { parkSurf?.release() }
-        runCatching { tex?.release() }
-        ScreenCaptureService.stop(context)
         SessionTimeline.state("CAPTURE_HUB_STOP", "Shared MediaProjection released", connId)
     }
 
@@ -443,9 +453,14 @@ class ScreenCaptureHub(private val context: Context) {
             ownershipRegistered = false
             held
         }
-        if (wasRegistered) {
-            CaptureOwnership.PROCESS.release(sessionId)
+        // R6 (L-15): same atomic (release -> stop) pairing as releaseInternal — under
+        // the ownership transition lock so a concurrent startAndAwait fast path cannot
+        // trust foreground state this failure path is about to invalidate.
+        synchronized(CaptureOwnership.PROCESS.transitionLock) {
+            if (wasRegistered) {
+                CaptureOwnership.PROCESS.release(sessionId)
+            }
+            ScreenCaptureService.stop(context)
         }
-        ScreenCaptureService.stop(context)
     }
 }

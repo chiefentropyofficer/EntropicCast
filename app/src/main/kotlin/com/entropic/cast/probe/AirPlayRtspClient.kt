@@ -146,10 +146,12 @@ class AirPlayRtspClient(
     fun sendKeepAlive(): Boolean = synchronized(ioLock) {
         val snapshot: Pair<RtspWire, String> = synchronized(stateLock) {
             if (!connected.get()) null
-            else activeWire?.let {
-                ioInFlight.set(true)
-                it to currentSessionId
-            }
+            else activeWire?.takeIf {
+                // R6 (L-3): CAS-claim the wire — a plain set() let a concurrent
+                // disconnect() observe ioInFlight==false (it reads OUTSIDE this lock) and
+                // splice a TEARDOWN writer into the same socket mid-exchange.
+                ioInFlight.compareAndSet(false, true)
+            }?.let { it to currentSessionId }
         } ?: return@synchronized false
         val (wire, sessionId) = snapshot
         try {
@@ -197,7 +199,10 @@ class AirPlayRtspClient(
         }
         if (!wasConnected && sock == null) return
 
-        if (wire != null && sock != null && !sock.isClosed && !ioInFlight.get()) {
+        // R6 (L-3): CAS-claim the wire before spawning the TEARDOWN writer — the old
+        // unlocked read could observe ioInFlight==false a instant before a keepalive's
+        // set(), giving two unsynchronized writers on one socket (garbled request lines).
+        if (wire != null && sock != null && !sock.isClosed && ioInFlight.compareAndSet(false, true)) {
             Thread({
                 var replyLine: String? = null
                 try {
@@ -211,6 +216,7 @@ class AirPlayRtspClient(
                     }
                 } finally {
                     runCatching { sock.close() }
+                    ioInFlight.set(false)
                 }
                 log(
                     ProbeLevel.INFO, "RTSP_ABORT",

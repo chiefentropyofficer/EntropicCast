@@ -601,6 +601,12 @@ class RtspH264LiveServer(
                             cli.isTcpInterleaved = false
                             cli.clientRtpPort = tr.clientRtpPort
                             cli.clientRtcpPort = tr.clientRtcpPort
+                            // R6: a re-SETUP (resume after pause, redirect) replaces the
+                            // previous UDP pair — close the OLD sockets first or they leak
+                            // for the session's lifetime (closeQuietly only ever sees the
+                            // latest pair).
+                            runCatching { cli.udpRtpSocket?.close() }
+                            runCatching { cli.udpRtcpSocket?.close() }
                             val rtpSock = DatagramSocket()
                             val rtcpSock = DatagramSocket()
                             cli.udpRtpSocket = rtpSock
@@ -627,24 +633,37 @@ class RtspH264LiveServer(
                         // L-18: RTP-Info (RFC 2326 §12.33) must carry the timestamp/seq of the
                         // first packet actually dispatched after this PLAY (the post-IDR-wait AU),
                         // not the random base — wait briefly for the requested IDR to go out.
-                        val playDeadlineMs = SystemClock.elapsedRealtime() + 2_000L
+                        // R6: the wait is bounded to 600ms (was 2s) and RTP-Info is OPTIONAL
+                        // per RFC 2326 — while blocked here, this connection's keepalives,
+                        // TEARDOWN, and interleaved RTCP ($ frames) were all unprocessed, and
+                        // a strict player with a short PLAY timeout could abort. The IDR
+                        // typically lands within one frame period (<=33ms @30fps) plus
+                        // dispatch; if it has not arrived in 600ms the reply omits RTP-Info
+                        // (players sync from the RTP timestamps themselves).
+                        val playDeadlineMs = SystemClock.elapsedRealtime() + 600L
                         while (cli.firstRtpTsSent < 0L && SystemClock.elapsedRealtime() < playDeadlineMs &&
                             running.get() && gen.get() == myGen && !sock.isClosed
                         ) {
                             runCatching { Thread.sleep(20L) }
                         }
-                        val startSeq = if (cli.firstSeqSent >= 0) cli.firstSeqSent else cli.seq
-                        val startTs = if (cli.firstRtpTsSent >= 0L) cli.firstRtpTsSent else cli.baseRtpTs
                         val trackUrl = "rtsp://$advertisedIp:$boundPort/live/trackID=0"
-                        val reply = "RTSP/1.0 200 OK\r\n" +
-                            "CSeq: $cseq\r\n" +
-                            "Session: ${cli.sessionId}\r\n" +
-                            "Range: npt=0.000-\r\n" +
-                            "RTP-Info: url=$trackUrl;seq=$startSeq;rtptime=$startTs\r\n\r\n"
+                        val reply = if (cli.firstRtpTsSent >= 0L) {
+                            "RTSP/1.0 200 OK\r\n" +
+                                "CSeq: $cseq\r\n" +
+                                "Session: ${cli.sessionId}\r\n" +
+                                "Range: npt=0.000-\r\n" +
+                                "RTP-Info: url=$trackUrl;seq=${cli.firstSeqSent};rtptime=${cli.firstRtpTsSent}\r\n\r\n"
+                        } else {
+                            SessionTimeline.state("RTSP_PLAY", "first IDR not dispatched within 600ms — replying without RTP-Info (optional per RFC 2326 §12.33)", connId)
+                            "RTSP/1.0 200 OK\r\n" +
+                                "CSeq: $cseq\r\n" +
+                                "Session: ${cli.sessionId}\r\n" +
+                                "Range: npt=0.000-\r\n\r\n"
+                        }
                         sendRtspReply(cli, reply)
                         SessionTimeline.state(
                             "RTSP_PLAY",
-                            "Streaming ${if (cli.isTcpInterleaved) "TCP" else "UDP"} RTP/H.264 to $remoteIp (seq=$startSeq rtptime=$startTs)",
+                            "Streaming ${if (cli.isTcpInterleaved) "TCP" else "UDP"} RTP/H.264 to $remoteIp (seq=${cli.firstSeqSent} rtptime=${cli.firstRtpTsSent})",
                             connId
                         )
                         log(

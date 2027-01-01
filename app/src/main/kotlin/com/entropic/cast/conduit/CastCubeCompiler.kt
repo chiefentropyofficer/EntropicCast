@@ -162,7 +162,7 @@ object CastCubeCompiler {
                 val map = LinkedHashMap<CastSlot, CastRecipe>()
                 val params = LinkedHashMap<String, String>()
                 var orderSum = 0
-                var latency = LatencyClass.VIEWING_FLOOR
+                var latency: LatencyClass? = null
                 var automation = AutomationTier.ZERO_TOUCH
                 var hwDecoded = false
                 for (r in list) {
@@ -176,13 +176,21 @@ object CastCubeCompiler {
                         hwDecoded = r.isHardwareDecoded
                     }
                     r.latencyClass?.let { lc ->
-                        if (lc == LatencyClass.BLOCKED || (latency != LatencyClass.BLOCKED && lc.rank < latency.rank)) {
+                        // R6: a serial 8-slot pipeline runs at its SLOWEST stage — take the
+                        // worst (max-rank) latency, exactly like the automation aggregation
+                        // takes the worst tier. The old min-rank aggregation let a single
+                        // realtime recipe label an HLS-paced chain "Realtime HW" (no current
+                        // bank pairing mixes classes, but one new recipe away from a lie).
+                        if (latency == null || lc == LatencyClass.BLOCKED ||
+                            (latency != LatencyClass.BLOCKED && lc.rank > latency!!.rank)
+                        ) {
                             latency = lc
                         }
                     }
                 }
-                val deliveryTier = classifyDeliveryTier(latency, automation, hwDecoded)
-                val scorecard = computeScorecard(list, latency, sightGatePassed = false)
+                val latencyFinal = latency ?: LatencyClass.VIEWING_FLOOR
+                val deliveryTier = classifyDeliveryTier(latencyFinal, automation, hwDecoded)
+                val scorecard = computeScorecard(list, latencyFinal, sightGatePassed = false)
                 val candidate = CompiledCastAdapter(
                     adapterKey = adapterKey,
                     fingerprint = vec.fingerprint,
@@ -192,7 +200,7 @@ object CastCubeCompiler {
                     deliveryTier = deliveryTier,
                     automationTier = automation,
                     isHardwareDecoded = hwDecoded,
-                    latencyClass = latency,
+                    latencyClass = latencyFinal,
                     scorecard = scorecard
                 )
                 if (!hasPin && req.excludedIrHashes.isNotEmpty()) {
@@ -258,7 +266,19 @@ object CastCubeCompiler {
                 chosen[depth] = cand
                 dfs(depth + 1, activeCaps + cand.provides)
                 chosen[depth] = null
-                if (visited >= MAX_VISITED_NODES) return
+                if (visited >= MAX_VISITED_NODES) {
+                    // R6: this post-recursion abort was SILENT — when the cap's 4096th
+                    // visited node is a leaf (the common case in wide trees), every
+                    // ancestor returns here without dfs ever being *called* at
+                    // visited == MAX, so the entry check above never fired and the
+                    // truncation never surfaced. Record it on EVERY abort path so the
+                    // "capped at 4096 nodes and reports truncation" contract holds.
+                    if (!nodeCapRecorded) {
+                        nodeCapRecorded = true
+                        rejected += "truncated_by_node_cap:$MAX_VISITED_NODES"
+                    }
+                    return
+                }
             }
         }
 

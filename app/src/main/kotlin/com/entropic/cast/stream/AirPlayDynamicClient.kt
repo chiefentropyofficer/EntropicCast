@@ -23,14 +23,24 @@ import javax.crypto.Cipher
  * static classic port 7100:
  *  - Stage 1: RTSP GET /info (bplist00)
  *  - Stage 2: Open pairing using our own ephemeral keys:
- *      (a) AirPlay 2 HAP Transient Pair-Setup (SRP-6a 3072-bit PIN "3939" + ChaCha20-Poly1305)
+ *      (a) AirPlay 2 HAP Transient Pair-Setup (SRP-6a 3072-bit PIN "3939")
  *      (b) Legacy Ed25519 / Curve25519 Pair-Setup (32B) + Pair-Verify (68B -> 96B -> 68B)
- *  - Stage 3: RTSP SETUP #1 (session metadata + NTP timing port)
+ *  - Stage 3: RTSP SETUP #1 (session metadata + ekey/eiv + NTP timing port)
  *  - Stage 4: RTSP SETUP #2 (type=110 mirroring stream -> receiver-assigned dynamic dataPort)
- *  - Stage 5: Raw TCP connection to host:dataPort + optional AES-128-CTR payload cipher
+ *  - Stage 5: Raw TCP connection to host:dataPort + the open-crypto AES-128-CTR payload cipher
  *
- * Lawful open-crypto boundary: if a receiver rejects open pairing / et=0 with 403/470
- * demanding Apple FairPlay SAP DRM (/fp-setup), records [drmWall]=true and stops cleanly.
+ * R6 open-crypto note (verified against UxPlay's receiver sources and working reference
+ * senders): this lane's receivers gate the mirroring stream on SETUP #1 carrying
+ * `ekey`/`eiv`, then derive the VIDEO stream key as
+ *   SHA512("AirPlayStreamKey"+id ‖ sessionKey)[:16] where sessionKey comes from the
+ * receiver's FairPlay ekey transport — and when NO /fp-setup handshake ran (our stance:
+ * FairPlay is refused, never circumvented), their fairplay_decrypt fails early and the
+ * sessionKey degrades to openly-derivable material (16 zero bytes; hashed with the
+ * pair-verify X25519 secret when pair-verify ran). They decrypt VCL mirror payloads
+ * UNCONDITIONALLY, so the cipher is mandatory on this lane.
+ *
+ * Lawful open-crypto boundary: if a receiver rejects open pairing with 403/470 demanding
+ * Apple FairPlay SAP DRM (/fp-setup), records [drmWall]=true and stops cleanly.
  */
 class AirPlayDynamicClient(
     private val onLog: (ProbeLogEntry) -> Unit
@@ -101,7 +111,13 @@ class AirPlayDynamicClient(
         cseq.set(1)
         rtspSession = ""
 
-        ioInFlight.set(true) // M-6: disconnect() must not splice TEARDOWN into this negotiation
+        // R6 (L-3): CAS-claim the wire. A plain set() could stomp a prior disconnect's
+        // still-draining TEARDOWN writer (its finally then cleared OUR claim mid-flight,
+        // reopening the splice window the flag exists to close) — wait it out instead.
+        var claimTries = 0
+        while (!ioInFlight.compareAndSet(false, true) && claimTries++ < 150) {
+            runCatching { Thread.sleep(10L) }
+        }
         var sock: Socket? = null
         try {
             log(ProbeLevel.STEP, "AIRPLAY_DYN", "Connecting dynamic AirPlay RTSP $targetHost:$rtspPort (hap=$preferHapTransient encVid=$encryptVideo)...")
@@ -169,8 +185,14 @@ class AirPlayDynamicClient(
                 if (hapRes.ok) {
                     sharedSecret = hapRes.sharedSecret
                     pairingMode = "hap_transient_3939"
-                    hapRes.hapChannel?.let { wire.upgradeToHap(it) }
-                    log(ProbeLevel.OK, "AIRPLAY_DYN", "HAP transient pairing (PIN 3939) succeeded — encrypted RTSP active")
+                    // R6 (M-I): do NOT upgrade the RTSP wire to the HAP ChaCha20-Poly1305
+                    // framing after transient pair-setup — reference receivers of this
+                    // lane (UxPlay/RPiPlay) answer transient pair-setup and then keep the
+                    // RTSP channel PLAINTEXT (no Control-* session-encryption code exists
+                    // on their side), so the old upgrade made them parse our encrypted
+                    // SETUP block as binary garbage and 501/disconnect the very lane the
+                    // successful M4 had just opened.
+                    log(ProbeLevel.OK, "AIRPLAY_DYN", "HAP transient pairing (PIN 3939) succeeded — RTSP stays plaintext (UxPlay/RPiPlay transient semantics)")
                 } else {
                     log(ProbeLevel.INFO, "AIRPLAY_DYN", "HAP transient pairing declined (${hapRes.detail}); reconnecting for legacy Curve25519 pair-setup")
                     wire = openFreshControl().second
@@ -198,8 +220,9 @@ class AirPlayDynamicClient(
                     if (hapRes.ok) {
                         sharedSecret = hapRes.sharedSecret
                         pairingMode = "hap_transient_3939"
-                        hapRes.hapChannel?.let { wire.upgradeToHap(it) }
-                        log(ProbeLevel.OK, "AIRPLAY_DYN", "HAP transient pairing (PIN 3939) succeeded")
+                        // R6 (M-I): same transient-pairing rule as the HAP-first path —
+                        // plaintext RTSP afterwards (see the comment there).
+                        log(ProbeLevel.OK, "AIRPLAY_DYN", "HAP transient pairing (PIN 3939) succeeded — RTSP stays plaintext (UxPlay/RPiPlay transient semantics)")
                     } else if (hapRes.drmWall) {
                         return@synchronized failDynamic(sock, "Receiver requires Apple FairPlay DRM (${hapRes.detail})", drmWall = true)
                     } else if (hapRes.detail.contains("EOF")) {
@@ -213,13 +236,47 @@ class AirPlayDynamicClient(
             }
 
             // --- Stage 3: SETUP #1 (Session + Timing/Event setup, bplist) ---
-            // Only activate AES-128-CTR stream encryption when BOTH requested AND negotiated via HAP transient pairing (et=32).
-            // Never encrypt TCP video payload when SETUP #1 tells the receiver et=0 (plaintext).
-            val useStreamAesCipher = encryptVideo && sharedSecret != null && pairingMode == "hap_transient_3939"
-            if (encryptVideo && !useStreamAesCipher) {
+            //
+            // R6 (H-4): real dynamic-AirPlay receivers (UxPlay/RPiPlay lineage — this
+            // lane's named targets) gate the ENTIRE mirroring stream on SETUP #1 carrying
+            // `ekey` (72B) + `eiv` (16B): without them the receiver never creates the
+            // mirror listener, and SETUP #2 either fails or returns no usable dataPort.
+            // The ekey uses the standard FLY-prefixed 72-byte transport shape.
+            //
+            // R6 (H-5): the receiver derives the VIDEO stream cipher as
+            //     sessionKey = fairplay_decrypt(ekey)            [we never run /fp-setup:
+            //                                                    FairPlay is refused — see the
+            //                                                    class KDoc — so the receiver's
+            //                                                    fairplay_decrypt FAILS EARLY and
+            //                                                    leaves its session key at 16 ZERO
+            //                                                    bytes]
+            //     then, when pair-verify ran on the connection,
+            //         sessionKey = SHA512(sessionKey ‖ pairVerifyEcdhShared)[:16]
+            //     streamKey   = SHA512("AirPlayStreamKey" + id ‖ sessionKey)[:16]
+            //     streamIV    = SHA512("AirPlayStreamIV"  + id ‖ sessionKey)[:16]
+            // (verified against UxPlay mirror_buffer.c / raop_handlers.c and the working
+            // reference senders). Because these receivers UNCONDITIONALLY decrypt VCL
+            // mirror payloads regardless of the negotiated `et`, the open stream cipher
+            // is MANDATORY on this lane — `encryptVideo` is honored as a recipe hint but
+            // a clear VCL stream would be XOR-garbled by the receiver's decryptor. This
+            // is the lane's "Open-Crypto" mode: no FairPlay handshake is performed or
+            // circumvented, and receivers that demand one refuse with 403/470 and take
+            // the honest DRM-wall path above.
+            val streamSessionKey: ByteArray = when {
+                pairingMode == "curve25519_ed25519" && sharedSecret != null ->
+                    // Legacy pair-verify ran (X25519 shared secret known to both sides):
+                    // SHA512(fairplayFallback16 ‖ ecdhShared)[:16], fairplayFallback = zeros.
+                    AirPlayOpenCrypto.sha512(ByteArray(16), sharedSecret).copyOf(16)
+                else ->
+                    // No pair-verify (none / HAP transient / failed): no X25519 secret
+                    // exists on the receiver either — its session key stays the 16 zero
+                    // bytes from the failed fairplay_decrypt.
+                    ByteArray(16)
+            }
+            if (!encryptVideo) {
                 SessionTimeline.state(
                     "AIRPLAY_DYN_CRYPTO",
-                    "Requested encryptVideo=true but pairingMode=$pairingMode uses et=0 clear video stream",
+                    "encryptVideo=false recipe hint ignored: dynamic-lane receivers decrypt VCL unconditionally — using the mandatory open-crypto stream cipher (et=32)",
                     connId
                 )
             }
@@ -235,11 +292,13 @@ class AirPlayDynamicClient(
                 add("sourceVersion" to BinaryPlist.Value.Str("320.20"))
                 add("timingPort" to BinaryPlist.Value.Num(AirPlayPorts.MIRROR_TIMING.toLong()))
                 add("timingProtocol" to BinaryPlist.Value.Str("NTP"))
-                if (useStreamAesCipher) {
-                    add("et" to BinaryPlist.Value.Num(32L))
-                } else {
-                    add("et" to BinaryPlist.Value.Num(0L))
-                }
+                add("isScreenMirroringSession" to BinaryPlist.Value.Bool(true))
+                // R6 (H-4): the 72-byte FLY-prefixed ekey + 16-byte eiv — required for the
+                // receiver to create the mirroring stream (their content only feeds the
+                // FairPlay transport we refuse; see the derivation note above).
+                add("ekey" to BinaryPlist.Value.Data(FLY_PREFIX_EKEY + AirPlayOpenCrypto.randomBytes(56)))
+                add("eiv" to BinaryPlist.Value.Data(AirPlayOpenCrypto.randomBytes(16)))
+                add("et" to BinaryPlist.Value.Num(32L))
             }
             val setup1Resp = sendRtsp(
                 wire = wire,
@@ -318,21 +377,36 @@ class AirPlayDynamicClient(
             val dataConnId = SessionTimeline.nextConnId()
             startDataRxMonitor(dataSock, targetHost, dataPort, dataConnId, onDataClosed)
 
-            val payloadCipher: ((ByteArray, Int, Int) -> Unit)? = if (useStreamAesCipher && sharedSecret != null) {
-                val aes = AirPlayOpenCrypto.deriveMirrorStreamAes(streamConnId, sharedSecret)
+            val payloadCipher: ((ByteArray, Int, Int) -> Unit)? = run {
+                // R6 (H-5): the stream cipher is mandatory on this lane (receivers decrypt
+                // VCL unconditionally) and its key comes from the open session-key
+                // derivation above — NOT from the SRP-6a session key K the old code used
+                // (no receiver derives the video key from SRP K; every stream would have
+                // decrypted to garbage).
+                val aes = AirPlayOpenCrypto.deriveMirrorStreamAes(streamConnId, streamSessionKey)
                 val ctr: Cipher = AirPlayOpenCrypto.newAesCtrCipher(aes.key16, aes.iv16, encrypt = true)
-                SessionTimeline.state("AIRPLAY_DYN_CRYPTO", "AES-128-CTR stream cipher active (et=32, mode=$pairingMode)", dataConnId)
+                SessionTimeline.state(
+                    "AIRPLAY_DYN_CRYPTO",
+                    "open-crypto AES-128-CTR stream cipher active (et=32, pairing=$pairingMode, pvHashed=${pairingMode == "curve25519_ed25519"})",
+                    dataConnId
+                )
                 val encFn: (ByteArray, Int, Int) -> Unit = { buf, off, len ->
                     if (len > 0) {
                         val enc = ctr.update(buf, off, len)
-                        if (enc != null && enc.size == len) {
-                            System.arraycopy(enc, 0, buf, off, len)
+                        // R6 (L-5): fail CLOSED — the JCA contract permits update() to
+                        // buffer/return short output; the old silent skip transmitted the
+                        // PLAINTEXT frame while the receiver XORed keystream onto it
+                        // (persistent garbage video + keystream desync). CTR/NoPadding
+                        // never legitimately returns short output on Android's providers.
+                        if (enc == null || enc.size != len) {
+                            throw IllegalStateException(
+                                "AES-CTR update returned ${enc?.size ?: "null"} of $len bytes — refusing to send plaintext on the encrypted mirror lane"
+                            )
                         }
+                        System.arraycopy(enc, 0, buf, off, len)
                     }
                 }
                 encFn
-            } else {
-                null
             }
 
             connected.set(true)
@@ -362,7 +436,10 @@ class AirPlayDynamicClient(
             if (!connected.get()) {
                 false
             } else {
-                ioInFlight.set(true) // M-6: keep disconnect() from splicing TEARDOWN into this exchange
+                // R6 (L-3): CAS-claim — a lost race means another exchange owns the wire.
+                if (!ioInFlight.compareAndSet(false, true)) {
+                    false
+                } else {
                 try {
                     runCatching {
                         val resp = sendRtsp(wire, "POST", "/feedback", null, ByteArray(0), devHex)
@@ -378,6 +455,7 @@ class AirPlayDynamicClient(
                     }.getOrDefault(false)
                 } finally {
                     ioInFlight.set(false)
+                }
                 }
             }
         }
@@ -399,7 +477,9 @@ class AirPlayDynamicClient(
         if (!wasConn && sock == null) return
         // M-6: while a negotiation/keepalive owns the wire, skip TEARDOWN entirely -
         // closing the control socket below aborts the in-flight exchange instead.
-        if (wire != null && sock != null && !sock.isClosed && !ioInFlight.get()) {
+        // R6 (L-3): CAS-claim before spawning the TEARDOWN writer (the old unlocked read
+        // raced a keepalive's claim and produced two unsynchronized writers on one socket).
+        if (wire != null && sock != null && !sock.isClosed && ioInFlight.compareAndSet(false, true)) {
             Thread({
                 synchronized(wire) {
                     try {
@@ -409,6 +489,7 @@ class AirPlayDynamicClient(
                         }
                     } finally {
                         runCatching { sock.close() }
+                        ioInFlight.set(false)
                     }
                 }
             }, "airplay-dyn-teardown").apply { isDaemon = true; start() }
@@ -433,7 +514,8 @@ class AirPlayDynamicClient(
         val clientEdSeed = AirPlayOpenCrypto.randomBytes(32)
         val clientEdPub = AirPlayOpenCrypto.ed25519PublicKey(clientEdSeed)
 
-        val setupResp = sendRtsp(wire, "POST", "/pair-setup", "application/octet-stream", clientEdPub, devHex)
+        // R6 (L-7): real senders mark the pairing dialect — legacy curve pairing is HKP 3.
+        val setupResp = sendRtsp(wire, "POST", "/pair-setup", "application/octet-stream", clientEdPub, devHex, extraHeaders = mapOf("X-Apple-HKP" to "3"))
             ?: return PairingOutcome(false, detail = "pair-setup EOF")
         SessionTimeline.rx("AIRPLAY_PAIR", "legacy pair-setup -> ${setupResp.statusLine} (${setupResp.body.size}B)", connId)
 
@@ -456,7 +538,7 @@ class AirPlayDynamicClient(
         System.arraycopy(clientDhPub, 0, pv1Body, 4, 32)
         System.arraycopy(clientEdPub, 0, pv1Body, 36, 32)
 
-        val pv1Resp = sendRtsp(wire, "POST", "/pair-verify", "application/octet-stream", pv1Body, devHex)
+        val pv1Resp = sendRtsp(wire, "POST", "/pair-verify", "application/octet-stream", pv1Body, devHex, extraHeaders = mapOf("X-Apple-HKP" to "3"))
             ?: return PairingOutcome(false, detail = "pair-verify #1 EOF")
         SessionTimeline.rx("AIRPLAY_PAIR", "legacy pair-verify #1 -> ${pv1Resp.statusLine} (${pv1Resp.body.size}B)", connId)
         if (pv1Resp.statusCode !in 200..299 || pv1Resp.body.size < 96) {
@@ -478,13 +560,27 @@ class AirPlayDynamicClient(
         val ctr = AirPlayOpenCrypto.newAesCtrCipher(aes.key16, aes.iv16, encrypt = true)
 
         // AirPlay uses the SAME continuous AES-128-CTR keystream: first 64B decrypts server sig, next 64B encrypts client sig
-        val serverSig = ctr.update(encServerSig) ?: ByteArray(64)
+        // R6 (L-5 discipline): a null update() here must abort, not fabricate a zero
+        // signature that then fails verification with a misleading reason.
+        val serverSig = ctr.update(encServerSig)
+            ?: return PairingOutcome(false, detail = "pair-verify server signature decrypt failed")
         val serverMsg = ByteArray(64).apply {
             System.arraycopy(serverDhPub, 0, this, 0, 32)
             System.arraycopy(clientDhPub, 0, this, 32, 32)
         }
+        // R6 (M-J): pair-verify is an AUTHENTICATED exchange — a receiver whose Ed25519
+        // signature does not verify over (serverDhPub ‖ clientDhPub) is either broken or
+        // a MITM presenting its own keys. The old code logged the verdict and continued,
+        // making the pairing (and the session key derived from it) unauthenticated.
+        // pyatv hard-fails here; so do we, honestly.
         val sigValid = AirPlayOpenCrypto.ed25519Verify(serverEdPub, serverMsg, serverSig)
         SessionTimeline.state("AIRPLAY_PAIR", "serverEdSigValid=$sigValid", connId)
+        if (!sigValid) {
+            return PairingOutcome(
+                ok = false,
+                detail = "pair-verify server Ed25519 signature INVALID over (serverDhPub||clientDhPub) — MITM or broken receiver"
+            )
+        }
 
         val clientMsg = ByteArray(64).apply {
             System.arraycopy(clientDhPub, 0, this, 0, 32)
@@ -496,7 +592,7 @@ class AirPlayDynamicClient(
         // Pair-Verify Step 2: 00 00 00 00 || encClientSig(64)
         val pv2Body = ByteArray(68)
         System.arraycopy(encClientSig, 0, pv2Body, 4, 64)
-        val pv2Resp = sendRtsp(wire, "POST", "/pair-verify", "application/octet-stream", pv2Body, devHex)
+        val pv2Resp = sendRtsp(wire, "POST", "/pair-verify", "application/octet-stream", pv2Body, devHex, extraHeaders = mapOf("X-Apple-HKP" to "3"))
             ?: return PairingOutcome(false, detail = "pair-verify #2 EOF")
         SessionTimeline.rx("AIRPLAY_PAIR", "legacy pair-verify #2 -> ${pv2Resp.statusLine}", connId)
         if (pv2Resp.statusCode !in 200..299) {
@@ -518,7 +614,7 @@ class AirPlayDynamicClient(
                 AirPlayOpenCrypto.TLV_FLAGS to byteArrayOf(0x10, 0x00, 0x00, 0x00) // Transient flag
             )
         )
-        val r2 = sendRtsp(wire, "POST", "/pair-setup", "application/octet-stream", m1, devHex)
+        val r2 = sendRtsp(wire, "POST", "/pair-setup", "application/octet-stream", m1, devHex, extraHeaders = mapOf("X-Apple-HKP" to "5"))
             ?: return PairingOutcome(false, detail = "HAP M1 EOF")
         SessionTimeline.rx("AIRPLAY_HAP", "HAP M1 -> ${r2.statusLine} (${r2.body.size}B)", connId)
         if (r2.statusCode !in 200..299) {
@@ -544,7 +640,7 @@ class AirPlayDynamicClient(
                 AirPlayOpenCrypto.TLV_PROOF to srp.proofM1
             )
         )
-        val r4 = sendRtsp(wire, "POST", "/pair-setup", "application/octet-stream", m3, devHex)
+        val r4 = sendRtsp(wire, "POST", "/pair-setup", "application/octet-stream", m3, devHex, extraHeaders = mapOf("X-Apple-HKP" to "5"))
             ?: return PairingOutcome(false, detail = "HAP M3 EOF")
         SessionTimeline.rx("AIRPLAY_HAP", "HAP M3 -> ${r4.statusLine} (${r4.body.size}B)", connId)
         if (r4.statusCode !in 200..299) {
@@ -599,7 +695,8 @@ class AirPlayDynamicClient(
         target: String,
         contentType: String?,
         body: ByteArray,
-        devHex: String
+        devHex: String,
+        extraHeaders: Map<String, String> = emptyMap()
     ): RtspResp? {
         val sb = StringBuilder(256)
         sb.append("$method $target RTSP/1.0\r\n")
@@ -619,6 +716,9 @@ class AirPlayDynamicClient(
         }
         if (!contentType.isNullOrBlank()) {
             sb.append("Content-Type: $contentType\r\n")
+        }
+        for ((k, v) in extraHeaders) {
+            sb.append("$k: $v\r\n")
         }
         sb.append("Content-Length: ${body.size}\r\n\r\n")
         val headBytes = sb.toString().toByteArray(Charsets.US_ASCII)
@@ -658,6 +758,14 @@ class AirPlayDynamicClient(
         }
         val contentLen = declaredLen.coerceIn(0, MAX_BODY_BYTES)
         val body = if (contentLen > 0) wire.readExact(contentLen) ?: return null else ByteArray(0)
+        // R6 (L-4): drain the REMAINDER beyond the cap — the old truncation left the
+        // overflow on the socket, so the next exchange's status line was parsed from
+        // body leftovers and the whole control channel desynchronized.
+        var drainLeft = declaredLen - contentLen
+        while (drainLeft > 0) {
+            val chunk = wire.readExact(minOf(drainLeft, 8192)) ?: return null
+            drainLeft -= chunk.size
+        }
         // M-5: SETUP establishes the RTSP session id echoed on RECORD/feedback/SET_PARAMETER/TEARDOWN.
         // Only adopt a NON-BLANK id: a re-SETUP reply that omits the Session header (or an
         // error response) must not erase the id already in use for RECORD/TEARDOWN.
@@ -807,6 +915,18 @@ class AirPlayDynamicClient(
 
         /** Response body cap (L-13): 1 MiB, matching AirPlayRtspClient's sane maximum. */
         private const val MAX_BODY_BYTES = 1_048_576
+
+        /**
+         * R6 (H-4): the standard 72-byte ekey transport shape — the 16-byte "FLY"
+         * (FairPlay) prefix real senders use, followed by 56 random bytes. The dynamic
+         * lane never performs the FairPlay handshake itself (see the class KDoc), so the
+         * receiver's fairplay_decrypt of this blob fails early and falls to the open
+         * zero-key session derivation.
+         */
+        private val FLY_PREFIX_EKEY = byteArrayOf(
+            0x46, 0x50, 0x4C, 0x59, 0x01, 0x02, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x3C, 0x00, 0x00, 0x00, 0x00
+        )
 
         /** Timeline hex-dump budget per monitor site (L-15). */
         private const val MAX_WIRE_DUMPS_PER_SECOND = 30

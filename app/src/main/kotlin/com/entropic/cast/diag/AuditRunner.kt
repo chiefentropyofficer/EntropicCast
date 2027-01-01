@@ -178,7 +178,10 @@ class AuditRunner(
                             "(receivers with non-default ports/paths will show connect failures)", ProbeLevel.WARN)
                     }
                 }
-            val conn = (URL(controlUrl).openConnection() as HttpURLConnection).apply {
+            // R6 (H-3 discipline): pin the audit's SOAP polls to the Wi-Fi network — the
+            // loopback self-test above is correctly exempt, but the receiver polls must
+            // not tunnel through an active VPN.
+            val conn = (com.entropic.cast.probe.ProbeNet.openConnection(server.activeWifiNetwork(), URL(controlUrl)) as HttpURLConnection).apply {
                 connectTimeout = 2000; readTimeout = 2000; doOutput = true; requestMethod = "POST"
                 setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
                 setRequestProperty("SOAPAction", "\"$ns#$action\"")
@@ -240,6 +243,7 @@ class AuditRunner(
                 return
             }
             Socket().use { s ->
+                com.entropic.cast.probe.ProbeNet.bindTo(server.activeWifiNetwork(), s) // R6: keep the mirror probe off the VPN tunnel
                 s.connect(InetSocketAddress(host, ClassicMirrorClient.MIRROR_PORT), 2500)
                 s.tcpNoDelay = true; s.soTimeout = 2000
                 s.sendBufferSize = 64 * 1024

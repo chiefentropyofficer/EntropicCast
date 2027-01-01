@@ -18,6 +18,9 @@ import java.net.URLEncoder
  */
 object RokuEcpLauncher {
     const val ECP_PORT: Int = 8060
+
+        /** R6: bounded /query/apps body read (a real channel list is a few KB). */
+        private const val MAX_APP_LIST_BYTES = 64 * 1024
     val KNOWN_MEDIA_CHANNELS = listOf("782875", "883989", "15985")
 
     data class RokuApp(val id: String, val name: String)
@@ -59,7 +62,22 @@ object RokuEcpLauncher {
         }
         try {
             if (conn.responseCode !in 200..299) return@runCatching emptyList()
-            val xml = conn.inputStream.bufferedReader().use { it.readText() }
+            // R6: bound the channel-list body like every other probe fetch (readBoundedUtf8
+            // discipline) — a hostile/broken LAN device answering /query/apps with an
+            // endless fast stream used to land tens of MB in a probe-thread string before
+            // the 2s read timeout fired. A real channel list is a few KB.
+            val xml = conn.inputStream.use { ins ->
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(4096)
+                var total = 0
+                while (total < MAX_APP_LIST_BYTES) {
+                    val n = ins.read(chunk)
+                    if (n < 0) break
+                    buf.write(chunk, 0, n)
+                    total += n
+                }
+                buf.toString("UTF-8")
+            }
             val ids = parseInstalledAppsXml(xml).map { it.id }.toSet()
             KNOWN_MEDIA_CHANNELS.filter { it in ids }
         } finally {

@@ -257,7 +257,7 @@ object CastAdapterStore {
         val params = LinkedHashMap<String, String>()
         var orderSum = 0
         var automation = AutomationTier.ZERO_TOUCH
-        var latency = LatencyClass.VIEWING_FLOOR
+        var latency: LatencyClass? = null
         var hwDecoded = false
         for (slot in CastSlot.ordered) {
             val r = recipes[slot] ?: continue
@@ -266,14 +266,19 @@ object CastAdapterStore {
             r.automationTier?.let { if (it.rank > automation.rank) automation = it }
             if (slot == CastSlot.PACK) hwDecoded = r.isHardwareDecoded
             r.latencyClass?.let { lc ->
-                if (lc == LatencyClass.BLOCKED || (latency != LatencyClass.BLOCKED && lc.rank < latency.rank)) {
+                // R6: worst-stage latency, mirroring CastCubeCompiler's aggregation — a
+                // serial pipeline is as slow as its slowest slot (see the compiler fix).
+                if (latency == null || lc == LatencyClass.BLOCKED ||
+                    (latency != LatencyClass.BLOCKED && lc.rank > latency!!.rank)
+                ) {
                     latency = lc
                 }
             }
         }
+        val latencyFinal = latency ?: LatencyClass.VIEWING_FLOOR
         val recipeTupleKey = CastSlot.ordered.mapNotNull { recipes[it] }.joinToString("|") { "${it.slot.name}:${it.id}" }
         val reboundAdapterKey = SinkFingerprint.sha256Hex(recipeTupleKey).take(16)
-        val deliveryTier = CastCubeCompiler.classifyDeliveryTier(latency, automation, hwDecoded)
+        val deliveryTier = CastCubeCompiler.classifyDeliveryTier(latencyFinal, automation, hwDecoded)
         val entries = CastSlot.ordered.mapNotNull { slot ->
             recipes[slot]?.let { r ->
                 SubsystemScoreEntry(slot, r.id, r.title, 1, 1, "BLUEPRINT", r.description)
@@ -288,13 +293,13 @@ object CastAdapterStore {
             deliveryTier = deliveryTier,
             automationTier = automation,
             isHardwareDecoded = hwDecoded,
-            latencyClass = latency,
+            latencyClass = latencyFinal,
             scorecard = CapabilityScorecard(
                 potentialTotal = entries.size,
                 actualTotal = entries.size,
                 percentage = 100,
                 sightGatePassed = false,
-                latencyClass = latency,
+                latencyClass = latencyFinal,
                 entries = entries
             )
         )

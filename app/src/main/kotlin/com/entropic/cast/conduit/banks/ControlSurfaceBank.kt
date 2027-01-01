@@ -343,7 +343,10 @@ object ControlSurfaceBank : FeatureConstructorBank {
             )
         }
         // Universal Browser (QR) is only viable on a shared WLAN (never on a direct SoftAP HDMI dongle with no browser)
-        val isDirectSoftAp = vec.wifiConnected && !vec.hasInternet
+        // R6-H2: the SoftAP test uses the internet CLAIM, not validation — a captive-portal
+        // or ISP-outage WLAN still legitimately offers the LAN-local QR lane (it needs no
+        // internet), so validation loss must not delete it.
+        val isDirectSoftAp = vec.wifiConnected && !vec.internetClaimedOrValidated
         if (!vec.drmWallDetected && !isDirectSoftAp) {
             out += CastRecipe(
                 id = "CTRL_UNIVERSAL_BROWSER_QR",
@@ -357,7 +360,7 @@ object ControlSurfaceBank : FeatureConstructorBank {
                     CastCapToken.AUTH_OPEN in caps &&
                         CastCapToken.LINK_SOFTAP_UNVALIDATED !in caps &&
                         !v.drmWallDetected &&
-                        !(v.wifiConnected && !v.hasInternet)
+                        !(v.wifiConnected && !v.internetClaimedOrValidated)
                 },
                 provides = setOf(CastCapToken.CTRL_UNIVERSAL_QR),
                 talkProtocol = TalkProtocol.UNIVERSAL_BROWSER_QR,

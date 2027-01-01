@@ -214,7 +214,7 @@ object CastBridgeRuntime {
                     }
                 }
             }
-            val testServer = TestStreamServer(ctx) { /* headless */ }
+            val testServer = TestStreamServer(ctx, wifiNetworkProvider = { wifi.findActiveWifiNetwork() }) { /* headless */ }
             val audit = AuditRunner(testServer, {}, {
                 handler.stopMode(CastStreamHandler.Mode.AUDIT, "audit finished")
             })

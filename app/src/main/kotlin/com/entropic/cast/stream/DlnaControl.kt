@@ -27,9 +27,11 @@ class DlnaControl(
     private val refreshAvTransportUrl: (String) -> String? = { null },
     private val startRtspServer: (String, Int, com.entropic.cast.conduit.VideoPlan, ScreenCaptureHub?) -> Pair<String, Long>? = { _, _, _, _ -> null },
     private val stopRtspIfGen: (Long) -> Unit = {},
-    private val getRtspClientConnectCount: () -> Int = { 0 }
+    private val getRtspClientConnectCount: () -> Int = { 0 },
+    /** R6 (H-3 discipline): Wi-Fi pinning provider handed to the DLNA monitor's GENA/SOAP I/O. */
+    private val wifiNetwork: () -> android.net.Network? = { null }
 ) {
-    private val dlnaMonitor = DlnaMonitor(onLog)
+    private val dlnaMonitor = DlnaMonitor(onLog, wifiNetwork)
     private val dlnaGen = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var lastResolvedHost: String = ""
     @Volatile private var lastResolvedControlUrl: String? = null
@@ -112,6 +114,10 @@ class DlnaControl(
                     // server — so any preempted session's deferred stopServerIfGen no-ops
                     // BEFORE our :8554 listener even exists (stopServer() force-stops
                     // RTSP), while our own deferred stop still owns the HTTP lifecycle.
+                    // (R6 note: the isMine() gate below keys on isServerRunning(), whose
+                    // TestStreamServer wiring is `HTTP running || RTSP listener running` —
+                    // for this pure-RTSP branch it is satisfied by the :8554 listener we
+                    // just started, NOT by an HTTP server; no HTTP server needs to exist.)
                     myHttpGen = acquireServerGen()
                     val rtspStart = startRtspServer(phoneIp, ir.talk.rtspServerPort, ir.video, captureHub)
                     if (rtspStart == null) {

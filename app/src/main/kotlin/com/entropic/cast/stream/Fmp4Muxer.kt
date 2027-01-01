@@ -279,7 +279,11 @@ object Fmp4Muxer {
         val profile = sps[1].toInt() and 0xFF
         // ISO/IEC 14496-15 §5.3.3.1.2 High Profile chroma/bit-depth extension (4:2:0 8-bit)
         if (profile == 100 || profile == 110 || profile == 122 || profile == 144) {
-            val ext = byteArrayOf(0xFD.toByte(), 0xF8.toByte(), 0xF8.toByte(), 0x00)
+            // R6: the final numOfSequenceParameterSetExt byte carries 5 reserved bits that
+            // MUST be set (0xE0 for value 0) per ISO/IEC 14496-15 §5.3.3.1.2 — the old
+            // 0x00 wrote them cleared; lenient parsers (Chromium, ffmpeg) ignored it but
+            // strict validators can reject the init segment.
+            val ext = byteArrayOf(0xFD.toByte(), 0xF8.toByte(), 0xF8.toByte(), 0xE0.toByte())
             return concat(base, ext)
         }
         return base

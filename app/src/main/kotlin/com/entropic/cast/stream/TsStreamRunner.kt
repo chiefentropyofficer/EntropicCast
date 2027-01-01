@@ -502,7 +502,10 @@ object TsStreamRunner {
 
     private fun hasSpsNal(data: ByteArray): Boolean {
         var i = 0
-        while (i < data.size - 4) {
+        // R6: bound is size-3, not size-4 — a 3-byte start code (00 00 01) at position
+        // size-4 has its NAL header as the buffer's FINAL byte; the old bound never
+        // examined it (4-byte start codes stay covered by the hdrIdx bounds check).
+        while (i < data.size - 3) {
             if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
                 val hdrIdx = when {
                     data[i + 2] == 1.toByte() -> i + 3

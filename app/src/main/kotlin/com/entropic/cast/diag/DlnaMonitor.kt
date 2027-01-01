@@ -1,5 +1,6 @@
 package com.entropic.cast.diag
 
+import android.net.Network
 import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
@@ -12,6 +13,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
 import java.util.concurrent.Executors
+import com.entropic.cast.probe.ProbeNet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -25,7 +27,14 @@ import java.util.concurrent.atomic.AtomicLong
  *    GetTransportInfo / GetPositionInfo / GetMediaInfo polling instead.
  */
 class DlnaMonitor(
-    private val onLog: (ProbeLogEntry) -> Unit
+    private val onLog: (ProbeLogEntry) -> Unit,
+    /**
+     * R6 (audit H-3 discipline): the Wi-Fi network every GENA/SOAP socket and HTTP fetch
+     * in this monitor must pin to. The monitor runs DURING live casting — an unpinned
+     * fetch tunnels through an active VPN while the media server stays Wi-Fi-bound,
+     * breaking transport polling under exactly the VPN scenario the app classifies.
+     */
+    private val wifiNetwork: () -> Network? = { null }
 ) {
     private val executor = Executors.newCachedThreadPool { r ->
         Thread(r, "dlna-monitor").apply { isDaemon = true }
@@ -52,7 +61,7 @@ class DlnaMonitor(
         SessionTimeline.tx("SOAP_REQ", "label=$label url=$urlStr action=$soapAction body=$xmlBody", connId)
         var conn: HttpURLConnection? = null
         return try {
-            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNetwork(), URL(urlStr)) as HttpURLConnection).apply {
                 connectTimeout = 2500
                 readTimeout = 3000
                 doOutput = true
@@ -200,6 +209,7 @@ class DlnaMonitor(
     private fun sendUnsubscribe(targetHost: String, targetPort: Int, eventPath: String, sid: String) {
         runCatching {
             Socket().use { sock ->
+                ProbeNet.bindTo(wifiNetwork(), sock) // R6: keep GENA off the VPN tunnel
                 sock.connect(InetSocketAddress(targetHost, targetPort), 1500)
                 sock.soTimeout = 1500
                 val cleanPath = if (eventPath.startsWith("/")) eventPath else "/$eventPath"
@@ -261,6 +271,7 @@ class DlnaMonitor(
                     val callback = "<http://$localIp:$callbackPort/notify>"
                     SessionTimeline.tx("UPNP_SUB", "SUBSCRIBE $resolvedUrl CALLBACK=$callback", connId)
                     Socket().use { sock ->
+                        ProbeNet.bindTo(wifiNetwork(), sock) // R6: keep GENA off the VPN tunnel
                         sock.connect(InetSocketAddress(subHost, subPort), 2500)
                         sock.soTimeout = 3000
                         val req = "SUBSCRIBE $subPath HTTP/1.1\r\n" +
@@ -347,6 +358,7 @@ class DlnaMonitor(
         var granted = 0
         runCatching {
             Socket().use { sock ->
+                ProbeNet.bindTo(wifiNetwork(), sock) // R6: keep GENA off the VPN tunnel
                 sock.connect(InetSocketAddress(subHost, subPort), 2500)
                 sock.soTimeout = 3000
                 val req = "SUBSCRIBE $subPath HTTP/1.1\r\n" +
@@ -481,7 +493,7 @@ class DlnaMonitor(
     private fun postSoapQuietly(urlStr: String, soapAction: String, xmlBody: String, label: String, connId: Int): SoapReply {
         var conn: HttpURLConnection? = null
         return try {
-            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNetwork(), URL(urlStr)) as HttpURLConnection).apply {
                 connectTimeout = 2000
                 readTimeout = 2000
                 doOutput = true
