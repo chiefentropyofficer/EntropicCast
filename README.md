@@ -65,6 +65,20 @@ EntropicCast is the **network/display evolution of EntropicLinux's GPU ConduitCu
 5. **Persist** — sealed primaries (with `.prev` rollback) and Master Receiver Blueprints clone across matching TV stacks.
 6. **Refuse honestly** — DRM, mTLS, VPN, or locked receivers surface a `⚠` badge on the device row and probe card.
 
+### How the Receiver Cube Is Solved From the Display's Working Feature Set
+
+Nothing is looked up by TV brand or model. The solver (`CastCubeCompiler.compile`) works on what the receiver **demonstrably answers**:
+
+1. **Measure → `SinkVector`.** The probe records: open TCP ports and per-port results, SSDP / UPnP description and services, AVTransport and ConnectionManager URLs, DLNA sink schemes and MIMEs from `GetProtocolInfo`, mDNS TXT records, AirPlay port, stream size, feature bits, FairPlay and HAP-pairing flags, whether `:7100/stream.xml` answers, Cast `:8009` TLS plus per-app availability (`0F5096E8`, `CC1AD845`, `84912283`), Tizen / webOS / VIDAA / Roku detection, the VIDAA MQTT state, a DRM-wall flag, and whether a VPN or proxy intercepts the LAN route.
+2. **Every constructor declares a contract.** Each `CastRecipe` states what it `requires`, which `CastCapToken`s it `provides` (for example `AUTH_CAST_TLS`, `AUTH_AIRPLAY_CLEAR`, `AUTH_OPEN`), its typed wire constraints, and the silent micro-kernel (`W0`–`W3`) that proves it.
+3. **Depth-first solve across the 8 slots (`LINK → AUTH → CTRL → SURF → ENC → CONT → TX → LIFE`).** Candidates are filtered by requirements against the vector and upstream tokens, plus conflict checks.
+4. **Silent build kernels eliminate locally.** Before a constructor is accepted, its kernel checks the measured facts and returns a reason on failure, without touching the TV screen: `Google Cast :8009 not open`, `AirPlay 7000+7100 clear stream not confirmed`, `Tizen LAN remote (:8001/:8002) not detected`, `VIDAA :36669 blocked`, `0F5096E8 unavailable on :8009`, `Closed DRM wall blocks open LAN lane`, `VPN/Proxy intercepting local LAN route`.
+5. **Surface binding keeps media brand-blind.** The Control side resolves to one of 5 render surfaces; the Media side (`ENC → CONT → TX`) is matched only to the surface plus wire constraints (for example `CC1AD845` never gets `video/mp2t`; RTSP is offered only if `GetProtocolInfo` advertised it).
+6. **Emit every complete assignment as a candidate and rank honestly.** Up to 64 candidates are ranked by physical `DeliveryTier`, hardware decode, order hint, and automation tier, with no fabricated numeric scores. The search is capped at 4096 nodes and reports truncation. Assignments already eliminated by the chamber are skipped.
+7. **Verify, heal, persist.** The top candidates are run live; failures are eliminated and healed down the ranked chain, and the winner is sealed per sink and cloned as a stack-keyed Master Receiver Blueprint.
+
+Different receivers therefore solve to different families from the same code: **Google Cast Streaming, Classic or Dynamic AirPlay, DLNA (live TS, HLS, fMP4, RTSP), Roku ECP, and EntropicDirect v2 HD / Browser MSE** (web-UI casting on browser-capable TVs and sticks), or an honest `⚠` refusal when the measured facts leave nothing lawful to build.
+
 ---
 
 ## 4. Architectural Walls
