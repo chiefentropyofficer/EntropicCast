@@ -442,8 +442,9 @@ object WireMicroKernels {
      * spotting FairPlay-only AirPlay devices from their advertised `et=` TXT encryption types.
      * The open-lane allowlist is the shared [ReceiverLabels.OPEN_LANES] registry (audit M-18),
      * which covers every label the scanner can emit — including DIAL, MS-MICE, AndroidTV,
-     * Vizio, VIDAA and RAOP — so a device with Miracast/DIAL/RAOP alongside FairPlay-only
-     * AirPlay is a CAUTION, not a premature BLOCKED.
+     * Vizio and VIDAA. R3-M14: `RAOP` is deliberately NOT an open lane (audio-only, commonly
+     * FairPlay-gated) — a device advertising `_raop._tcp` alongside FairPlay-only `_airplay._tcp`
+     * has no open VIDEO lane and stays BLOCKED here until the deep probe corrects it.
      */
     fun classifyEarlyMdnsWarning(services: Set<String>, txt: Map<String, String>): DisplayWarning {
         val hasOpenSvc = services.any { it in ReceiverLabels.OPEN_LANES }

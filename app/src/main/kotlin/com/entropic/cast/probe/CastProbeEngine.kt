@@ -247,9 +247,11 @@ class CastProbeEngine(
                                 httpProbedCount = probedHttp.size,
                                 httpDeadCount = deadCount,
                                 httpResetCount = resetCount,
-                                // R3-M13b: the phone's OWN link address — a 100.64.0.0/10
-                                // (CGNAT/overlay) renumbering is a sufficient VPN signal on
-                                // its own. Never a TV IP.
+                                // R3-M13b, revised in R4-1: the phone's OWN link address —
+                                // a 100.64.0.0/10 (CGNAT/overlay) renumbering CORROBORATES
+                                // an all-dead+reset probe pattern at the minimum sample; it
+                                // is never a sufficient VPN signal on its own (consumer CPE
+                                // assigns CGNAT space with no VPN anywhere). Never a TV IP.
                                 phoneIp = currentPhoneIpForVpnCheck()
                             ) == VpnVerdict.VPN_BLOCKED
                             if (proxyIntercepted) {
@@ -527,7 +529,10 @@ class CastProbeEngine(
     private enum class ConnectOutcome { OPEN, REFUSED, TIMEOUT }
 
     /**
-     * R3-M13b: the PHONE's own Wi-Fi link address for the CGNAT check. The platform
+     * R3-M13b (revised in R4-1): the PHONE's own Wi-Fi link address for the CGNAT
+     * CORROBORATION check — the address only lowers the all-dead pattern's breadth bar;
+     * it never produces a VPN verdict on its own, so a consumer CPE that legitimately
+     * assigns 100.64.0.0/10 to the LAN cannot blank out healthy probes. The platform
      * connectionInfo/ipAddress pair is deprecated-but-required for this read on API 30-36
      * (same class of intentional use as the consent startActivityForResult); it yields 0
      * without a Wi-Fi link, which formats to "0.0.0.0" and fails isCgnat harmlessly.

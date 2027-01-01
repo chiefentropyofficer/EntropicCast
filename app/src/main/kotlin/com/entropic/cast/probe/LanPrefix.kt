@@ -68,9 +68,13 @@ object LanPrefix {
 
     /**
      * RFC 6598 carrier-grade NAT range 100.64.0.0/10 (which includes Tailscale-style
-     * 100.100.* overlays). Meaningful ONLY for the PHONE's own link addresses (a local
-     * VPN/overlay renumbering the phone's link) — never for a TV's IP found in log text
-     * (audit M-14: a TV legitimately inside 100.64.0.0/10 must not false-positive).
+     * 100.100.* overlays). Meaningful ONLY for the PHONE's own link addresses — never
+     * for a TV's IP found in log text (audit M-14: a TV legitimately inside
+     * 100.64.0.0/10 must not false-positive). R4-1: on the phone this is a CORROBORATING
+     * VPN signal at most (VpnHeuristics), never a sufficient one — consumer CPE
+     * (Starlink bypass, 5G-home IP-passthrough) assigns this range to ordinary LANs
+     * with no VPN anywhere, and a Tailscale overlay renumbers the tun interface while
+     * the Wi-Fi link stays 192.168.x (which this link check misses entirely).
      */
     fun isCgnat(ip: String): Boolean {
         val b = ipv4Bytes(ip) ?: return false

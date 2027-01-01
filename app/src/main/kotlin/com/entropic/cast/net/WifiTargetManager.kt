@@ -346,12 +346,9 @@ class WifiTargetManager(private val context: Context) {
         return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
-    /**
-     * RFC 6598 CGNAT check (audit M-14) applied ONLY to the PHONE's own Wi-Fi address:
-     * a 100.64.0.0/10 source address means a local VPN/overlay renumbered the phone's
-     * link — the one place this range is meaningful. Never apply it to a TV's IP found
-     * in log text (a TV legitimately inside 100.64.0.0/10 must not false-positive).
-     */
-    fun isPhoneIpInCgnatRange(): Boolean =
-        LanPrefix.isCgnat(inspectActiveWifiLink().phoneIp)
+    // R4-13: the dead `isPhoneIpInCgnatRange()` wrapper was removed. The round-3
+    // disposition said "wired and live" but the probe lane actually reads the phone IP
+    // via CastProbeEngine.currentPhoneIpForVpnCheck() + LanPrefix.isCgnat directly —
+    // this wrapper had zero callers (and, after R4-1, a CGNAT link is only ever a
+    // corroborating signal there, never a standalone verdict).
 }
