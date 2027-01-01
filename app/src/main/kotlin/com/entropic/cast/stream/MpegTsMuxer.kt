@@ -292,8 +292,9 @@ class MpegTsMuxer(
             cur
         }
         val pcrValue = (pts - profile.ptsLeadsPcrTicks).coerceAtLeast(0L)
-        // ISO/IEC 13818-1 requires PCR at least every 40 ms (3,600 ticks @ 90 kHz);
-        // prevents Android 4.1 NuPlayer from seeing vMinusPcr drift on Sized MPEG-TS.
+        // ISO/IEC 13818-1 §2.4.3.4 requires a PCR at least every 100 ms (9,000 ticks @ 90 kHz);
+        // this muxer deliberately re-stamps PCR every 40 ms (3,600 ticks) — stricter than spec —
+        // to prevent Android 4.1 NuPlayer from seeing vMinusPcr drift on Sized MPEG-TS.
         val pcrDue = (videoFramesSent == 0L) || (pcrValue - lastPcrTick >= 3_600L)
         val includePcrOnFirst = isKeyframe || profile.pcrOnEveryFrame || pcrDue
         lastVideoPtsTick = pts

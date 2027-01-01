@@ -125,7 +125,9 @@ object TsStreamRunner {
         val bufferedOut = BufferedOutputStream(out, 16 * 1024)
         val countingOut = InstrumentedOutputStream(bufferedOut, capture)
         if (isPartialResume) {
-            val pad = tsAlignmentPadBytes(rangeStart)
+            // Low-3: the 206 promises exactly (declaredLen - rangeStart) body bytes — the
+            // 188-byte alignment pad is part of that promise, so clamp it too.
+            val pad = minOf(tsAlignmentPadBytes(rangeStart).toLong(), declaredLen - rangeStart).toInt()
             if (pad > 0) {
                 countingOut.write(ByteArray(pad))
             }
@@ -265,7 +267,16 @@ object TsStreamRunner {
             var lastBytesForStat = 0L
             var lastNullsForStat = 0L
             var lastPacketsForStat = 0L
-            val targetTotalBytes = profile.declaredContentLengthBytes ?: Long.MAX_VALUE
+            // Low-3: on a 206 partial resume the write loop (video AUs, null-packet CBR
+            // filler and all) is capped at the bytes the 206 PROMISED —
+            // (declaredLen - rangeStart) minus the alignment pad already written — never
+            // at the full declared length, which overran the 206 by rangeStart + pad bytes
+            // at end-of-hour. The steady-state 200 path is unchanged.
+            val targetTotalBytes = if (isPartialResume) {
+                (declaredLen - rangeStart - tsAlignmentPadBytes(rangeStart)).coerceAtLeast(0L)
+            } else {
+                profile.declaredContentLengthBytes ?: Long.MAX_VALUE
+            }
 
             onLog(
                 ProbeLogEntry(

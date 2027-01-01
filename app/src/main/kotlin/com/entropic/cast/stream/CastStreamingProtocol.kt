@@ -443,7 +443,13 @@ object CastRtcpCodec {
 class CastRetransmitRing(private val capacityFrames: Int = 64) {
     private data class Slot(val frameId: Int, val packets: List<ByteArray>)
 
-    private val slots = arrayOfNulls<Slot>(capacityFrames.coerceIn(8, 256))
+    // Low-2: NACK lookups match ring slots by the LOW 8 BITS of the frame id
+    // (packetsForNack), and storeFrame indexes by `frameId % slots.size`. That pair only
+    // aliases cleanly when the capacity is a power of two: with a non-power-of-two size
+    // (e.g. 100), two live frame ids inside one 256-frame wrap can share a slot index, so
+    // a stale frame's packets could be retransmitted for a NACK aimed at a newer frame.
+    // Round DOWN to the nearest power of two inside the existing 8..256 clamp.
+    private val slots = arrayOfNulls<Slot>(powTwoCapacity(capacityFrames))
     private val lock = Any()
 
     fun storeFrame(frameId: Int, packets: List<ByteArray>) = synchronized(lock) {
@@ -472,6 +478,13 @@ class CastRetransmitRing(private val capacityFrames: Int = 64) {
 
     fun clear() = synchronized(lock) {
         slots.fill(null)
+    }
+
+    private fun powTwoCapacity(requested: Int): Int {
+        val clamped = requested.coerceIn(8, 256)
+        var v = 256
+        while (v > clamped) v = v shr 1
+        return v
     }
 }
 

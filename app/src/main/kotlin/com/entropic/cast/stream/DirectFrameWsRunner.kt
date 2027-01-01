@@ -49,6 +49,9 @@ object DirectFrameWsRunner {
      */
     const val PREFER_WEBP_ENCODING: Boolean = false
 
+    /** Low-10: cap for a reassembled fragmented RX message (mirrors readFrame's per-frame cap). */
+    private const val MAX_RX_ASSEMBLY_BYTES = 1_048_576
+
     fun serve(
         sock: Socket,
         input: InputStream,
@@ -119,6 +122,53 @@ object DirectFrameWsRunner {
 
         // RX thread: handles browser Paint-ACKs (instant wakeup!), Ping/Pong, Close, and WebP/viewport capability telemetry
         val rxThread = Thread({
+            // Low-10: reassemble fragmented data messages (RFC 6455 §5.4) — accumulate
+            // OPCODE_CONTINUATION payloads until FIN and dispatch the assembled message
+            // with the FIRST fragment's opcode.
+            var fragOpcode = -1
+            var fragBuf: ByteArrayOutputStream? = null
+
+            fun dispatchDataMessage(opcode: Int, payload: ByteArray) {
+                when (opcode) {
+                    WebSocketServerUtil.OPCODE_TEXT -> {
+                        val msg = String(payload, Charsets.UTF_8).take(280)
+                        SessionTimeline.rx("WS_DIRECT_CLIENT", msg, connId)
+                        if (msg.contains("\"webp\":true")) {
+                            clientSupportsWebp.set(true)
+                        }
+                        if (msg.contains("\"vw\":")) {
+                            val vw = Regex("\"vw\":(\\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                            val vh = Regex("\"vh\":(\\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                            val dpr = Regex("\"dpr\":([0-9.]+)").find(msg)?.groupValues?.get(1)?.toDoubleOrNull()?.coerceIn(1.0, 2.5) ?: 1.0
+                            if (vw >= 320 && vh >= 240) {
+                                clientViewportW.set((vw * dpr).toInt().coerceAtMost(DirectFrameProtocol.HIGH_RES_MAX_DIM))
+                                clientViewportH.set((vh * dpr).toInt().coerceAtMost(DirectFrameProtocol.HIGH_RES_MAX_DIM))
+                                wakeLock.withLock { wakeCond.signalAll() }
+                            }
+                        }
+                        if (msg.contains("\"webrtc\"") || msg.startsWith("first_paint:")) {
+                            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "ENTROPIC_DIRECT", msg))
+                        }
+                    }
+                    WebSocketServerUtil.OPCODE_BINARY -> {
+                        val ack = DirectFrameProtocol.parsePaintAck(payload)
+                        if (ack != null) {
+                            acksReceived++
+                            pacing.onPaintAck(ack, SystemClock.elapsedRealtime())
+                            wakeLock.withLock { wakeCond.signalAll() }
+                        }
+                    }
+                }
+            }
+
+            fun protocolError() {
+                SessionTimeline.state("WS_DIRECT", "RX protocol error (RFC 6455 §5.4 fragmentation): closing 1002", connId)
+                writeLock.withLock {
+                    runCatching { WebSocketServerUtil.writeCloseFrame(bufferedOut, 1002, "Fragmentation protocol error") }
+                }
+                stopped.set(true)
+            }
+
             try {
                 while (!stopped.get() && isServerRunning() && !sock.isClosed) {
                     val frame = WebSocketServerUtil.readFrame(input) ?: break
@@ -133,32 +183,37 @@ object DirectFrameWsRunner {
                             stopped.set(true)
                             break
                         }
-                        WebSocketServerUtil.OPCODE_TEXT -> {
-                            val msg = String(frame.payload, Charsets.UTF_8).take(280)
-                            SessionTimeline.rx("WS_DIRECT_CLIENT", msg, connId)
-                            if (msg.contains("\"webp\":true")) {
-                                clientSupportsWebp.set(true)
-                            }
-                            if (msg.contains("\"vw\":")) {
-                                val vw = Regex("\"vw\":(\\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                                val vh = Regex("\"vh\":(\\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                                val dpr = Regex("\"dpr\":([0-9.]+)").find(msg)?.groupValues?.get(1)?.toDoubleOrNull()?.coerceIn(1.0, 2.5) ?: 1.0
-                                if (vw >= 320 && vh >= 240) {
-                                    clientViewportW.set((vw * dpr).toInt().coerceAtMost(DirectFrameProtocol.HIGH_RES_MAX_DIM))
-                                    clientViewportH.set((vh * dpr).toInt().coerceAtMost(DirectFrameProtocol.HIGH_RES_MAX_DIM))
-                                    wakeLock.withLock { wakeCond.signalAll() }
-                                }
-                            }
-                            if (msg.contains("\"webrtc\"") || msg.startsWith("first_paint:")) {
-                                onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "ENTROPIC_DIRECT", msg))
+                        WebSocketServerUtil.OPCODE_TEXT, WebSocketServerUtil.OPCODE_BINARY -> {
+                            if (frame.fin) {
+                                dispatchDataMessage(frame.opcode, frame.payload)
+                            } else if (fragBuf != null) {
+                                // A new data message while another is still fragmented is
+                                // illegal per RFC 6455 §5.4 (no interleaving).
+                                protocolError()
+                            } else {
+                                fragOpcode = frame.opcode
+                                fragBuf = ByteArrayOutputStream().apply { write(frame.payload) }
                             }
                         }
-                        WebSocketServerUtil.OPCODE_BINARY -> {
-                            val ack = DirectFrameProtocol.parsePaintAck(frame.payload)
-                            if (ack != null) {
-                                acksReceived++
-                                pacing.onPaintAck(ack, SystemClock.elapsedRealtime())
-                                wakeLock.withLock { wakeCond.signalAll() }
+                        WebSocketServerUtil.OPCODE_CONTINUATION -> {
+                            val pending = fragBuf
+                            if (pending == null || fragOpcode < 0) {
+                                // Continuation without a pending first fragment: protocol error.
+                                protocolError()
+                                break
+                            }
+                            pending.write(frame.payload)
+                            if (pending.size() > MAX_RX_ASSEMBLY_BYTES) {
+                                oversizedFrame.set(true)
+                                stopped.set(true)
+                                break
+                            }
+                            if (frame.fin) {
+                                val complete = pending.toByteArray()
+                                fragBuf = null
+                                val op = fragOpcode
+                                fragOpcode = -1
+                                dispatchDataMessage(op, complete)
                             }
                         }
                     }

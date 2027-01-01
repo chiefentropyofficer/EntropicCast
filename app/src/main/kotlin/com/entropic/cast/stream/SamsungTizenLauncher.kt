@@ -342,7 +342,9 @@ object SamsungTizenLauncher {
         val nameB64 = Base64.encodeToString("EntropicCast".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         val keyBytes = ByteArray(16).also { rng.nextBytes(it) }
         val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
-        val tokenParam = if (token.isNotBlank()) "&token=$token" else ""
+        // Low-11: percent-encode the pairing token — a raw '+', '&', '%', or space in the
+        // token would corrupt the query string and trigger spurious unauthorized retries.
+        val tokenParam = if (token.isNotBlank()) "&token=" + java.net.URLEncoder.encode(token, "UTF-8") else ""
         val path = "/api/v2/channels/samsung.remote.control?name=$nameB64$tokenParam"
         val req = "GET $path HTTP/1.1\r\n" +
             "Host: $host:$port\r\n" +
@@ -354,11 +356,19 @@ object SamsungTizenLauncher {
         out.flush()
 
         val statusLine = readAsciiLine(input) ?: return false
+        var acceptHeader: String? = null
         while (true) {
             val line = readAsciiLine(input) ?: break
             if (line.isEmpty()) break
+            if (line.startsWith("Sec-WebSocket-Accept:", ignoreCase = true)) {
+                acceptHeader = line.substringAfter(':').trim()
+            }
         }
-        return statusLine.contains(" 101 ")
+        // Low-12: exact `HTTP/x.y 101` status parse (token split + int parse — not a
+        // "101" substring) and RFC 6455 §4.2.2 Sec-WebSocket-Accept verification
+        // (base64(SHA1(clientKey + magic GUID))); abort on mismatch.
+        if (!WebSocketServerUtil.isHttp101StatusLine(statusLine)) return false
+        return acceptHeader != null && acceptHeader == WebSocketServerUtil.computeAcceptKey(wsKey)
     }
 
     /** Writes a masked RFC 6455 client -> server frame (mandatory per RFC 6455 §5.1). */

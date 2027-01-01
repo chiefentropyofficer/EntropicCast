@@ -172,10 +172,24 @@ class RtspH264LiveServer(
         return url
     }
 
-    fun stop() {
+    fun stop() = stopInternal { true }
+
+    /** The RTSP listener's own generation token — independent of the HTTP server lease (H-2). */
+    fun currentGen(): Long = gen.get()
+
+    /**
+     * Stops the RTSP listener + hardware encoder iff [expectedGen] is still the current
+     * RTSP generation (H-2): a preempted session's stale token no-ops instead of killing
+     * the successor's live RTSP cast. The check and the stop transition are one
+     * [lifecycleLock] section, so this is atomic against a concurrent [start].
+     */
+    fun stopIfGen(expectedGen: Long) = stopInternal { gen.get() == expectedGen }
+
+    private fun stopInternal(decideUnderLock: () -> Boolean) {
         val wasRunning: Boolean
         val ss: ServerSocket?
         synchronized(lifecycleLock) {
+            if (!decideUnderLock()) return
             gen.incrementAndGet()
             wasRunning = running.getAndSet(false)
             ss = serverSocket

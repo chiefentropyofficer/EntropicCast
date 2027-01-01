@@ -261,7 +261,6 @@ class HlsStreamProducer(
                     val bitrateMode = videoPlan?.bitrateMode ?: MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
                     val wantScreen = (videoPlan == null || videoPlan.captureSource == CaptureSource.LIVE_SCREEN) &&
                         captureHub?.isActive() == true
-                    val framesPerSegment = fps * segmentDurationSec
                     val defaultLevel = if (width > 1280 || height > 720) {
                         MediaCodecInfo.CodecProfileLevel.AVCLevel41
                     } else {
@@ -369,8 +368,11 @@ class HlsStreamProducer(
                             putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
                         }
                         var cachedCodecConfig: ByteArray? = null
+                        // M-3: held overtime AUs now flush into the NEW segment via
+                        // [SegmentCutPolicy] (the overtime segment finalizes without them),
+                        // so no published segment exceeds its declared EXTINF/TARGETDURATION.
+                        val cutPolicy = SegmentCutPolicy(segTargetMs, holdBoundFrames = fps * 2)
                         val overtimeHold = ArrayList<Triple<ByteArray, Long, Boolean>>()
-                        var holdingOvertime = false
 
                         fun finalizeSegment() {
                             if (segFrames <= 0) return
@@ -408,7 +410,7 @@ class HlsStreamProducer(
                                     audioIndex++
                                 }
                             }
-                            if ((segFrames > 0 || holdingOvertime) && !syncRequestedForSeg && (nowMs - segStartMs) >= (segTargetMs - 80L).coerceAtLeast(200L)) {
+                            if ((segFrames > 0 || cutPolicy.isHolding) && !syncRequestedForSeg && (nowMs - segStartMs) >= (segTargetMs - 80L).coerceAtLeast(200L)) {
                                 syncRequestedForSeg = true
                                 runCatching { enc.setParameters(syncReqBundle) }
                             }
@@ -448,44 +450,43 @@ class HlsStreamProducer(
                                                     System.arraycopy(nalData, 0, it, csd.size, nalData.size)
                                                 }
                                             }
-                                            // M-9(b): a segment must never begin with a non-key AU.
-                                            // When the forced-cut timeout hits on a P-frame, hold incoming
-                                            // frames (bounded ~2s) and only finalize once the next IDR
-                                            // arrives so the fresh segment starts with that keyframe.
+                                            // M-9(b)/M-2/M-3: a segment must never begin with a non-key AU;
+                                            // the cut decision is delegated to the pure SegmentCutPolicy so
+                                            // the capture and test-pattern paths share identical semantics.
                                             var muxThisAu = true
-                                            if (segFrames > 0 && !isKey && elapsedSegMs >= segTargetMs + 1200L) {
-                                                holdingOvertime = true
-                                            }
-                                            if (holdingOvertime) {
-                                                muxThisAu = false
-                                                if (isKey) {
-                                                    if (segFrames > 0) {
-                                                        for (held in overtimeHold) {
-                                                            if (held.third) muxer.writePatAndPmt()
-                                                            muxer.writeAccessUnit(held.first, isKeyframe = held.third, fps = fps, explicitPtsTick = held.second)
-                                                        }
-                                                        overtimeHold.clear()
-                                                        finalizeSegment()
-                                                    } else {
-                                                        // Segment already cut at the hold bound: these
-                                                        // pre-IDR AUs are orphaned mid-GOP frames — drop.
-                                                        overtimeHold.clear()
-                                                    }
-                                                    holdingOvertime = false
-                                                    muxThisAu = true
-                                                } else if (overtimeHold.size < fps * 2) {
+                                            when (cutPolicy.decide(isKey, elapsedSegMs, segFrames)) {
+                                                SegmentCutPolicy.Plan.MUX -> {}
+                                                SegmentCutPolicy.Plan.HOLD -> {
+                                                    muxThisAu = false
                                                     overtimeHold.add(Triple(nalData, explicitPts, isKey))
-                                                } else if (segFrames > 0) {
+                                                }
+                                                SegmentCutPolicy.Plan.CUT_THEN_MUX -> finalizeSegment()
+                                                SegmentCutPolicy.Plan.CUT_FLUSH_HELD_THEN_MUX -> {
+                                                    // M-3: the overtime segment finalizes WITHOUT the held
+                                                    // frames; they flush into the NEW segment ahead of this
+                                                    // anchoring IDR. Their PTS continues the old segment's
+                                                    // timeline, so the boundary stays gapless.
+                                                    finalizeSegment()
+                                                    for (held in overtimeHold) {
+                                                        if (held.third) muxer.writePatAndPmt()
+                                                        muxer.writeAccessUnit(held.first, isKeyframe = held.third, fps = fps, explicitPtsTick = held.second)
+                                                        segFrames++
+                                                    }
+                                                    overtimeHold.clear()
+                                                }
+                                                SegmentCutPolicy.Plan.DROP_HELD_THEN_MUX -> {
+                                                    // Segment already cut at the hold bound: these pre-IDR
+                                                    // AUs are orphaned mid-GOP frames — drop.
+                                                    overtimeHold.clear()
+                                                }
+                                                SegmentCutPolicy.Plan.CUT_DROP_HELD_KEEP_HOLDING -> {
                                                     // No IDR within the ~2s bound: drop held mid-GOP frames,
                                                     // cut, and keep holding so the next segment stays empty
                                                     // until a keyframe starts it.
                                                     overtimeHold.clear()
                                                     finalizeSegment()
-                                                } else {
-                                                    overtimeHold.clear()
                                                 }
-                                            } else if (segFrames > 0 && isKey && elapsedSegMs >= (segTargetMs - 100L).coerceAtLeast(300L)) {
-                                                finalizeSegment()
+                                                SegmentCutPolicy.Plan.DROP_HELD_KEEP_HOLDING -> overtimeHold.clear()
                                             }
                                             if (muxThisAu) {
                                                 if (isKey) muxer.writePatAndPmt()
@@ -499,67 +500,36 @@ class HlsStreamProducer(
                             }
                         }
                     } else {
-                        while (isCurrent()) {
-                            val segStream = ByteArrayOutputStream()
-                            val muxer = MpegTsMuxer(
-                                segStream,
-                                initialVideoPts = globalVideoPts,
-                                initialAudioPtsF = globalAudioPtsF,
-                                initialCcVideo = globalCcVideo,
-                                initialCcAudio = globalCcAudio
-                            ).apply { writePatAndPmt() }
+                        // M-2: the test-pattern path cuts segments on IDR-anchored MUXED
+                        // frame counts through the same [SegmentCutPolicy] as the capture
+                        // path (keyframe-anchored cut window + bounded forced-cut hold),
+                        // NOT on the raw draw-iteration count — an encoder burst or lag can
+                        // no longer shift the cut point off the encoder's IDR phase and
+                        // start a published segment mid-GOP.
+                        var segStream = ByteArrayOutputStream()
+                        var muxer = MpegTsMuxer(
+                            segStream,
+                            initialVideoPts = globalVideoPts,
+                            initialAudioPtsF = globalAudioPtsF,
+                            initialCcVideo = globalCcVideo,
+                            initialCcAudio = globalCcAudio
+                        ).apply { writePatAndPmt() }
+                        var segStartMs = SystemClock.elapsedRealtime()
+                        var segFrames = 0
+                        var syncRequestedForSeg = false
+                        val segTargetMs = segmentDurationSec * 1000L
+                        val syncReqBundle = Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        }
+                        val cutPolicy = SegmentCutPolicy(segTargetMs, holdBoundFrames = fps * 2)
+                        val heldAus = ArrayList<Pair<ByteArray, Boolean>>()
 
-                            for (f in 0 until framesPerSegment) {
-                                if (!isCurrent()) break
-                                val dueAt = t0 + (1000L * frameIndex) / fps
-                                val waitMs = dueAt - SystemClock.elapsedRealtime()
-                                if (waitMs > 0) runCatching { Thread.sleep(waitMs) }
-                                if (!isCurrent()) break
-                                frameIndex++
-                                val audioNowMs = SystemClock.elapsedRealtime()
-                                while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
-                                    muxer.writeSilentAudioFrame()
-                                    audioIndex++
-                                }
-                                localSeq++
-                                val canvas = surf.lockHardwareCanvas()
-                                drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
-                                surf.unlockCanvasAndPost(canvas)
-
-                                var drained = false
-                                while (!drained && isCurrent()) {
-                                    val outIndex = enc.dequeueOutputBuffer(bufferInfo, 5_000)
-                                    when {
-                                        outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                                            SessionTimeline.state("HLS_ENC_FMT", "${enc.outputFormat}")
-                                        }
-                                        outIndex >= 0 -> {
-                                            val outBuf = enc.getOutputBuffer(outIndex)
-                                            if (outBuf != null && bufferInfo.size > 0) {
-                                                val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                                                if (!isConfig) {
-                                                    outBuf.position(bufferInfo.offset)
-                                                    outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                                    val nalData = ByteArray(bufferInfo.size)
-                                                    outBuf.get(nalData)
-                                                    val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                                                    if (isKey) muxer.writePatAndPmt()
-                                                    muxer.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
-                                                }
-                                            }
-                                            enc.releaseOutputBuffer(outIndex, false)
-                                        }
-                                        outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> drained = true
-                                    }
-                                }
-                            }
-
-                            if (!isCurrent()) break
+                        fun finalizeSegment() {
+                            if (segFrames <= 0) return
                             globalVideoPts = muxer.currentVideoPts
                             globalAudioPtsF = muxer.currentAudioPtsF
                             globalCcVideo = muxer.currentCcVideo
                             globalCcAudio = muxer.currentCcAudio
-
                             val segBytes = segStream.toByteArray()
                             synchronized(startLock) {
                                 if (sessionGen.get() == myGen) {
@@ -567,6 +537,99 @@ class HlsStreamProducer(
                                     hlsSegments[curSeq] = segBytes
                                     if (hlsSegments.size > 30) hlsSegments.remove(curSeq - 30)
                                     log(ProbeLevel.OK, "HLS", "Generated segment_$curSeq.ts (${segBytes.size}B, PTS: $globalVideoPts)")
+                                }
+                            }
+                            segStream = ByteArrayOutputStream()
+                            muxer = MpegTsMuxer(
+                                segStream,
+                                initialVideoPts = globalVideoPts,
+                                initialAudioPtsF = globalAudioPtsF,
+                                initialCcVideo = globalCcVideo,
+                                initialCcAudio = globalCcAudio
+                            ).apply { writePatAndPmt() }
+                            segStartMs = SystemClock.elapsedRealtime()
+                            segFrames = 0
+                            syncRequestedForSeg = false
+                        }
+
+                        while (isCurrent()) {
+                            val dueAt = t0 + (1000L * frameIndex) / fps
+                            val waitMs = dueAt - SystemClock.elapsedRealtime()
+                            if (waitMs > 0) runCatching { Thread.sleep(waitMs) }
+                            if (!isCurrent()) break
+                            frameIndex++
+                            val audioNowMs = SystemClock.elapsedRealtime()
+                            while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
+                                muxer.writeSilentAudioFrame()
+                                audioIndex++
+                            }
+                            localSeq++
+                            val canvas = surf.lockHardwareCanvas()
+                            drawLiveTestPattern(canvas, width, height, localSeq, renderPaint)
+                            surf.unlockCanvasAndPost(canvas)
+
+                            if ((segFrames > 0 || cutPolicy.isHolding) && !syncRequestedForSeg &&
+                                (audioNowMs - segStartMs) >= (segTargetMs - 80L).coerceAtLeast(200L)
+                            ) {
+                                syncRequestedForSeg = true
+                                runCatching { enc.setParameters(syncReqBundle) }
+                            }
+
+                            var drained = false
+                            while (!drained && isCurrent()) {
+                                val outIndex = enc.dequeueOutputBuffer(bufferInfo, 5_000)
+                                when {
+                                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                        SessionTimeline.state("HLS_ENC_FMT", "${enc.outputFormat}")
+                                    }
+                                    outIndex >= 0 -> {
+                                        val outBuf = enc.getOutputBuffer(outIndex)
+                                        if (outBuf != null && bufferInfo.size > 0) {
+                                            val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                            if (!isConfig) {
+                                                outBuf.position(bufferInfo.offset)
+                                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                                val nalData = ByteArray(bufferInfo.size)
+                                                outBuf.get(nalData)
+                                                val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                                val elapsedSegMs = SystemClock.elapsedRealtime() - segStartMs
+                                                var muxThisAu = true
+                                                when (cutPolicy.decide(isKey, elapsedSegMs, segFrames)) {
+                                                    SegmentCutPolicy.Plan.MUX -> {}
+                                                    SegmentCutPolicy.Plan.HOLD -> {
+                                                        muxThisAu = false
+                                                        heldAus.add(nalData to isKey)
+                                                    }
+                                                    SegmentCutPolicy.Plan.CUT_THEN_MUX -> finalizeSegment()
+                                                    SegmentCutPolicy.Plan.CUT_FLUSH_HELD_THEN_MUX -> {
+                                                        // M-3: finalize the overtime segment without the
+                                                        // held frames, then flush them into the NEW segment
+                                                        // ahead of this anchoring IDR.
+                                                        finalizeSegment()
+                                                        for (held in heldAus) {
+                                                            if (held.second) muxer.writePatAndPmt()
+                                                            muxer.writeAccessUnit(held.first, isKeyframe = held.second, fps = fps)
+                                                            segFrames++
+                                                        }
+                                                        heldAus.clear()
+                                                    }
+                                                    SegmentCutPolicy.Plan.DROP_HELD_THEN_MUX -> heldAus.clear()
+                                                    SegmentCutPolicy.Plan.CUT_DROP_HELD_KEEP_HOLDING -> {
+                                                        heldAus.clear()
+                                                        finalizeSegment()
+                                                    }
+                                                    SegmentCutPolicy.Plan.DROP_HELD_KEEP_HOLDING -> heldAus.clear()
+                                                }
+                                                if (muxThisAu) {
+                                                    if (isKey) muxer.writePatAndPmt()
+                                                    muxer.writeAccessUnit(nalData, isKeyframe = isKey, fps = fps)
+                                                    segFrames++
+                                                }
+                                            }
+                                        }
+                                        enc.releaseOutputBuffer(outIndex, false)
+                                    }
+                                    outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> drained = true
                                 }
                             }
                         }

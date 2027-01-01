@@ -149,7 +149,6 @@ object RtpH264Packetizer {
                 val nalType = nalHdr and 0x1F
                 val maxFragPayload = mtu - 2
                 var off = 1
-                val totalRemaining = nal.size - 1
                 var isFirst = true
                 while (off < nal.size) {
                     val chunkLen = minOf(maxFragPayload, nal.size - off)
@@ -170,7 +169,6 @@ object RtpH264Packetizer {
                     seq = (seq + 1) and 0xFFFF
                     off += chunkLen
                     isFirst = false
-                    if (totalRemaining <= 0) break
                 }
             }
         }

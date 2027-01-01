@@ -36,12 +36,34 @@ internal class ConduitSession(
     private val abortSent = AtomicBoolean(false)
     private val launched = AtomicBoolean(false)
 
+    // Low-6: the launch decision and the control-channel close decision share ONE lock, so
+    // stop() can never observe launched=false while the launcher sits between its
+    // killed-check and the launch claim (which previously left the TV control channel
+    // open after preemption).
+    private val launchDecisionLock = Any()
+
     fun wasKilled(): Boolean = killed.get()
-    fun markLaunched() { launched.set(true) }
+
+    /**
+     * Claims the TV control-channel launch under [launchDecisionLock]. Returns false —
+     * changing nothing — when a concurrent [stop] already killed the session; the caller
+     * must then abort WITHOUT opening the TV control channel, because the stop side owns
+     * the close decision exclusively.
+     */
+    fun tryMarkLaunched(): Boolean = synchronized(launchDecisionLock) {
+        if (killed.get()) {
+            false
+        } else {
+            launched.set(true)
+            true
+        }
+    }
 
     override fun stop() {
         if (!killed.compareAndSet(false, true)) return
-        val shouldCloseControl = (launched.get() || driver.isControlAlive()) && abortSent.compareAndSet(false, true)
+        val shouldCloseControl = synchronized(launchDecisionLock) {
+            (launched.get() || driver.isControlAlive()) && abortSent.compareAndSet(false, true)
+        }
         Thread({
             if (shouldCloseControl) {
                 runCatching { driver.close() }
@@ -52,7 +74,10 @@ internal class ConduitSession(
     }
 
     override fun sendAbortToReceiver(reason: String) {
-        if ((launched.get() || driver.isControlAlive()) && abortSent.compareAndSet(false, true)) {
+        val shouldClose = synchronized(launchDecisionLock) {
+            (launched.get() || driver.isControlAlive()) && abortSent.compareAndSet(false, true)
+        }
+        if (shouldClose) {
             Thread({
                 SessionTimeline.state("CONDUIT_ABORT", "driver=${driver.tag} reason=$reason")
                 runCatching { driver.close() }

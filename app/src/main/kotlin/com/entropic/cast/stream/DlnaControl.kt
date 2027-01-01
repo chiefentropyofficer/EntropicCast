@@ -18,7 +18,7 @@ class DlnaControl(
     private val isServerRunning: () -> Boolean,
     private val ensureServerRunning: (Int) -> Long,
     private val stopServerIfGen: (Long) -> Unit = {},
-    private val getServerGen: () -> Long = { 0L },
+    private val acquireServerGen: () -> Long = { 0L },
     private val getLocalPort: () -> Int,
     private val getLocalIpForTarget: (String) -> String,
     private val getClientFetchCount: () -> Long,
@@ -26,7 +26,8 @@ class DlnaControl(
     private val onLog: (ProbeLogEntry) -> Unit,
     private val refreshAvTransportUrl: (String) -> String? = { null },
     private val startRtspServer: (String, Int, com.entropic.cast.conduit.VideoPlan, ScreenCaptureHub?) -> String? = { _, _, _, _ -> null },
-    private val stopRtspServer: () -> Unit = {},
+    private val stopRtspIfGen: (Long) -> Unit = {},
+    private val getRtspGen: () -> Long = { 0L },
     private val getRtspClientConnectCount: () -> Int = { 0 }
 ) {
     private val dlnaMonitor = DlnaMonitor(onLog)
@@ -81,6 +82,7 @@ class DlnaControl(
         ir: CastPipelineIR,
         captureHub: ScreenCaptureHub?,
         onServerGenOwned: ((Long) -> Unit)? = null,
+        onRtspGenOwned: ((Long) -> Unit)? = null,
         onDone: (Boolean, String) -> Unit
     ) {
         val targetHost = ir.link.targetHost
@@ -102,18 +104,33 @@ class DlnaControl(
                 }
 
                 var rtspUrl: String? = null
+                var myRtspGen = -1L
+                var myHttpGen = -1L
                 val rtspConnectsBefore = getRtspClientConnectCount()
                 if (isRtsp) {
                     log(ProbeLevel.INFO, "DLNA_RTSP", "Starting Realtime RTSP/RTP H.264 server on $phoneIp:${ir.talk.rtspServerPort}")
+                    // H-2: take the HTTP server lease FIRST — without starting the HTTP
+                    // server — so any preempted session's deferred stopServerIfGen no-ops
+                    // BEFORE our :8554 listener even exists (stopServer() force-stops
+                    // RTSP), while our own deferred stop still owns the HTTP lifecycle.
+                    myHttpGen = acquireServerGen()
                     rtspUrl = startRtspServer(phoneIp, ir.talk.rtspServerPort, ir.video, captureHub)
                     if (rtspUrl.isNullOrBlank()) {
+                        stopServerIfGen(myHttpGen)
                         log(ProbeLevel.FAIL, "DLNA_RTSP", "Failed to start local RTSP server")
                         onDone(false, "RTSP server failed to start")
                         return@execute
                     }
-                    onServerGenOwned?.invoke(getServerGen())
+                    // H-2: the RTSP listener carries its OWN generation token (the HTTP
+                    // lease can still be at its pre-start value when the HTTP server never
+                    // started) — record it so the session's deferred stop stops exactly
+                    // this listener + hardware encoder, while stale tokens no-op.
+                    myRtspGen = getRtspGen()
+                    onRtspGenOwned?.invoke(myRtspGen)
+                    onServerGenOwned?.invoke(myHttpGen)
                     if (!isMine()) {
-                        stopRtspServer()
+                        stopRtspIfGen(myRtspGen)
+                        stopServerIfGen(myHttpGen)
                         onDone(false, "RTSP session superseded")
                         return@execute
                     }
@@ -191,7 +208,7 @@ class DlnaControl(
                     }
                     runCatching { Thread.sleep(ir.talk.settleDelayMs) }
                     if (!isMine()) {
-                        if (isRtsp) stopRtspServer()
+                        if (isRtsp) stopRtspIfGen(myRtspGen)
                         onDone(false, "Cast stopped during pre-stop settle")
                         return@execute
                     }
@@ -219,7 +236,7 @@ class DlnaControl(
                         SessionTimeline.state("DLNA_REFRESH", "Refreshed AVTransport controlURL -> $freshUrl", connId)
                         log(ProbeLevel.OK, "DLNA_REFRESH", "Updated AVTransport URL -> $freshUrl; retrying SetAVTransportURI")
                         if (!isMine()) {
-                            if (isRtsp) stopRtspServer()
+                            if (isRtsp) stopRtspIfGen(myRtspGen)
                             onDone(false, "SetAVTransportURI aborted")
                             return@execute
                         }
@@ -231,7 +248,7 @@ class DlnaControl(
                             connId
                         )
                     } else if (reply.status <= 0) {
-                        if (isRtsp) stopRtspServer()
+                        if (isRtsp) stopRtspIfGen(myRtspGen)
                         val offlineMsg = "DLNA renderer offline on $targetHost (TV app closed UPnP service — return to TV home screen or re-probe)"
                         SessionTimeline.state("DLNA_OFFLINE", offlineMsg, connId)
                         log(ProbeLevel.FAIL, "DLNA_CAST", offlineMsg)
@@ -243,14 +260,14 @@ class DlnaControl(
                 var uriAttempt = 1
                 while (!reply.ok && uriAttempt < 2) {
                     if (!isMine()) {
-                        if (isRtsp) stopRtspServer()
+                        if (isRtsp) stopRtspIfGen(myRtspGen)
                         onDone(false, "SetAVTransportURI aborted - superseded")
                         return@execute
                     }
                     log(ProbeLevel.WARN, "SOAP", "SetAVTransportURI failed (err=${reply.errorCode ?: reply.status}) - retrying once in 1.5s")
                     runCatching { Thread.sleep(1500) }
                     if (!isMine()) {
-                        if (isRtsp) stopRtspServer()
+                        if (isRtsp) stopRtspIfGen(myRtspGen)
                         onDone(false, "SetAVTransportURI aborted")
                         return@execute
                     }
@@ -265,7 +282,7 @@ class DlnaControl(
                 }
                 if (!reply.ok) {
                     if (isRtsp) {
-                        stopRtspServer()
+                        stopRtspIfGen(myRtspGen)
                         SessionTimeline.state("RTSP_NO_CLIENT", "TV DLNA rejected rtsp:// URI (HTTP ${reply.status} err=${reply.errorCode})", connId)
                     }
                     onDone(false, "SetAVTransportURI rejected (HTTP ${reply.status}, err=${reply.errorCode ?: "none"})")
@@ -273,7 +290,7 @@ class DlnaControl(
                 }
                 runCatching { Thread.sleep(ir.talk.settleDelayMs) }
                 if (!isMine()) {
-                    if (isRtsp) stopRtspServer()
+                    if (isRtsp) stopRtspIfGen(myRtspGen)
                     onDone(false, "Play aborted - cast stopped")
                     return@execute
                 }
@@ -348,7 +365,7 @@ class DlnaControl(
                         val noRtspMsg = "TV DLNA did not connect to $streamUrl within 4.5s — advance to Live MPEG-TS"
                         SessionTimeline.state("RTSP_NO_CLIENT", noRtspMsg, connId)
                         log(ProbeLevel.WARN, "DLNA_RTSP", noRtspMsg)
-                        stopRtspServer()
+                        stopRtspIfGen(myRtspGen)
                         runCatching {
                             dlnaMonitor.postSoapLogged(
                                 ctrlUrl,
@@ -364,7 +381,7 @@ class DlnaControl(
                         log(ProbeLevel.OK, "DLNA_RTSP", "Receiver connected to $streamUrl — realtime RTP/H.264 mirror live!")
                     }
                 } else if (isRtsp && !playOk) {
-                    stopRtspServer()
+                    stopRtspIfGen(myRtspGen)
                     SessionTimeline.state("RTSP_NO_CLIENT", "TV DLNA Play rejected rtsp:// (HTTP ${playReply.status} err=${playReply.errorCode})", connId)
                 }
 
@@ -394,7 +411,9 @@ class DlnaControl(
                 )
             }
         }.onFailure { t ->
-            if (isRtsp) stopRtspServer()
+            // The executor rejected the task before it ran, so no server generation was
+            // ever acquired on our behalf — force-stopping the shared RTSP listener here
+            // could kill a successor's live cast (H-2).
             onDone(false, "DLNA executor unavailable: ${t.message}")
         }
     }
@@ -429,6 +448,7 @@ class DlnaControl(
         targetPort: Int = 60099,
         mode: String = "hls",
         controlUrlOverride: String? = null,
+        onServerGenOwned: ((Long) -> Unit)? = null,
         onDone: (Boolean, String) -> Unit
     ) {
         val myGen = dlnaGen.incrementAndGet()
@@ -447,8 +467,13 @@ class DlnaControl(
                     return@execute
                 }
                 log(ProbeLevel.INFO, "DLNA_CAST", "URL host $phoneIp picked for target subnet $targetHost")
-                ensureServerRunning(8088)
+                // C-1: the generation is read AFTER startServer returns (same-port reuse
+                // bumps the lease), recorded for the session's deferred stop, and the
+                // server self-stops when the session is superseded right after start.
+                val ownedGen = ensureServerRunning(8088)
+                onServerGenOwned?.invoke(ownedGen)
                 if (!isMine()) {
+                    stopServerIfGen(ownedGen)
                     onDone(false, "Stream server failed to start or superseded")
                     return@execute
                 }

@@ -278,7 +278,7 @@ class CastLauncher(
         }
         CastStreamHandler.Mode.HLS -> startDlna(host, "hls", CastStreamHandler.Mode.HLS, dlnaControlUrl)
         CastStreamHandler.Mode.MPEGTS -> startDlna(host, MuxProfile.MPEG_TS.modeKey, CastStreamHandler.Mode.MPEGTS, dlnaControlUrl)
-        CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo)
+        CastStreamHandler.Mode.AUDIT -> startAudit(host, linkInfo, dlnaControlUrl)
     }
 
     private fun validateTargetHost(host: String, tag: String): Boolean {
@@ -326,6 +326,11 @@ class CastLauncher(
                     return@Thread
                 }
                 handler.emit(ProbeLevel.INFO, driver.tag, "Local stream ready at $streamUrl")
+                // Low-6: claim the launch under the session's launch-decision lock BEFORE
+                // opening the TV control channel — if a concurrent stop() already decided
+                // the control-channel close, this aborts without ever touching the
+                // receiver (the stop side owns the close decision).
+                if (!session.tryMarkLaunched()) return@Thread
                 val (ok, detail) = driver.open(streamUrl) { !session.wasKilled() }
                 if (session.wasKilled()) {
                     if (ok) runCatching { driver.close() }
@@ -333,7 +338,6 @@ class CastLauncher(
                 }
                 onMasterLog(driver.tag, detail)
                 if (ok) {
-                    session.markLaunched()
                     handler.emit(ProbeLevel.OK, driver.tag, detail)
                     onStartOutcome?.invoke(true, detail)
                 } else {
@@ -701,7 +705,7 @@ class CastLauncher(
         return true
     }
 
-    private fun startAudit(host: String, linkInfo: String): Boolean {
+    private fun startAudit(host: String, linkInfo: String, dlnaControlUrl: String? = null): Boolean {
         if (!validateTargetHost(host, "AUDIT")) return false
         val ticket = handler.beginStart(CastStreamHandler.Mode.AUDIT, "audit run") ?: return false
         Thread({
@@ -710,7 +714,10 @@ class CastLauncher(
                 if (!ticket.stillValid) return@Thread
                 val session = AuditSession(audit)
                 if (!handler.activate(ticket, session)) return@Thread
-                audit.run(host, linkInfo)
+                // M-17: forward the probe-resolved AVTransport control URL (if any) so the
+                // audit's TS/HLS steps and Stop target the actual control endpoint instead
+                // of the hardcoded Andowl Q-713 :60099 default.
+                audit.run(host, linkInfo, dlnaControlUrl)
                 if (!audit.isBusy()) handler.stopMode(CastStreamHandler.Mode.AUDIT, "audit refused to start (busy or empty target)")
             } catch (t: Throwable) {
                 handler.abandon(ticket, "audit start error: ${t.message}")
@@ -1016,6 +1023,12 @@ private class DlnaSession(
     private val killed = AtomicBoolean(false)
     private val abortSent = AtomicBoolean(false)
     private val ownedServerGen = java.util.concurrent.atomic.AtomicLong(-1L)
+
+    // H-2: the RTSP listener + hardware encoder generation owned by this session (RTSP
+    // pipelines only; -1 while unknown). Recorded at RTSP setup via onRtspGenOwned —
+    // NEVER piggybacked on the HTTP server lease, which can still be at its pre-start
+    // value when the HTTP server never started.
+    private val ownedRtspGen = java.util.concurrent.atomic.AtomicLong(-1L)
     private val startDeadlineMs = System.currentTimeMillis() + START_GRACE_MS
 
     fun wasKilled(): Boolean = killed.get()
@@ -1026,19 +1039,24 @@ private class DlnaSession(
             ir = ir,
             captureHub = captureHub,
             onServerGenOwned = { gen -> ownedServerGen.set(gen) },
+            onRtspGenOwned = { gen -> ownedRtspGen.set(gen) },
             onDone = onDone
         )
     }
 
     fun start(modeKey: String, onDone: (Boolean, String) -> Unit) {
         if (killed.get()) return
-        ownedServerGen.set(server.currentServerGen())
-        server.pushDlnaTestCast(targetHost, mode = modeKey, controlUrlOverride = controlUrlOverride, onDone = onDone)
+        server.pushDlnaTestCast(
+            targetHost = targetHost,
+            mode = modeKey,
+            controlUrlOverride = controlUrlOverride,
+            onServerGenOwned = { gen -> ownedServerGen.set(gen) },
+            onDone = onDone
+        )
     }
 
     override fun stop() {
         if (!killed.compareAndSet(false, true)) return
-        val preGen = ownedServerGen.get().let { if (it >= 0L) it else server.currentServerGen() }
         server.stopDlnaMonitoringOnly()
         val doStopSoap = abortSent.compareAndSet(false, true)
         Thread({
@@ -1046,8 +1064,16 @@ private class DlnaSession(
                 runCatching { server.sendDlnaStopSync(targetHost, controlUrlOverride = controlUrlOverride) }
                 runCatching { Thread.sleep(120L) }
             }
-            val finalGen = ownedServerGen.get().let { if (it >= 0L) it else preGen }
-            server.stopServerIfGen(finalGen)
+            // C-1/H-2: stop ONLY what this session's tokens own, each read after the
+            // owning start returned. A preempted session's tokens are stale by then (the
+            // successor acquired strictly newer generations at its own setup), so these
+            // no-op instead of killing the successor's live cast; if no callback ever
+            // fired the DLNA task's own isMine guards already self-stopped its servers,
+            // so there is deliberately no currentGen fallback here.
+            val rtspGen = ownedRtspGen.get()
+            if (rtspGen >= 0L) server.stopRtspIfGen(rtspGen)
+            val httpGen = ownedServerGen.get()
+            if (httpGen >= 0L) server.stopServerIfGen(httpGen)
         }, "dlna-graceful-stop").apply { isDaemon = true; start() }
     }
 

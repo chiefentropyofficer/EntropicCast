@@ -316,7 +316,49 @@ object QrMatrixEncoder {
                 }
             }
         }
+        // Rule 3 (Low-18/ISO 18004): finder-like 1011101 runs with >= 4 light modules
+        // immediately before or after (the finder's 1:1:3:1:1 signature plus its light
+        // separator), in rows AND columns: +40 per occurrence.
+        penalty += countFinderLikePatterns(size, m) * 40
+        // Rule 4 (Low-18/ISO 18004): dark-ratio deviation from 50%.
+        val darkCount = m.count { it }
+        val total = size * size
+        // k = ceil(|dark*20 - total*10| / total) - 1, penalty k*10 — evaluated in exact
+        // integer math ((diff - 1) / total == ceil(diff / total) - 1 for diff > 0, and the
+        // coerceAtLeast covers the perfect-50% case where the raw expression is -1).
+        val darkRatioDiff = kotlin.math.abs(darkCount * 20L - total * 10L)
+        val k = ((darkRatioDiff - 1L) / total).coerceAtLeast(0L)
+        penalty += (k * 10L).toInt()
         return penalty
+    }
+
+    /**
+     * ISO/IEC 18004 mask rule 3 (Low-18): counts `1011101` runs — rows AND columns —
+     * with at least 4 light modules immediately before or after them, +40 per occurrence.
+     */
+    private fun countFinderLikePatterns(size: Int, m: BooleanArray): Int {
+        var count = 0
+        for (line in 0 until size) {
+            // Row `line`
+            count += countFinderLikeRuns(size) { x -> m[line * size + x] }
+            // Column `line`
+            count += countFinderLikeRuns(size) { y -> m[y * size + line] }
+        }
+        return count
+    }
+
+    private fun countFinderLikeRuns(len: Int, at: (Int) -> Boolean): Int {
+        var count = 0
+        var i = 0
+        while (i + 7 <= len) {
+            if (at(i) && !at(i + 1) && at(i + 2) && at(i + 3) && at(i + 4) && !at(i + 5) && at(i + 6)) {
+                val lightBefore = i >= 4 && !at(i - 4) && !at(i - 3) && !at(i - 2) && !at(i - 1)
+                val lightAfter = i + 10 < len && !at(i + 7) && !at(i + 8) && !at(i + 9) && !at(i + 10)
+                if (lightBefore || lightAfter) count++
+            }
+            i++
+        }
+        return count
     }
 
     private class BitBuffer {

@@ -45,7 +45,11 @@ class TestStreamServer(
     private val lifecycleLock = Any()
     private val tsHandoffLock = ReentrantLock()
     private val tsHandoffCond = tsHandoffLock.newCondition()
-    private val serverGen = AtomicLong(0)
+    // C-1/H-2/Low-7: the monotonic lease hands the stop authorization to whichever session
+    // started OR REUSED the server last; the epoch guards only the accept-loop/bind-thread
+    // identity, so a same-port lease handoff never disturbs the running listener.
+    private val serverLease = ServerLease()
+    private val serverEpoch = AtomicLong(0)
     private val running = AtomicBoolean(false)
     private val tsEncoderBusy = AtomicBoolean(false)
     private val clientFetchCount = AtomicLong(0L)
@@ -76,18 +80,19 @@ class TestStreamServer(
         executor = executor,
         isServerRunning = { running.get() || rtspServer.isRunning() },
         ensureServerRunning = { desiredPort ->
-            if (!running.get() || localPort != desiredPort) {
-                if (running.get() && localPort != desiredPort) stopServer()
-                startServer(desiredPort)
-            }
+            if (running.get() && localPort != desiredPort) stopServer()
+            // C-1: always (re)enter startServer — same-port reuse atomically hands the
+            // lease to this session, so the returned generation is strictly newer than
+            // any preempted session's and that session's deferred stop no-ops.
+            startServer(desiredPort)
             val latch = bindLatch
             if (latch != null) {
                 runCatching { latch.await(2_000, TimeUnit.MILLISECONDS) }
             }
-            serverGen.get()
+            serverLease.currentGen()
         },
         stopServerIfGen = { gen -> stopServerIfGen(gen) },
-        getServerGen = { serverGen.get() },
+        acquireServerGen = { acquireServerGen() },
         getLocalPort = { localPort },
         getLocalIpForTarget = { target -> getLocalIpAddressForTarget(target) },
         getClientFetchCount = { clientFetchCount.get() },
@@ -100,7 +105,8 @@ class TestStreamServer(
         startRtspServer = { ip, port, videoPlan, capHub ->
             rtspServer.start(ip, port, videoPlan, capHub)
         },
-        stopRtspServer = { rtspServer.stop() },
+        stopRtspIfGen = { gen -> rtspServer.stopIfGen(gen) },
+        getRtspGen = { rtspServer.currentGen() },
         getRtspClientConnectCount = { rtspServer.clientConnectCount() }
     )
 
@@ -112,11 +118,22 @@ class TestStreamServer(
 
     fun startServer(port: Int = 8088): String {
         val myGen: Long
+        val myEpoch: Long
         val myLatch: CountDownLatch
         synchronized(lifecycleLock) {
-            if (running.get() && localPort == port) return getLocalIpAddress()
+            if (running.get() && localPort == port) {
+                // C-1: a caller REUSING the already-running same-port server must still
+                // atomically bump the lease — the preempting session now owns a strictly
+                // newer generation than the session it preempted, so that session's
+                // deferred stopServerIfGen(oldGen) no-ops instead of killing this
+                // still-running server out from under the live cast. The accept loop and
+                // bind latch are untouched (a reuser may await an in-flight bind).
+                serverLease.acquire()
+                return getLocalIpAddress()
+            }
             running.set(true)
-            myGen = serverGen.incrementAndGet()
+            myGen = serverLease.acquire()
+            myEpoch = serverEpoch.incrementAndGet()
             myLatch = CountDownLatch(1)
             bindLatch = myLatch
             localPort = port
@@ -132,7 +149,7 @@ class TestStreamServer(
                     }
                     ss = bound
                     synchronized(lifecycleLock) {
-                        if (serverGen.get() != myGen) {
+                        if (serverEpoch.get() != myEpoch) {
                             runCatching { bound.close() }
                             return@execute
                         }
@@ -140,7 +157,7 @@ class TestStreamServer(
                     }
                     myLatch.countDown()
                     log(ProbeLevel.OK, "HTTP_SRV", "Stream server listening on port $localPort")
-                    while (running.get() && serverGen.get() == myGen) {
+                    while (running.get() && serverEpoch.get() == myEpoch) {
                         val client = runCatching { bound.accept() }.getOrNull() ?: break
                         val dispatched = runCatching {
                             executor.execute { handleClient(client) }
@@ -150,7 +167,7 @@ class TestStreamServer(
                         }
                     }
                 } catch (t: Throwable) {
-                    if (running.get() && serverGen.get() == myGen) {
+                    if (running.get() && serverEpoch.get() == myEpoch) {
                         SessionTimeline.err("HTTP_SRV", "Server error", t)
                         log(ProbeLevel.FAIL, "HTTP_SRV", "Server error: ${t.message}")
                     }
@@ -158,7 +175,7 @@ class TestStreamServer(
                     myLatch.countDown()
                     runCatching { ss?.close() }
                     synchronized(lifecycleLock) {
-                        if (serverGen.get() == myGen) {
+                        if (serverEpoch.get() == myEpoch) {
                             running.set(false)
                             serverSocket = null
                         }
@@ -168,7 +185,7 @@ class TestStreamServer(
         }.onFailure { t ->
             myLatch.countDown()
             synchronized(lifecycleLock) {
-                if (serverGen.get() == myGen) {
+                if (serverEpoch.get() == myEpoch) {
                     running.set(false)
                     serverSocket = null
                 }
@@ -178,7 +195,23 @@ class TestStreamServer(
         return getLocalIpAddress()
     }
 
-    fun currentServerGen(): Long = serverGen.get()
+    fun currentServerGen(): Long = serverLease.currentGen()
+
+    /**
+     * Hands the HTTP server lease to the calling session WITHOUT starting or disturbing
+     * the server (H-2: DLNA-RTSP sessions take it over before starting the :8554 listener
+     * so a preempted HTTP session's deferred stopServerIfGen no-ops, and their own
+     * deferred stop still owns the HTTP server lifecycle they inherited).
+     */
+    fun acquireServerGen(): Long = synchronized(lifecycleLock) { serverLease.acquire() }
+
+    /** The RTSP listener's own generation token — independent of the HTTP server lease (H-2). */
+    fun currentRtspGen(): Long = rtspServer.currentGen()
+
+    /** Stops the RTSP listener + hardware encoder iff [gen] is still its current generation (H-2). */
+    fun stopRtspIfGen(gen: Long) {
+        rtspServer.stopIfGen(gen)
+    }
 
     fun stopDlnaMonitoringOnly() {
         dlna.stopMonitoring()
@@ -188,26 +221,32 @@ class TestStreamServer(
         dlna.sendDlnaStopSync(targetHost, targetPort, controlUrlOverride)
 
     fun stopServerIfGen(expectedGen: Long) {
-        if (serverGen.get() == expectedGen) {
-            stopServer()
-        }
+        // Low-7/C-1: the generation check and the stop's lifecycle transition are ONE
+        // atomic lifecycleLock section — no window in which a concurrent start installs a
+        // fresh server that this stale check then kills.
+        stopServerUnderLifecycleLock { serverLease.invalidateIfCurrent(expectedGen) }
     }
 
     fun stopServer() {
+        stopServerUnderLifecycleLock { serverLease.acquire(); true }
+    }
+
+    private fun stopServerUnderLifecycleLock(decideUnderLock: () -> Boolean) {
+        val ss: ServerSocket?
+        val wasRunning: Boolean
+        synchronized(lifecycleLock) {
+            if (!decideUnderLock()) return
+            wasRunning = running.getAndSet(false)
+            ss = serverSocket
+            serverSocket = null
+            serverEpoch.incrementAndGet()
+            bindLatch?.countDown()
+        }
         hls.stop()
         rtspServer.stop()
         dlna.stopMonitoring()
         activePipelineIr = null
         activeCaptureHub = null
-        val ss: ServerSocket?
-        val wasRunning: Boolean
-        synchronized(lifecycleLock) {
-            serverGen.incrementAndGet()
-            wasRunning = running.getAndSet(false)
-            ss = serverSocket
-            serverSocket = null
-            bindLatch?.countDown()
-        }
         runCatching { ss?.close() }
         val clients = activeClientSockets.toList()
         activeClientSockets.clear()
@@ -235,17 +274,18 @@ class TestStreamServer(
         val phoneIp = getLocalIpAddressForTarget(ir.link.targetHost)
         if (phoneIp.isBlank()) return null
         val desiredPort = ir.send.httpPort
-        if (!running.get() || localPort != desiredPort) {
-            if (running.get() && localPort != desiredPort) stopServer()
-            startServer(desiredPort)
-        }
+        if (running.get() && localPort != desiredPort) stopServer()
+        // C-1: always (re)enter startServer — same-port reuse atomically hands the lease
+        // to this session, so the returned gen is strictly newer than any preempted
+        // session's and its deferred stopServerIfGen no-ops.
+        startServer(desiredPort)
         bindLatch?.let { runCatching { it.await(2_000, TimeUnit.MILLISECONDS) } }
         if (!running.get()) return null
         activePipelineIr = ir
         activeCaptureHub = captureHub
         val path = ir.pack.streamPath.takeIf { it == "/direct" || it == "/cast" || it == "/live.mjpeg" } ?: "/direct"
         val url = "http://$phoneIp:$localPort$path"
-        return url to serverGen.get()
+        return url to serverLease.currentGen()
     }
 
     /** Starts the local HTTP server + HLS segmenter for Cast v2 (CC1AD845) / Roku ECP and returns `(streamUrl, serverGen)`. */
@@ -253,10 +293,11 @@ class TestStreamServer(
         val phoneIp = getLocalIpAddressForTarget(ir.link.targetHost)
         if (phoneIp.isBlank()) return null
         val desiredPort = ir.send.httpPort
-        if (!running.get() || localPort != desiredPort) {
-            if (running.get() && localPort != desiredPort) stopServer()
-            startServer(desiredPort)
-        }
+        if (running.get() && localPort != desiredPort) stopServer()
+        // C-1: always (re)enter startServer — same-port reuse atomically hands the lease
+        // to this session, so the returned gen is strictly newer than any preempted
+        // session's and its deferred stopServerIfGen no-ops.
+        startServer(desiredPort)
         bindLatch?.let { runCatching { it.await(2_000, TimeUnit.MILLISECONDS) } }
         if (!running.get()) return null
         activePipelineIr = ir
@@ -273,18 +314,19 @@ class TestStreamServer(
             if (!running.get()) return null
         }
         val path = ir.pack.streamPath.ifBlank { "/live.m3u8" }
-        return "http://$phoneIp:$localPort$path" to serverGen.get()
+        return "http://$phoneIp:$localPort$path" to serverLease.currentGen()
     }
 
     fun pushPipelineCast(
         ir: CastPipelineIR,
         captureHub: ScreenCaptureHub?,
         onServerGenOwned: ((Long) -> Unit)? = null,
+        onRtspGenOwned: ((Long) -> Unit)? = null,
         onDone: (Boolean, String) -> Unit
     ) {
         activePipelineIr = ir
         activeCaptureHub = captureHub
-        dlna.pushPipelineCast(ir, captureHub, onServerGenOwned, onDone)
+        dlna.pushPipelineCast(ir, captureHub, onServerGenOwned, onRtspGenOwned, onDone)
     }
 
     fun pushDlnaTestCast(
@@ -292,11 +334,12 @@ class TestStreamServer(
         targetPort: Int = 60099,
         mode: String = "hls",
         controlUrlOverride: String? = null,
+        onServerGenOwned: ((Long) -> Unit)? = null,
         onDone: (Boolean, String) -> Unit
     ) {
         activePipelineIr = null
         activeCaptureHub = null
-        dlna.pushDlnaTestCast(targetHost, targetPort, mode, controlUrlOverride, onDone)
+        dlna.pushDlnaTestCast(targetHost, targetPort, mode, controlUrlOverride, onServerGenOwned, onDone)
     }
 
     private fun readAsciiLine(input: java.io.InputStream): String? {
@@ -326,12 +369,24 @@ class TestStreamServer(
                 val parts = reqLine.trim().split(WHITESPACE_RX)
                 val method = parts.getOrNull(0)?.uppercase(Locale.ROOT).orEmpty()
                 val rawTarget = parts.getOrNull(1).orEmpty()
-                val path = rawTarget.substringBefore('?')
+                // Low-8: RFC 7230 §5.3.2 absolute-form request targets (some UPnP stacks
+                // emit "GET http://host:8088/live.ts HTTP/1.1") — strip scheme+authority
+                // and keep path+query; origin-form targets pass through untouched.
+                val normalizedTarget = if (rawTarget.startsWith("http://", ignoreCase = true) ||
+                    rawTarget.startsWith("https://", ignoreCase = true)
+                ) {
+                    val afterAuthority = rawTarget.substringAfter("://").substringAfter('/', "")
+                    "/$afterAuthority"
+                } else {
+                    rawTarget
+                }
+                val path = normalizedTarget.substringBefore('?')
                 val isHead = method == "HEAD"
                 clientFetchCount.incrementAndGet()
                 log(ProbeLevel.OK, "HTTP_SRV", "Client $remote:$srcPort requested: $reqLine")
                 var rangeStart = -1L
                 var rangeEnd = -1L
+                var suffixRangeLen = -1L
                 var wsKey = ""
                 var wsVersion = ""
                 var isWsUpgrade = false
@@ -341,10 +396,22 @@ class TestStreamServer(
                     if (x.isEmpty()) break
                     headers.append(x).append(" | ")
                     if (x.startsWith("Range:", ignoreCase = true)) {
-                        val m = RANGE_START_RX.find(x)
-                        if (m != null) {
-                            rangeStart = m.groupValues[1].toLongOrNull() ?: -1L
-                            rangeEnd = m.groupValues.getOrNull(2)?.takeIf { it.isNotEmpty() }?.toLongOrNull() ?: -1L
+                        val rangeValue = x.substringAfter(':').trim()
+                        if (rangeValue.contains(',')) {
+                            // Low-9: multi-range requests are not supported — ignore the
+                            // Range entirely and answer 200 full (RFC 7233-lenient).
+                        } else {
+                            val m = RANGE_START_RX.find(rangeValue)
+                            val suffix = RANGE_SUFFIX_RX.find(rangeValue)
+                            if (m != null) {
+                                rangeStart = m.groupValues[1].toLongOrNull() ?: -1L
+                                rangeEnd = m.groupValues.getOrNull(2)?.takeIf { it.isNotEmpty() }?.toLongOrNull() ?: -1L
+                            } else if (suffix != null) {
+                                // Low-9: suffix range `bytes=-N` — served as a 206 synthetic
+                                // tail slice when the declared length is known and N fits the
+                                // synthetic-tail window; otherwise ignored (200 full).
+                                suffixRangeLen = suffix.groupValues[1].toLongOrNull() ?: -1L
+                            }
                         }
                     } else if (x.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
                         wsKey = x.substringAfter(':').trim()
@@ -541,6 +608,26 @@ class TestStreamServer(
                             else -> MuxProfile.MPEG_TS
                         }
                         val declaredLen = profile.declaredContentLengthBytes
+                        if (suffixRangeLen > 0L && declaredLen != null &&
+                            suffixRangeLen <= declaredLen && suffixRangeLen <= MAX_SYNTHETIC_TAIL_BYTES
+                        ) {
+                            // Low-9: suffix Range `bytes=-N` with a known declared length and N
+                            // inside the synthetic-tail window — serve the 206 slice
+                            // [declaredLen-N, declaredLen). Otherwise the Range is ignored
+                            // (200 full, RFC 7233-lenient).
+                            serveSyntheticTsRange(
+                                out = out,
+                                isHead = isHead,
+                                rangeStart = declaredLen - suffixRangeLen,
+                                effectiveEnd = declaredLen - 1L,
+                                declaredLen = declaredLen,
+                                path = path,
+                                remote = remote,
+                                srcPort = srcPort,
+                                connId = connId
+                            )
+                            return
+                        }
                         if (rangeStart > 0L) {
                             // Android Stagefright (TV-KD2) & Android 4.1 NuPlayer (Andowl) unconditionally probe
                             // the last 188KB-512KB of sized /stream.ts to calculate duration; serve a fast
@@ -554,31 +641,17 @@ class TestStreamServer(
                                 } else {
                                     declaredLen - 1L
                                 }
-                                val respLen = effectiveEnd - rangeStart + 1L
-                                val header = "HTTP/1.1 206 Partial Content\r\n" +
-                                    "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
-                                    "Content-Type: video/mp2t\r\n" +
-                                    "Accept-Ranges: bytes\r\n" +
-                                    "Content-Range: bytes $rangeStart-$effectiveEnd/$declaredLen\r\n" +
-                                    "Content-Length: $respLen\r\n" +
-                                    "TransferMode.dlna.org: Streaming\r\n" +
-                                    "Connection: close\r\n\r\n"
-                                SessionTimeline.tx(
-                                    "HTTP_RESP",
-                                    "206 Synthetic Tail Probe range=$rangeStart-$effectiveEnd/$declaredLen len=$respLen path=$path remote=$remote:$srcPort",
-                                    connId
+                                serveSyntheticTsRange(
+                                    out = out,
+                                    isHead = isHead,
+                                    rangeStart = rangeStart,
+                                    effectiveEnd = effectiveEnd,
+                                    declaredLen = declaredLen,
+                                    path = path,
+                                    remote = remote,
+                                    srcPort = srcPort,
+                                    connId = connId
                                 )
-                                log(
-                                    ProbeLevel.OK,
-                                    "MPEG_TS",
-                                    "Served 206 synthetic duration tail ($respLen B @ bytes=$rangeStart-) to $remote:$srcPort"
-                                )
-                                out.write(header.toByteArray(Charsets.US_ASCII))
-                                if (!isHead) {
-                                    MpegTsMuxer.writeSyntheticTailRange(out, rangeStart, effectiveEnd)
-                                } else {
-                                    out.flush()
-                                }
                                 return
                             }
                             val isSizedLiveResume = declaredLen != null && rangeStart < declaredLen
@@ -590,6 +663,7 @@ class TestStreamServer(
                                     ?.let { "Content-Range: bytes */$it\r\n" }.orEmpty()
                                 val resp = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
                                     "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
+                                    "Access-Control-Allow-Origin: *\r\n" +
                                     "Accept-Ranges: none\r\n" +
                                     contentRange +
                                     "Content-Length: 0\r\n" +
@@ -681,10 +755,55 @@ class TestStreamServer(
         return false
     }
 
+    /**
+     * Serves a fast synthetic 206 Partial Content slice of the sized MPEG-TS stream
+     * (PAT/PMT/1h PCR structure, no encoder spin-up) for Android Stagefright/NuPlayer
+     * tail duration probes (Low-9: also suffix `bytes=-N` ranges).
+     */
+    private fun serveSyntheticTsRange(
+        out: OutputStream,
+        isHead: Boolean,
+        rangeStart: Long,
+        effectiveEnd: Long,
+        declaredLen: Long,
+        path: String,
+        remote: String,
+        srcPort: Int,
+        connId: Int
+    ) {
+        val respLen = effectiveEnd - rangeStart + 1L
+        val header = "HTTP/1.1 206 Partial Content\r\n" +
+            "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
+            "Content-Type: video/mp2t\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Accept-Ranges: bytes\r\n" +
+            "Content-Range: bytes $rangeStart-$effectiveEnd/$declaredLen\r\n" +
+            "Content-Length: $respLen\r\n" +
+            "TransferMode.dlna.org: Streaming\r\n" +
+            "Connection: close\r\n\r\n"
+        SessionTimeline.tx(
+            "HTTP_RESP",
+            "206 Synthetic Tail Probe range=$rangeStart-$effectiveEnd/$declaredLen len=$respLen path=$path remote=$remote:$srcPort",
+            connId
+        )
+        log(
+            ProbeLevel.OK,
+            "MPEG_TS",
+            "Served 206 synthetic duration tail ($respLen B @ bytes=$rangeStart-) to $remote:$srcPort"
+        )
+        out.write(header.toByteArray(Charsets.US_ASCII))
+        if (!isHead) {
+            MpegTsMuxer.writeSyntheticTailRange(out, rangeStart, effectiveEnd)
+        } else {
+            out.flush()
+        }
+    }
+
     private fun serveBrowserDirectPage(out: OutputStream, isHeadOnly: Boolean) {
         val bytes = BROWSER_DIRECT_HTML.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 200 OK\r\n" +
             "Content-Type: text/html; charset=utf-8\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
             "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
             "Connection: close\r\n\r\n"
@@ -698,6 +817,7 @@ class TestStreamServer(
         val bytes = BROWSER_MSE_HTML.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 200 OK\r\n" +
             "Content-Type: text/html; charset=utf-8\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
             "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
             "Connection: close\r\n\r\n"
@@ -712,6 +832,7 @@ class TestStreamServer(
         val header = "HTTP/1.1 200 OK\r\n" +
             "Server: POSIX, UPnP/1.0, Intel MicroStack/1.0.2777\r\n" +
             "Content-Type: image/jpeg\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
             "Content-Length: ${jpegBytes.size}\r\n" +
             "Accept-Ranges: bytes\r\n" +
             "Connection: close\r\n\r\n"
@@ -736,7 +857,7 @@ class TestStreamServer(
     private fun serveIndexPage(out: OutputStream, isHeadOnly: Boolean) {
         val html = "<html><body><h2>EntropicCast Stream Server</h2><p><a href='/direct'>EntropicDirect Zero-Buffer Mirror</a> · <a href='/cast'>Low-Lat MSE Mirror</a> · <a href='/live.m3u8'>HLS Playlist</a> · <a href='/live.ts'>Live TS</a></p></body></html>"
         val bytes = html.toByteArray(Charsets.UTF_8)
-        val header = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        val header = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
         if (!isHeadOnly) out.write(bytes)
         out.flush()
@@ -799,6 +920,9 @@ class TestStreamServer(
     companion object {
         private val WHITESPACE_RX = Regex("\\s+")
         private val RANGE_START_RX = Regex("bytes\\s*=\\s*(\\d+)\\s*-\\s*(\\d*)", RegexOption.IGNORE_CASE)
+
+        // Low-9: RFC 7233 §2.1 suffix range `bytes=-N` (last N bytes).
+        private val RANGE_SUFFIX_RX = Regex("bytes\\s*=\\s*-\\s*(\\d+)", RegexOption.IGNORE_CASE)
         private const val MAX_SYNTHETIC_TAIL_BYTES = 1_048_576L
 
         // Pure ES5 zero-buffer Canvas Paint-ACK receiver for EntropicDirect v2 (Tizen 4.0+ Chrome 56, Cast Chromium, webOS, VIDAA, all TV browsers).

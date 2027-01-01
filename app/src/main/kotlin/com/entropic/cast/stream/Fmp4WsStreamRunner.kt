@@ -16,12 +16,14 @@ import com.entropic.cast.log.SessionTimeline
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -89,15 +91,46 @@ object Fmp4WsStreamRunner {
         val queueLock = ReentrantLock()
         val queueCond = queueLock.newCondition()
         val txQueue = ArrayDeque<WsChunk>(8)
-        var txDropped = 0L
-        var txBytesSent = 0L
-        var txFramesSent = 0L
+
+        // Low-4: stats counters are written from the TX thread and the encoder thread and
+        // read from the stat/close paths — AtomicLong keeps the WS_MSE_STAT output from
+        // tearing (visibility-only race; no protocol behavior depends on these).
+        val txDropped = AtomicLong(0L)
+        val txBytesSent = AtomicLong(0L)
+        val txFramesSent = AtomicLong(0L)
         val needIdrAfterDrop = AtomicBoolean(false)
 
         val bufferedOut = BufferedOutputStream(out, 32 * 1024)
 
         // Dedicated RX thread handles browser Ping -> Pong, Close, and optional client telemetry
         val rxThread = Thread({
+            // Low-10: reassemble fragmented data messages (RFC 6455 §5.4) — accumulate
+            // OPCODE_CONTINUATION payloads until FIN and dispatch the assembled message
+            // with the FIRST fragment's opcode.
+            var fragOpcode = -1
+            var fragBuf: ByteArrayOutputStream? = null
+
+            fun dispatchDataMessage(opcode: Int, payload: ByteArray) {
+                when (opcode) {
+                    WebSocketServerUtil.OPCODE_TEXT -> {
+                        val msg = String(payload, Charsets.UTF_8).take(200)
+                        SessionTimeline.rx("WS_MSE_CLIENT", msg, connId)
+                        // Client flushed its own jitter queue: force an IDR on the next encode,
+                        // exactly like the server-side needIdrAfterDrop drop path.
+                        if (msg.contains("\"type\":\"idr\"")) needIdrAfterDrop.set(true)
+                    }
+                    // Binary client frames carry no MSE control meaning — ignored, whole or fragmented.
+                }
+            }
+
+            fun protocolError() {
+                SessionTimeline.state("WS_MSE", "RX protocol error (RFC 6455 §5.4 fragmentation): closing 1002", connId)
+                writeLock.withLock {
+                    runCatching { WebSocketServerUtil.writeCloseFrame(bufferedOut, 1002, "Fragmentation protocol error") }
+                }
+                stopped.set(true)
+            }
+
             try {
                 while (!stopped.get() && isServerRunning() && !sock.isClosed) {
                     val frame = WebSocketServerUtil.readFrame(input) ?: break
@@ -112,12 +145,38 @@ object Fmp4WsStreamRunner {
                             stopped.set(true)
                             break
                         }
-                        WebSocketServerUtil.OPCODE_TEXT -> {
-                            val msg = String(frame.payload, Charsets.UTF_8).take(200)
-                            SessionTimeline.rx("WS_MSE_CLIENT", msg, connId)
-                            // Client flushed its own jitter queue: force an IDR on the next encode,
-                            // exactly like the server-side needIdrAfterDrop drop path.
-                            if (msg.contains("\"type\":\"idr\"")) needIdrAfterDrop.set(true)
+                        WebSocketServerUtil.OPCODE_TEXT, WebSocketServerUtil.OPCODE_BINARY -> {
+                            if (frame.fin) {
+                                dispatchDataMessage(frame.opcode, frame.payload)
+                            } else if (fragBuf != null) {
+                                // A new data message while another is still fragmented is
+                                // illegal per RFC 6455 §5.4 (no interleaving).
+                                protocolError()
+                            } else {
+                                fragOpcode = frame.opcode
+                                fragBuf = ByteArrayOutputStream().apply { write(frame.payload) }
+                            }
+                        }
+                        WebSocketServerUtil.OPCODE_CONTINUATION -> {
+                            val pending = fragBuf
+                            if (pending == null || fragOpcode < 0) {
+                                // Continuation without a pending first fragment: protocol error.
+                                protocolError()
+                                break
+                            }
+                            pending.write(frame.payload)
+                            if (pending.size() > MAX_RX_ASSEMBLY_BYTES) {
+                                oversizedFrame.set(true)
+                                stopped.set(true)
+                                break
+                            }
+                            if (frame.fin) {
+                                val complete = pending.toByteArray()
+                                fragBuf = null
+                                val op = fragOpcode
+                                fragOpcode = -1
+                                dispatchDataMessage(op, complete)
+                            }
                         }
                     }
                 }
@@ -151,8 +210,8 @@ object Fmp4WsStreamRunner {
                             WebSocketServerUtil.writeServerFrame(bufferedOut, WebSocketServerUtil.OPCODE_BINARY, item.bytes)
                         }
                     }
-                    txBytesSent += item.bytes.size
-                    if (!item.isText) txFramesSent++
+                    txBytesSent.addAndGet(item.bytes.size.toLong())
+                    if (!item.isText) txFramesSent.incrementAndGet()
                 }
             } catch (t: Throwable) {
                 if (!stopped.get() && isServerRunning()) {
@@ -168,7 +227,7 @@ object Fmp4WsStreamRunner {
                 if (stopped.get()) return
                 if (!chunk.critical) {
                     if (needIdrAfterDrop.get() && !chunk.isKeyframe) {
-                        txDropped++
+                        txDropped.incrementAndGet()
                         return
                     }
                     if (chunk.isKeyframe) needIdrAfterDrop.set(false)
@@ -179,7 +238,7 @@ object Fmp4WsStreamRunner {
                             val dropIdx = txQueue.indexOfFirst { !it.critical }
                             if (dropIdx < 0) break
                             txQueue.removeAt(dropIdx)
-                            txDropped++
+                            txDropped.incrementAndGet()
                             removed++
                         }
                         // L-25: after a mid-queue drop, also flush leading non-keyframe chunks —
@@ -188,11 +247,11 @@ object Fmp4WsStreamRunner {
                             val headIdx = txQueue.indexOfFirst { !it.critical }
                             if (headIdx < 0 || txQueue[headIdx].isKeyframe) break
                             txQueue.removeAt(headIdx)
-                            txDropped++
+                            txDropped.incrementAndGet()
                         }
                         if (removed > 0 && !chunk.isKeyframe) {
                             needIdrAfterDrop.set(true)
-                            txDropped++
+                            txDropped.incrementAndGet()
                             return
                         }
                     }
@@ -383,15 +442,15 @@ object Fmp4WsStreamRunner {
                 val now = SystemClock.elapsedRealtime()
                 val dt = now - lastStatMs
                 if (dt >= 2000L) {
-                    val deltaBytes = txBytesSent - lastBytesStat
+                    val deltaBytes = txBytesSent.get() - lastBytesStat
                     val mbps = (deltaBytes * 8.0) / (dt * 1000.0)
                     SessionTimeline.tx(
                         "WS_MSE_STAT",
-                        "frames=$txFramesSent dropped=$txDropped rateMbps=${"%.2f".format(Locale.US, mbps)} totalBytes=$txBytesSent",
+                        "frames=${txFramesSent.get()} dropped=${txDropped.get()} rateMbps=${"%.2f".format(Locale.US, mbps)} totalBytes=${txBytesSent.get()}",
                         connId
                     )
                     lastStatMs = now
-                    lastBytesStat = txBytesSent
+                    lastBytesStat = txBytesSent.get()
                 }
             }
         } catch (t: Throwable) {
@@ -418,10 +477,13 @@ object Fmp4WsStreamRunner {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { inputSurface?.release() }
-            SessionTimeline.state("WS_MSE_CLOSE", "remote=$remote frames=$txFramesSent dropped=$txDropped bytes=$txBytesSent", connId)
-            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "BROWSER_MSE", "Browser MSE closed ($remote, frames=$txFramesSent, dropped=$txDropped)"))
+            SessionTimeline.state("WS_MSE_CLOSE", "remote=$remote frames=${txFramesSent.get()} dropped=${txDropped.get()} bytes=${txBytesSent.get()}", connId)
+            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "BROWSER_MSE", "Browser MSE closed ($remote, frames=${txFramesSent.get()}, dropped=${txDropped.get()})"))
         }
     }
 
     private const val MAX_QUEUE_DEPTH = 4
+
+    /** Low-10: cap for a reassembled fragmented RX message (mirrors readFrame's per-frame cap). */
+    private const val MAX_RX_ASSEMBLY_BYTES = 1_048_576
 }

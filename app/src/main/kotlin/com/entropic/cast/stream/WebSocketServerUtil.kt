@@ -15,6 +15,7 @@ import java.security.MessageDigest
 object WebSocketServerUtil {
 
     private const val WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    private val STATUS_LINE_WS_RX = Regex("\\s+")
 
     const val OPCODE_CONTINUATION = 0x0
     const val OPCODE_TEXT = 0x1
@@ -29,6 +30,24 @@ object WebSocketServerUtil {
         val sha1 = MessageDigest.getInstance("SHA-1")
             .digest((secWebSocketKey.trim() + WS_MAGIC_GUID).toByteArray(Charsets.US_ASCII))
         return Base64.encodeToString(sha1, Base64.NO_WRAP)
+    }
+
+    /**
+     * Parses an HTTP status line and returns true only for an exact `HTTP/x.y 101`
+     * switching-protocols status: token split + integer parse of both the version digits
+     * and the status code — never a `"101"` substring match (Low-12).
+     */
+    fun isHttp101StatusLine(statusLine: String): Boolean {
+        val parts = statusLine.trim().split(STATUS_LINE_WS_RX)
+        if (parts.size < 2) return false
+        val version = parts[0]
+        if (!version.startsWith("HTTP/")) return false
+        val verDigits = version.substringAfter("HTTP/").split('.')
+        if (verDigits.size != 2) return false
+        val major = verDigits[0].toIntOrNull() ?: return false
+        val minor = verDigits[1].toIntOrNull() ?: return false
+        if (major < 1 || minor < 0) return false
+        return parts[1].toIntOrNull() == 101
     }
 
     fun writeHandshakeResponse(out: OutputStream, secWebSocketKey: String) {
