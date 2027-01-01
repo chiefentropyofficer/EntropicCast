@@ -238,7 +238,10 @@ class ClassicMirrorClient(
      * sizes parse as Long, and an unparseable size token discards the pending
      * remainder — a >2^31-1 size header used to overflow toIntOrNull(16) to
      * null and break the drain with the chunk payload still on the wire (stray
-     * bytes, at the exact misparse cliff this drain exists to close).
+     * bytes, at the exact misparse cliff this drain exists to close). R11-O2:
+     * a blank size line (a sloppy extra CRLF) is skipped tolerantly — the
+     * discard path handled it correctly, but at the cost of one soTimeout on
+     * a live socket.
      */
     internal fun readHttpResponse(input: InputStream): HttpReply? {
         return try {
@@ -297,6 +300,13 @@ class ClassicMirrorClient(
                 val sink = ByteArrayOutputStream(1024)
                 chunkDrain@ while (true) {
                     val sizeLine = readLineBounded(input) ?: break@chunkDrain
+                    // R11-O2: a blank size line (a sloppy extra CRLF between chunks)
+                    // is skipped tolerantly — the R10-H1 discard path handled it
+                    // correctly but at the cost of one soTimeout on a live socket.
+                    // The skip is bounded: each pass consumes at least one byte, EOF
+                    // still exits, and a genuinely desynced stream reaches the
+                    // garbage/discard path on its first non-blank misparse anyway.
+                    if (sizeLine.isBlank()) continue@chunkDrain
                     // R10-H1: parse as Long — a size header > 2^31-1 used to overflow
                     // toIntOrNull(16) to null and break the drain with the chunk payload
                     // still on the wire (those stray bytes were then misparsed as the
