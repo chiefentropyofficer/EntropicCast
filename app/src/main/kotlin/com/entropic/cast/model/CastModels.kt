@@ -56,6 +56,32 @@ data class ActiveWifiLink(
     val internetClaimed: Boolean
 )
 
+/** R8-M1: the M-20 SSID placeholder used wherever link text reaches a log sink. */
+const val SSID_REDACTED = "<redacted>"
+
+/**
+ * R8-M1: one builder for the Settings "Diagnostics" link block. The stored text object
+ * feeds the on-screen TextView AND every log sink (the manual master-log export via
+ * `ConsoleLogController.buildSnapshot(getLinkInfoText(), ...)` and the audit ENV header
+ * via `CastLauncher.startCast -> AuditRunner.run`), so the SSID must be redacted HERE:
+ * it is personal and reaches the public /Downloads master log (M-20 — log presence only).
+ * The on-screen copy is not impoverished: the OS Wi-Fi summary line directly above the
+ * diagnostics block shows the raw SSID.
+ *
+ * @param redactSsid true for the stored/logged twin (SSID -> [SSID_REDACTED]); false only
+ *   for callers that render the user's own screen and never persist the text.
+ * @param permsLine optional final "Perms:" line (no trailing newline, matching the
+ *   historical block shape).
+ */
+fun buildLinkInfoBlock(link: ActiveWifiLink, redactSsid: Boolean, permsLine: String = ""): String = buildString {
+    appendLine(
+        "Wi-Fi: ${if (link.connected) (if (redactSsid) SSID_REDACTED else link.ssid) else "Not connected"} · Internet=${link.hasInternet}"
+    )
+    appendLine("Phone: ${link.phoneIp.ifBlank { "-" }} · Gateway: ${link.gatewayIp.ifBlank { "-" }}")
+    appendLine("Radio: ${link.linkSpeedMbps} Mbps · ${link.rssiDbm} dBm · ${link.frequencyMhz} MHz")
+    if (permsLine.isNotBlank()) append(permsLine)
+}
+
 data class WifiTarget(
     val ssid: String,
     val bssid: String,

@@ -55,6 +55,23 @@ object VpnHeuristics {
     const val BROAD_FOOTPRINT_PROBED_PORTS = 10
 
     /**
+     * R8-M3: the dead-probe count fed into [classify] must include the accept-then-FIN
+     * interceptor shape — a TCP-open port whose GET returned ZERO bytes
+     * ([PortVerdict.TCP_ONLY_SILENT]). "No usable HTTP reply" covers the clean silent
+     * EOF exactly as it covers reset and read timeout; the old inline count in
+     * CastProbeEngine omitted the silent verdict, so a mostly-FIN interceptor that
+     * reset at least one connection could never reach the all-dead pattern and escaped
+     * classification entirely (no `⚠ VPN blocked` badge; the solver then ran against
+     * dead lanes). A FIN-only interceptor with zero resets still stays OK by design —
+     * the >=1 reset stays the corroborating kill signal.
+     */
+    fun deadHttpProbeCount(probes: List<com.entropic.cast.model.PortProbeResult>): Int = probes.count {
+        it.verdict == com.entropic.cast.model.PortVerdict.CLOSED_OR_REFUSED ||
+            it.verdict == com.entropic.cast.model.PortVerdict.TIMEOUT ||
+            it.verdict == com.entropic.cast.model.PortVerdict.TCP_ONLY_SILENT
+    }
+
+    /**
      * @param openPortCount total TCP-open ports found by the sweep (0 -> UNREACHABLE)
      * @param httpProbedCount open ports that were actually probed with a plain HTTP GET
      * @param httpDeadCount HTTP probes that produced no usable HTTP reply (reset OR read timeout)

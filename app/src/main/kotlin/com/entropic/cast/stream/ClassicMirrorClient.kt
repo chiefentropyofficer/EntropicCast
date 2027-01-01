@@ -229,7 +229,11 @@ class ClassicMirrorClient(
     /**
      * Reads the HTTP response head (up to \r\n\r\n) and captures any declared
      * Content-Length body (bounded by [MAX_BODY_BYTES]) within the socket's
-     * soTimeout; returns null when the receiver stayed silent.
+     * soTimeout; returns null when the receiver stayed silent. R8-L3: a
+     * `Transfer-Encoding: chunked` body is now drained (and captured, bounded) too —
+     * a chunked GET /stream.xml reply with no Content-Length used to leave its body
+     * bytes on the wire, which the next readHttpResponse then misparsed as the POST
+     * /stream status line.
      */
     internal fun readHttpResponse(input: InputStream): HttpReply? {
         return try {
@@ -260,6 +264,10 @@ class ClassicMirrorClient(
                 ?.toIntOrNull()
                 ?.coerceIn(0, MAX_BODY_BYTES)
                 ?: 0
+            val chunked = lines.drop(1).any { line ->
+                line.regionMatches(0, "Transfer-Encoding:", 0, 18, ignoreCase = true) &&
+                    line.substringAfter(':').trim().equals("chunked", ignoreCase = true)
+            }
             var consumed = 0
             var body = ByteArray(0)
             if (contentLength > 0) {
@@ -275,11 +283,51 @@ class ClassicMirrorClient(
                     consumed += n
                 }
                 body = sink.toByteArray()
+            } else if (chunked) {
+                // R8-L3: drain the chunked body so its bytes can never be misparsed as the
+                // next reply's status line. Bounded by MAX_BODY_BYTES per chunk and in total.
+                val sink = ByteArrayOutputStream(1024)
+                chunkDrain@ while (true) {
+                    val sizeLine = readLineBounded(input) ?: break@chunkDrain
+                    val chunkSize = sizeLine.trim().split(';').firstOrNull()?.toIntOrNull(16) ?: break@chunkDrain
+                    if (chunkSize <= 0) {
+                        // Terminal 0-chunk: consume the trailer lines up to the blank line.
+                        while (true) {
+                            val trailer = readLineBounded(input) ?: break@chunkDrain
+                            if (trailer.isBlank()) break
+                        }
+                        break
+                    }
+                    var still = chunkSize.coerceAtMost(MAX_BODY_BYTES)
+                    val readBuf = ByteArray(minOf(still, 1024))
+                    while (still > 0) {
+                        val n = input.read(readBuf, 0, minOf(readBuf.size, still))
+                        if (n < 0) break@chunkDrain
+                        if (sink.size() < MAX_BODY_BYTES) sink.write(readBuf, 0, n)
+                        still -= n
+                        consumed += n
+                    }
+                    // Consume the CRLF that follows each chunk body.
+                    readLineBounded(input)
+                }
+                body = sink.toByteArray()
             }
             HttpReply(status, consumed, body)
         } catch (_: Throwable) {
             null
         }
+    }
+
+    /** Reads one \r\n-terminated line (bounded); returns null on EOF. R8-L3 helper. */
+    private fun readLineBounded(input: InputStream): String? {
+        val sb = StringBuilder()
+        while (sb.length < 512) {
+            val c = input.read()
+            if (c < 0) return null
+            if (c == 0x0A) return sb.toString().trimEnd('\r')
+            sb.append(c.toChar())
+        }
+        return sb.toString()
     }
 
     private fun isHttp2xx(statusLine: String): Boolean {

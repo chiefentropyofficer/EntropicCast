@@ -209,8 +209,11 @@ object MediaPipelineBank : FeatureConstructorBank {
             },
             provides = setOf(CastCapToken.ENC_H264_CBR_TS, CastCapToken.ENC_1080P),
             params = mapOf(
+                // R8-L6: was "vbr" — the recipe id/title/ENC_H264_CBR_TS token all claim CBR
+                // (and the TS muxer pads to the declared 4/6 Mbps wire rate), so the encoder
+                // must actually be CBR like its 720p sibling, not VBR.
                 "width" to "1920", "height" to "1080", "fps" to "30",
-                "bitrateBps" to "6000000", "iFrameSec" to "1", "bitrateMode" to "vbr", "profile" to "high"
+                "bitrateBps" to "6000000", "iFrameSec" to "1", "bitrateMode" to "cbr", "profile" to "high"
             ),
             probeKernel = CastProbeKernelId.W2_ENCODER_CAP
         ),

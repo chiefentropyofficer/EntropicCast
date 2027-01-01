@@ -87,6 +87,10 @@ object Fmp4WsStreamRunner {
         val stopped = AtomicBoolean(false)
         val revoked = AtomicBoolean(false)
         val oversizedFrame = AtomicBoolean(false)
+        // R8-L12: a Close with a status code has already gone out on a fragmentation
+        // protocol error — the serve() finally must NOT write a second, empty Close frame
+        // after it (RFC 6455 §5.5.1: one close handshake per connection).
+        val closeStatusSent = AtomicBoolean(false)
         val writeLock = ReentrantLock()
         val queueLock = ReentrantLock()
         val queueCond = queueLock.newCondition()
@@ -128,6 +132,7 @@ object Fmp4WsStreamRunner {
                 writeLock.withLock {
                     runCatching { WebSocketServerUtil.writeCloseFrame(bufferedOut, 1002, "Fragmentation protocol error") }
                 }
+                closeStatusSent.set(true)
                 stopped.set(true)
             }
 
@@ -461,7 +466,10 @@ object Fmp4WsStreamRunner {
             queueLock.withLock { queueCond.signalAll() }
             writeLock.withLock {
                 runCatching {
-                    if (oversizedFrame.get()) {
+                    if (closeStatusSent.get()) {
+                        // R8-L12: the 1002 protocol-error Close already went out — do not
+                        // send a second, codeless Close frame after it.
+                    } else if (oversizedFrame.get()) {
                         WebSocketServerUtil.writeCloseFrame(bufferedOut, 1009, "Frame too large")
                     } else {
                         WebSocketServerUtil.writeCloseFrame(bufferedOut)

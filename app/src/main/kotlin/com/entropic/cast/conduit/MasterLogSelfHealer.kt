@@ -307,7 +307,10 @@ object LogCausalAnalyzer {
                 "AIRPLAY_DRM_GATE" -> {
                     sawFairPlay = true
                 }
-                "CONDUIT_TRANSIENT", "RTSP", "RTSP_CONN", "RTSP_TX", "AIRMIRROR", "AIRPLAY_DYN", "AIRPLAY_DYN_RX", "AIRPLAY_DYN_INFO" -> {
+                "CONDUIT_TRANSIENT", "RTSP", "RTSP_CONN", "RTSP_TX", "AIRMIRROR", "AIRPLAY_DYN", "AIRPLAY_DYN_INFO" -> {
+                    // R8-L4: "AIRPLAY_DYN_RX" was listed here too, but the first-match-wins
+                    // branch above already consumes it — the second entry was dead and a
+                    // latent trap if tag usage ever shifted.
                     if ("econnrefused" in dl || "connection refused" in dl || "cooldown" in dl) {
                         sawRtspRefused = true
                     }

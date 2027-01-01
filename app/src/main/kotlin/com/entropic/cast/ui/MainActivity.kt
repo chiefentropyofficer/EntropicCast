@@ -41,6 +41,7 @@ import com.entropic.cast.model.ActiveWifiLink
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import com.entropic.cast.model.ReceiverVector
+import com.entropic.cast.model.buildLinkInfoBlock
 import com.entropic.cast.net.WifiTargetManager
 import com.entropic.cast.probe.AirPlayRtspClient
 import com.entropic.cast.probe.CastProbeEngine
@@ -1335,9 +1336,21 @@ class MainActivity : Activity() {
 
     private fun stopCastingCompletely(reason: String) {
         SessionTimeline.setButton("STOP_CAST")
-        castHandler.stopAll(reason)
-        captureHub.release()
-        ActiveCastArbiter.PROCESS.release("ui")
+        // R8-L14: stopAll/release join the EGL pacer teardown (up to ~1.5 s) and the Cast
+        // engine stop threads (up to ~1.2 s) — run them on a worker exactly like the
+        // bridge's CastStopReceiver lane does, instead of freezing the main thread for up
+        // to ~3 s on every Stop tap. The arbiter release snapshots the claim token BEFORE
+        // the teardown and releases token-checked afterwards (R5-2 pattern), so a
+        // same-tag re-claim racing the teardown keeps its registration.
+        val claimToken = ActiveCastArbiter.PROCESS.currentClaimTokenOf("ui")
+        Thread({
+            try {
+                castHandler.stopAll(reason)
+                captureHub.release()
+            } finally {
+                ActiveCastArbiter.PROCESS.release("ui", claimToken)
+            }
+        }, "ui-stop-cast").apply { isDaemon = true; start() }
         activeLaunch = null
         activeBrowserQrUrl = null
         if (homeStage == HomeStage.FEEDBACK || homeStage == HomeStage.SEALED_ACTIVE) {
@@ -1794,12 +1807,15 @@ class MainActivity : Activity() {
         }
         settingsPane.updateOsWifiSummary(osSummary)
 
-        val diagTextStr = buildString {
-            appendLine("Wi-Fi: ${if (link.connected) link.ssid else "Not connected"} · Internet=${link.hasInternet}")
-            appendLine("Phone: ${link.phoneIp.ifBlank { "-" }} · Gateway: ${link.gatewayIp.ifBlank { "-" }}")
-            appendLine("Radio: ${link.linkSpeedMbps} Mbps · ${link.rssiDbm} dBm · ${link.frequencyMhz} MHz")
-            append("Perms: fine=${wifiManager.hasFineLocation()} · nearby=${wifiManager.hasNearbyWifi()} · loc=${wifiManager.isLocationServiceEnabled()}")
-        }
+        // R8-M1: the stored diagnostics block is exported VERBATIM into the public
+        // /Downloads master log on two paths (manual export snapshot + audit ENV header),
+        // so the SSID is redacted at the source (M-20). The raw SSID stays visible one
+        // line up in the on-screen OS Wi-Fi summary, which is display-only.
+        val diagTextStr = buildLinkInfoBlock(
+            link = link,
+            redactSsid = true,
+            permsLine = "Perms: fine=${wifiManager.hasFineLocation()} · nearby=${wifiManager.hasNearbyWifi()} · loc=${wifiManager.isLocationServiceEnabled()}"
+        )
         settingsPane.updateLinkInfo(diagTextStr)
 
         if (changed) {

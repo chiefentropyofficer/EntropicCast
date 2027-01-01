@@ -201,6 +201,20 @@ class LanReceiverScanner(
         val resolveQueue = ArrayDeque<Pair<NsdServiceInfo, String>>()
         val resolveLock = Any()
         var resolveInFlight = false
+        // R8-L19: declared before enqueueResolve so it can guard late registrations against
+        // a cleanup that already ran (see the comment inside enqueueResolve).
+        val cleaned = AtomicBoolean(false)
+        val cleanup = {
+            if (cleaned.compareAndSet(false, true)) {
+                for (l in listeners) runCatching { nsd.stopServiceDiscovery(l) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    for (cb in activeInfoCallbacks) {
+                        runCatching { nsd.unregisterServiceInfoCallback(cb) }
+                    }
+                    activeInfoCallbacks.clear()
+                }
+            }
+        }
 
         /**
          * Records a resolved NSD service; returns true ONLY when a valid IPv4 was actually
@@ -280,6 +294,13 @@ class LanReceiverScanner(
 
         fun enqueueResolve(serviceInfo: NsdServiceInfo, label: String) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // R8-L19: a late onServiceFound racing the stopper's one-shot cleanup used to
+                // register a ServiceInfoCallback AFTER cleanup had already snapshot-iterated
+                // activeInfoCallbacks — the registration (and its mdnsd listener socket)
+                // then only ever released on onServiceLost or process death. Guard both
+                // sides of the registration: skip if cleanup already ran, and self-unregister
+                // if it ran during the registration call itself.
+                if (cleaned.get()) return
                 val cbRef = arrayOfNulls<NsdManager.ServiceInfoCallback>(1)
                 val cb = object : NsdManager.ServiceInfoCallback {
                     override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
@@ -326,6 +347,13 @@ class LanReceiverScanner(
                     nsd.registerServiceInfoCallback(serviceInfo, nsdExecutor, cb)
                     true
                 }.getOrDefault(false)
+                if (cleaned.get()) {
+                    // R8-L19: the one-shot cleanup ran while this registration was being made —
+                    // its snapshot iteration missed this callback, so release it here.
+                    activeInfoCallbacks.remove(cb)
+                    if (ok) runCatching { nsd.unregisterServiceInfoCallback(cb) }
+                    return
+                }
                 if (ok) return
                 activeInfoCallbacks.remove(cb)
             }
@@ -363,18 +391,6 @@ class LanReceiverScanner(
                 log(ProbeLevel.WARN, "LAN_SCAN", "NSD discoverServices($type) threw: ${err.message}")
             }.getOrDefault(false)
             if (started) listeners += listener
-        }
-        val cleaned = AtomicBoolean(false)
-        val cleanup = {
-            if (cleaned.compareAndSet(false, true)) {
-                for (l in listeners) runCatching { nsd.stopServiceDiscovery(l) }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    for (cb in activeInfoCallbacks) {
-                        runCatching { nsd.unregisterServiceInfoCallback(cb) }
-                    }
-                    activeInfoCallbacks.clear()
-                }
-            }
         }
         activeNsdCleanup = cleanup
         val stopper = Thread({

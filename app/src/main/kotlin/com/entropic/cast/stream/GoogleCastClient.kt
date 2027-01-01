@@ -68,6 +68,15 @@ class GoogleCastClient(
     private val alive = AtomicBoolean(false)
     private val senderId = CastV2Protocol.PLATFORM_SENDER_ID
 
+    /**
+     * R8-L9: serializes concurrent `disconnect()` calls. The old unsynchronized second
+     * caller observed alive=false, skipped the graceful STOP/CLOSE sends, and closed the
+     * TLS socket WHILE the first caller sat in its 100 ms settle between STOP and CLOSE —
+     * tearing the wire close handshake on the receiver's side. Blocking here is bounded
+     * by the graceful sequence itself; the second caller then finds no socket and no-ops.
+     */
+    private val disconnectLock = Any()
+
     @Volatile private var sslSocket: SSLSocket? = null
     @Volatile private var outStream: BufferedOutputStream? = null
     @Volatile private var readerThread: Thread? = null
@@ -275,7 +284,7 @@ class GoogleCastClient(
     }
 
     /** Sends Cast v2 `STOP` (if [stopApp] is true) and closes the TLS control channel cleanly. */
-    fun disconnect(stopApp: Boolean = true) {
+    fun disconnect(stopApp: Boolean = true) = synchronized(disconnectLock) {
         val wasAlive = alive.getAndSet(false)
         val sid = activeSessionId
         val tid = activeTransportId
@@ -307,6 +316,15 @@ class GoogleCastClient(
         runCatching { sslSocket?.close() }
         sslSocket = null
         outStream = null
+        // R8-L8: join the reader/heartbeat threads (bounded) AFTER the socket close that
+        // wakes them, so a still-draining reader's finally cannot land on a REUSED client
+        // instance's next session and clobber its alive flag / prematurely count down its
+        // latches. The joins are guarded: disconnect() may legally be invoked on the
+        // reader thread itself (error paths). Each session is a fresh client today — this
+        // makes instance reuse structurally safe instead of accidentally safe.
+        val cur = Thread.currentThread()
+        readerThread?.let { rt -> if (rt !== cur) runCatching { rt.join(400L) } }
+        heartbeatThread?.let { hb -> if (hb !== cur) runCatching { hb.join(400L) } }
         readerThread = null
         heartbeatThread = null
     }
@@ -562,11 +580,17 @@ class GoogleCastClient(
                     SessionTimeline.state("CASTV2_RX", "Cast socket closed: ${t.javaClass.simpleName}: ${t.message}", connId)
                 }
             } finally {
-                alive.set(false)
-                authLatch.get()?.countDown()
-                launchLatch.get()?.countDown()
-                mediaLatch.get()?.countDown()
-                answerLatch.get()?.countDown()
+                // R8-L8: ownership gate — a stale reader whose session was disconnected (and
+                // whose bounded join timed out) must not drop the successor session's alive
+                // flag or prematurely count down its latches. Same-session exits behave
+                // exactly as before.
+                if (activeConnId == connId) {
+                    alive.set(false)
+                    authLatch.get()?.countDown()
+                    launchLatch.get()?.countDown()
+                    mediaLatch.get()?.countDown()
+                    answerLatch.get()?.countDown()
+                }
             }
         }, "castv2-rx-c$connId").apply { isDaemon = true; start() }
 
@@ -597,7 +621,9 @@ class GoogleCastClient(
             } catch (_: InterruptedException) {
                 // Clean stop
             } catch (_: Throwable) {
-                alive.set(false)
+                // R8-L8: same ownership gate as the reader — a stale heartbeat must not
+                // clear the successor session's alive flag.
+                if (activeConnId == connId) alive.set(false)
             }
         }, "castv2-hb-c$connId").apply { isDaemon = true; start() }
     }
@@ -680,10 +706,10 @@ class GoogleCastClient(
                 mediaOutcomeRef.set(false to "Cast media $type ($reason)")
                 mediaLatch.get()?.countDown()
             }
-            "ANSWER" -> {
-                answerRef.set(CastStreamingSignaling.parseAnswerJson(text))
-                answerLatch.get()?.countDown()
-            }
+            // R8-L10: the duplicate "ANSWER" case is deleted — every ANSWER arrives on
+            // NS_WEBRTC and is intercepted (parsed AND latch-counted) by the
+            // message_type-agnostic guard above handleIncoming's `when`, so this second
+            // copy was unreachable and could silently drift from the live one.
         }
     }
 

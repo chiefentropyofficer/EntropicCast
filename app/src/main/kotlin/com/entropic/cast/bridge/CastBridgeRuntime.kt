@@ -374,12 +374,32 @@ object CastBridgeRuntime {
             val latch = CountDownLatch(1)
             val resultRef = AtomicReference<List<LanReceiver>>(emptyList())
             val statusRef = AtomicReference("")
-            scanner.scan(timeoutMs.coerceIn(1500L, 6000L)) { list, msg ->
+            val nsdMs = timeoutMs.coerceIn(1500L, 6000L)
+            scanner.scan(nsdMs) { list, msg ->
                 resultRef.set(list)
                 statusRef.set(msg)
                 latch.countDown()
             }
-            latch.await(timeoutMs.coerceIn(1500L, 6000L) + 1500L, TimeUnit.MILLISECONDS)
+            // R8-M2: the latch is a SAFETY CAP, not a result deadline — the scanner fires
+            // onResult exactly once (success, error, or "unavailable"), and its real wall
+            // time is dominated by fixed phases the caller's timeoutMs does NOT size:
+            // SSDP 2800 ms + mDNS 1600 ms + NSD tail 1200 ms + sequential friendly-name
+            // fetches (up to ~3 s per SSDP responder — on small LANs every responder is
+            // fetched). The old budget (nsdMs + 1500 ms, ~5 s at the default) expired
+            // first, so scan_devices returned ok=true with an EMPTY list (plus a bogus
+            // VPN_BLOCKING_SCAN error) for healthy LANs. Await the real composition.
+            latch.await(nsdMs + SCAN_WALL_BUDGET_MS, TimeUnit.MILLISECONDS)
+            if (statusRef.get() == "LAN scan already running") {
+                // R8-L7: the scanner itself is busy (typically the app-side scan) — say so
+                // instead of returning an empty ok list for it.
+                return errorBundle(
+                    code = "SCAN_BUSY",
+                    title = "Scan Already Running",
+                    explanation = "Another LAN scan is still running. Wait a moment and retry.",
+                    fixAction = CastBridgeContract.FIX_RETRY,
+                    fixLabel = "Retry"
+                )
+            }
 
             val savedForSsid = SavedCastStore.findForSsid(context, link.ssid)
             val devicesArr = JSONArray()
@@ -492,7 +512,10 @@ object CastBridgeRuntime {
                     forceRestart = true,
                     knownAirPlayPort = airPlayPort.coerceAtLeast(0)
                 )
-                val completed = latch.await(14L, TimeUnit.SECONDS)
+                // R8-M2: the probe engine fires onSinkSnapshot exactly once (completion or
+                // crash); a flat 14 s await fired PROBE_TIMEOUT for healthy rich TVs whose
+                // real probe takes 18-28 s. Await the engine's own documented worst-case.
+                val completed = latch.await(CastProbeEngine.PROBE_WALL_BUDGET_MS, TimeUnit.MILLISECONDS)
                 val snap = snapRef.get()
                 if (!completed || snap == null) {
                     val vpn = wifi.isVpnActive()
@@ -1135,4 +1158,12 @@ object CastBridgeRuntime {
         putBoolean(CastBridgeContract.KEY_OK, false)
         putError(code, title, explanation, fixAction, fixLabel)
     }
+
+    /**
+     * R8-M2: safety cap ADDED to the caller's NSD budget for the scan_devices latch —
+     * covers the scanner's fixed SSDP 2.8 s + mDNS 1.6 s + NSD tail 1.2 s + up to ~8
+     * sleepy-responder friendly-name fetches at ~3 s each (onResult always fires
+     * exactly once, so this cap only guards a wedged scan).
+     */
+    private const val SCAN_WALL_BUDGET_MS = 30_000L
 }

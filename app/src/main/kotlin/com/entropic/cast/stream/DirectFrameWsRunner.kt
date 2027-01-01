@@ -81,6 +81,10 @@ object DirectFrameWsRunner {
         val stopped = AtomicBoolean(false)
         val revoked = AtomicBoolean(false)
         val oversizedFrame = AtomicBoolean(false)
+        // R8-L12: a Close with a status code has already gone out on a fragmentation
+        // protocol error — the serve() finally must NOT write a second, empty Close frame
+        // after it (RFC 6455 §5.5.1: one close handshake per connection).
+        val closeStatusSent = AtomicBoolean(false)
         val writeLock = ReentrantLock()
         val wakeLock = ReentrantLock()
         val wakeCond = wakeLock.newCondition()
@@ -168,6 +172,7 @@ object DirectFrameWsRunner {
                 writeLock.withLock {
                     runCatching { WebSocketServerUtil.writeCloseFrame(bufferedOut, 1002, "Fragmentation protocol error") }
                 }
+                closeStatusSent.set(true)
                 stopped.set(true)
             }
 
@@ -506,9 +511,14 @@ object DirectFrameWsRunner {
                     }
                 }
 
-                // Wait cleanly until we have Paint-ACK budget and a fresh frame (or settle timer due)
+                // Wait cleanly until we have Paint-ACK budget and a fresh frame (or settle timer due).
+                // R8-M5: throttle whenever NO frame is pending — including BEFORE the first full
+                // frame and after every reader resize (both reset hasSentFirstFull) — instead of
+                // only after it. Before this guard's fix the loop tight-spun on
+                // acquireLatestImage() through the whole reader-attach-to-first-frame window,
+                // exactly the defect class serveMjpeg's L-26 fix removed for the MJPEG lane.
                 val waitBudgetMs = if (useRealScreen) 25L else minFrameIntervalMs
-                if (!pacing.canSendNow(nowMs) || (nowMs - lastSendMs < minFrameIntervalMs) || (useRealScreen && !imageAvailable.get() && hasSentFirstFull)) {
+                if (!pacing.canSendNow(nowMs) || (nowMs - lastSendMs < minFrameIntervalMs) || (useRealScreen && !imageAvailable.get())) {
                     wakeLock.withLock {
                         if (!stopped.get() && !revoked.get()) {
                             runCatching { wakeCond.await(waitBudgetMs, TimeUnit.MILLISECONDS) }
@@ -655,7 +665,10 @@ object DirectFrameWsRunner {
             wakeLock.withLock { wakeCond.signalAll() }
             writeLock.withLock {
                 runCatching {
-                    if (oversizedFrame.get()) {
+                    if (closeStatusSent.get()) {
+                        // R8-L12: the 1002 protocol-error Close already went out — do not
+                        // send a second, codeless Close frame after it.
+                    } else if (oversizedFrame.get()) {
                         WebSocketServerUtil.writeCloseFrame(bufferedOut, 1009, "Frame too large")
                     } else {
                         WebSocketServerUtil.writeCloseFrame(bufferedOut)

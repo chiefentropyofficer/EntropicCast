@@ -55,6 +55,17 @@ class CastStreamingEngine(
     @Volatile private var encoderThread: Thread? = null
     @Volatile private var rtcpRxThread: Thread? = null
 
+    /**
+     * R8-L7: per-start session epoch. stop()'s thread joins are TIMEOUTS, not barriers —
+     * an old encoder thread can outlive its join budget and land its finally AFTER a new
+     * start() has re-set `running`/`udpSocket` on the SAME engine instance, closing the
+     * NEW session's UDP socket and disconnecting its Cast TLS session. The epoch makes
+     * a late thread's cleanup a no-op whenever any newer session took over. Today each
+     * launch builds a fresh engine (CastLauncher), so this is hardening, not a behavior
+     * change — one wiring change away from being load-bearing.
+     */
+    private val sessionEpoch = AtomicLong(0L)
+
     /** ElapsedRealtime ms of the last received RTCP feedback of any kind (ACK/NACK/RR/PLI) — inactivity clock (M-1b). */
     @Volatile private var lastRtcpRxMs: Long = 0L
 
@@ -73,6 +84,7 @@ class CastStreamingEngine(
         onEnded: ((reason: String) -> Unit)? = null
     ): Pair<Boolean, String> {
         stop()
+        val myEpoch = sessionEpoch.incrementAndGet()
         val host = ir.link.targetHost
         val width = ir.video.width.coerceIn(640, 1920)
         val height = ir.video.height.coerceIn(360, 1080)
@@ -216,6 +228,7 @@ class CastStreamingEngine(
                 captureHub = captureHub,
                 drawPattern = drawPattern,
                 connId = connId,
+                sessionEpoch = myEpoch,
                 onEnded = onEnded
             )
         }, "cast-rtp-enc").apply { isDaemon = true; start() }
@@ -269,6 +282,7 @@ class CastStreamingEngine(
         captureHub: ScreenCaptureHub?,
         drawPattern: (Canvas, Int, Int, Long, Paint) -> Unit,
         connId: Int,
+        sessionEpoch: Long,
         onEnded: ((String) -> Unit)?
     ) {
         val wantScreen = ir.video.captureSource == CaptureSource.LIVE_SCREEN && captureHub?.isActive() == true
@@ -527,12 +541,16 @@ class CastStreamingEngine(
             runCatching { inputSurface?.release() }
             ring.clear()
             // Guaranteed cleanup + upward notification if loop exited unexpectedly (prevents zombie session!)
-            if (running.compareAndSet(true, false)) {
+            // R8-L7: epoch-gated — a stale thread whose stop() join timed out must NOT close
+            // the successor session's socket/disconnect its TLS session or fire its onEnded.
+            if (this.sessionEpoch.get() == sessionEpoch && running.compareAndSet(true, false)) {
                 runCatching { udpSocket?.close() }
                 udpSocket = null
                 runCatching { castClient.disconnect(stopApp = false) }
                 log(ProbeLevel.WARN, "CAST_RTP", "Cast Streaming terminated: $exitReason")
                 runCatching { onEnded?.invoke(exitReason) }
+            } else if (this.sessionEpoch.get() != sessionEpoch && running.get()) {
+                SessionTimeline.state("CAST_RTP", "Superseded encoder thread exited (epoch guard held, R8-L7)", connId)
             }
         }
     }

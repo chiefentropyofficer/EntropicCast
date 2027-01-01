@@ -341,12 +341,22 @@ object CastPipelineIrCompiler {
                 avcLevel = lvl
             )
         }
-        val effectiveBps = listOfNotNull(
+        // R8-L7: the 1 Mbps floor must never override a real sub-floor ceiling. The old
+        // `min().coerceAtLeast(1_000_000)` lifted a constrained encoder's sub-1M cap UP
+        // to 1 Mbps — defeating the very min() it was applied to (encoder-configure
+        // failure / bitrate overshoot on low-cap hardware). Floor only when the sub-1M
+        // minimum comes from the base profile alone. The old `linkCeil.takeIf { !isAirPlay
+        // || base > it }` condition was a no-op for the min (including linkCeil always
+        // yields the same minimum), so it is simply dropped here.
+        val bitrateCandidates = listOfNotNull(
             baseProfile.bitrateBps,
-            linkCeil.takeIf { !isAirPlay || baseProfile.bitrateBps > it },
+            linkCeil,
             vec.encoderMaxBitrateBps.takeIf { it > 0 },
             glovebox.videoBitrateCapBps.takeIf { it > 0 }
-        ).minOrNull()?.coerceAtLeast(1_000_000) ?: baseProfile.bitrateBps
+        )
+        val minBps = bitrateCandidates.minOrNull() ?: baseProfile.bitrateBps
+        val hardCapBelowFloor = bitrateCandidates.drop(1).any { it in 1 until 1_000_000 }
+        val effectiveBps = if (minBps < 1_000_000 && !hardCapBelowFloor) 1_000_000 else minBps
         val forceBase = glovebox.videoForceBaseline || baseProfile.avcProfile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
         val effectiveProfile = baseProfile.copy(
             bitrateBps = effectiveBps,

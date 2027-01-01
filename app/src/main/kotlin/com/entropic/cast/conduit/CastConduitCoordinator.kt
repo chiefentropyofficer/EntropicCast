@@ -164,8 +164,13 @@ class CastConduitCoordinator(
      * drops the heal's deltas when the counter moved — re-applying pre-Reset quarantine
      * conclusions onto the freshly cleaned state silently undid the recovery path the
      * Reset exists for.
+     * R8-M4: the same guard now also covers the attempt-feedback failure commit and the
+     * transient-cooldown commit (both used to check only targetGen, so a feedback landing
+     * in the gap between the Reset's counter bump and its second lock section resurrected
+     * a PERMANENT quarantine onto the freshly cleared file). @Volatile for the
+     * entry-time baselines those two paths read before acquiring [lock].
      */
-    private var chamberResetCount: Long = 0L
+    @Volatile private var chamberResetCount: Long = 0L
 
     private var lastVector: SinkVector? = null
     private var lastCandidates: List<CompiledCastAdapter> = emptyList()
@@ -247,7 +252,10 @@ class CastConduitCoordinator(
             .ifBlank { snap.upnpModelName }
             .ifBlank { "Receiver $fp" }
 
-        val chamber = CastEliminationChamber.load(context, fp)
+        // R8-L16: the chamber used to be loaded here (outside the lock) and wholesale-
+        // replaced into lastChamber below — it is now loaded INSIDE the lock at the
+        // assignment site so a concurrently committed feedback quarantine can no longer
+        // be silently dropped from memory.
         var glovebox = SinkGloveboxStore.load(context, fp)
         // H-1(c): URL refresh persists merge-aware (a concurrent coordinator instance's
         // pairing-key write for the same fingerprint survives).
@@ -352,7 +360,14 @@ class CastConduitCoordinator(
             if (targetGen != myGen) return uiSnapshotLocked()
             conduitRev++
             lastVector = vec
-            lastChamber = chamber
+            // R8-L16: load the chamber UNDER the lock (the old code read it at function
+            // entry, then wholesale-replaced lastChamber with that stale copy — a feedback
+            // commit landing between the read and this assignment was transiently lost
+            // from memory despite its merge-aware disk write). A disk-fresh read here
+            // includes every quarantine committed before this point, so the wholesale
+            // replace is now safe by construction; feedback commits bump conduitRev, not
+            // targetGen, so nothing else can interleave invisibly.
+            lastChamber = CastEliminationChamber.load(context, fp)
             lastGlovebox = glovebox
             lastSealed = sealed
             lastBlueprintMatched = false
@@ -820,6 +835,7 @@ class CastConduitCoordinator(
     ): FeedbackOutcome {
         val myGen: Long
         val myBaseRev: Long
+        val resetCountAtFeedbackStart: Long
         val vec: SinkVector
         val chamber: CastEliminationChamberState
         val glovebox: SinkGlovebox
@@ -829,6 +845,9 @@ class CastConduitCoordinator(
             if (vec.fingerprint != launch.ir.fingerprint) return FeedbackOutcome.NoActive
             myGen = targetGen
             myBaseRev = conduitRev
+            // R8-M4: baseline for the chamber-Reset guard below — same discipline the heal
+            // path has had since R3-M8.
+            resetCountAtFeedbackStart = chamberResetCount
             chamber = lastChamber ?: CastEliminationChamber.load(context, vec.fingerprint)
             glovebox = lastGlovebox ?: SinkGloveboxStore.load(context, vec.fingerprint)
             capSrc = captureSourceMode
@@ -940,24 +959,40 @@ class CastConduitCoordinator(
                 CastEliminationChamber.applyAndSave(context, vec.fingerprint, chamberMutator)
                 return FeedbackOutcome.NoActive
             }
-            // H-1: commit IN-MEMORY FIRST under the lock, bumping the mutation revision.
-            // When the world moved on since myBaseRev, RE-APPLY this failure onto the
-            // LATEST chamber instead of wholesale-replacing it — a pre-heal snapshot
-            // committed post-heal must never erase the heal's quarantines.
-            val commit = ConduitRevisionGate.commit(
-                latestRev = conduitRev,
-                baseRev = myBaseRev,
-                latest = lastChamber ?: updatedChamber,
-                derivedFromBase = updatedChamber,
-                mutator = chamberMutator
-            )
-            conduitRev = commit.revAfter
-            chamberCommitted = commit.state
-            chamberReMerged = commit.baseWasStale
-            lastChamber = chamberCommitted
-            // B-14 + H-1(c): persist inside the commit lock (memory-before-disk, disk writes
-            // serialize in commit order) and merge-aware across coordinator instances.
-            CastEliminationChamber.applyAndSave(context, vec.fingerprint, chamberMutator)
+            if (chamberResetCount != resetCountAtFeedbackStart) {
+                // R8-M4: the user reset the chamber while this attempt's feedback was in
+                // flight. The failure was measured on the pre-Reset attempt, so its
+                // recordFailure quarantine (permanent — non-self-heal reasons are never
+                // TTL-lifted) would resurrect exactly what the Reset erased from the file.
+                // Mirror commitHealResult's R3-M8 discipline: DROP the chamber effect
+                // (memory mutation AND the merge-aware persist); keep the deck/ledger
+                // bookkeeping so the deck still advances. The heal path below then works
+                // from the current committed state instead of the failure-derived one.
+                SessionTimeline.state(
+                    "CONDUIT_AUDIT",
+                    "Feedback chamber effect dropped — chamber was reset during the attempt (reset wins, R8-M4)"
+                )
+                chamberCommitted = lastChamber ?: CastEliminationChamber.load(context, vec.fingerprint)
+            } else {
+                // H-1: commit IN-MEMORY FIRST under the lock, bumping the mutation revision.
+                // When the world moved on since myBaseRev, RE-APPLY this failure onto the
+                // LATEST chamber instead of wholesale-replacing it — a pre-heal snapshot
+                // committed post-heal must never erase the heal's quarantines.
+                val commit = ConduitRevisionGate.commit(
+                    latestRev = conduitRev,
+                    baseRev = myBaseRev,
+                    latest = lastChamber ?: updatedChamber,
+                    derivedFromBase = updatedChamber,
+                    mutator = chamberMutator
+                )
+                conduitRev = commit.revAfter
+                chamberCommitted = commit.state
+                chamberReMerged = commit.baseWasStale
+                lastChamber = chamberCommitted
+                // B-14 + H-1(c): persist inside the commit lock (memory-before-disk, disk writes
+                // serialize in commit order) and merge-aware across coordinator instances.
+                CastEliminationChamber.applyAndSave(context, vec.fingerprint, chamberMutator)
+            }
             triedIrHashes += launch.ir.irHash
             attemptLedger += record
             activeDeck = activeDeck.mapIndexed { idx, e ->
@@ -1520,6 +1555,11 @@ class CastConduitCoordinator(
             st.copy(lastCooldownAtMs = now, cooldownCount = st.cooldownCount + 1, updatedAtMs = now)
         }
         var fp = ""
+        // R8-M4: baseline for the chamber-Reset guard — read before the lock so the guard
+        // catches a Reset that lands between the transient event and this commit (the
+        // entry read is a @Volatile load; a stale read merely leaves the tiny pre-R8
+        // window open for that one commit, it never drops a legitimate post-Reset one).
+        val resetCountAtTransientStart = chamberResetCount
         // H-1: the whole read-modify-write commits under the lock (the pre-fix code snapshotted
         // at entry, saved to disk OUTSIDE the lock, then committed memory guarded only by
         // targetGen — a pre-heal snapshot committed post-heal erased the heal's quarantines
@@ -1528,19 +1568,29 @@ class CastConduitCoordinator(
             val activeFp = lastVector?.fingerprint
             val targetFp = targetFingerprint?.takeIf { it.isNotBlank() } ?: activeFp ?: return
             fp = targetFp
-            if (activeFp == targetFp) {
-                val latestChamber = lastChamber ?: CastEliminationChamber.load(context, targetFp)
-                val latestBox = lastGlovebox ?: SinkGloveboxStore.load(context, targetFp)
-                conduitRev++
-                lastChamber = chamberMutator(latestChamber)
-                lastGlovebox = boxMutator(latestBox)
+            val resetDuringTransient = chamberResetCount != resetCountAtTransientStart && targetFp == activeFp
+            if (resetDuringTransient) {
+                // R8-M4: a Reset for THIS fingerprint landed while the transient was in
+                // flight — its cooldown counters would resurrect onto the freshly cleared
+                // files. Drop it (trivial data; the reset wins), same as the feedback path.
+            } else {
+                if (activeFp == targetFp) {
+                    val latestChamber = lastChamber ?: CastEliminationChamber.load(context, targetFp)
+                    val latestBox = lastGlovebox ?: SinkGloveboxStore.load(context, targetFp)
+                    conduitRev++
+                    lastChamber = chamberMutator(latestChamber)
+                    lastGlovebox = boxMutator(latestBox)
+                }
+                // Merge-aware persist — covers the inactive-target case too: the transient still
+                // happened on THIS fingerprint's files.
+                CastEliminationChamber.applyAndSave(context, targetFp, chamberMutator)
+                SinkGloveboxStore.applyAndSave(context, targetFp, boxMutator)
             }
-            // Merge-aware persist — covers the inactive-target case too: the transient still
-            // happened on THIS fingerprint's files.
-            CastEliminationChamber.applyAndSave(context, targetFp, chamberMutator)
-            SinkGloveboxStore.applyAndSave(context, targetFp, boxMutator)
         }
-        SessionTimeline.state("CONDUIT_TRANSIENT", "fp=$fp reason=$reason detail=$detail")
+        SessionTimeline.state(
+            "CONDUIT_TRANSIENT",
+            "fp=$fp reason=$reason detail=$detail" + if (resetCountAtTransientStart != chamberResetCount) " (cooldown dropped — chamber reset won, R8-M4)" else ""
+        )
     }
 
     /**

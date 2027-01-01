@@ -190,7 +190,11 @@ object CastCubeCompiler {
                 }
                 val latencyFinal = latency ?: LatencyClass.VIEWING_FLOOR
                 val deliveryTier = classifyDeliveryTier(latencyFinal, automation, hwDecoded)
-                val scorecard = computeScorecard(list, latencyFinal, sightGatePassed = false)
+                // R8-L5: sightGatePassed was a constant-false parameter at this only call
+                // site — the "VERIFIED" status branch was unreachable dead code. A fresh
+                // compile can only ever say PROBED/COMPILED; VERIFIED materializes solely
+                // via the seal path's toResolved rewrite.
+                val scorecard = computeScorecard(list, latencyFinal)
                 val candidate = CompiledCastAdapter(
                     adapterKey = adapterKey,
                     fingerprint = vec.fingerprint,
@@ -284,23 +288,29 @@ object CastCubeCompiler {
 
         dfs(0, emptySet())
 
-        val sorted = results.sortedWith(
+        // R8-L2: the 64-candidate cap truncated SILENTLY — unlike the node cap, no reason
+        // was recorded, so a kitchen-sink multi-protocol TV producing >maxCandidates
+        // complete assignments never disclosed that the ranked tail was dropped.
+        val sortedAll = results.sortedWith(
             compareBy<CompiledCastAdapter> { it.deliveryTier.rank }
                 .thenByDescending { it.isHardwareDecoded }
                 .thenByDescending { it.orderHintSum }
                 .thenBy { it.automationTier.rank }
-        ).take(req.maxCandidates)
+        )
+        val candidateCapRecorded = sortedAll.size > req.maxCandidates
+        val sorted = sortedAll.take(req.maxCandidates)
 
         // The node-cap truncation reason is appended once (flag-guarded) deep in the DFS;
         // on busy solves distinct().take(16) over insertion order could evict it, so pin
-        // it first whenever it was recorded.
+        // it first whenever it was recorded. R8-L2: the candidate-cap reason is pinned the
+        // same way.
         val distinct = rejected.distinct()
-        val surfacedReasons =
-            if (nodeCapRecorded)
-                (listOf("truncated_by_node_cap:$MAX_VISITED_NODES") +
-                    distinct.filterNot { it.startsWith("truncated_by_node_cap:") }).take(16)
-            else
-                distinct.take(16)
+        val pinnedCaps = mutableListOf<String>()
+        if (nodeCapRecorded) pinnedCaps += "truncated_by_node_cap:$MAX_VISITED_NODES"
+        if (candidateCapRecorded) pinnedCaps += "truncated_by_candidate_cap:${req.maxCandidates}"
+        val surfacedReasons = (pinnedCaps +
+            distinct.filterNot { it.startsWith("truncated_by_node_cap:") || it.startsWith("truncated_by_candidate_cap:") })
+            .take(16)
 
         return CompileResult(
             candidates = sorted,
@@ -430,14 +440,13 @@ object CastCubeCompiler {
 
     private fun computeScorecard(
         recipes: List<CastRecipe>,
-        latency: LatencyClass,
-        sightGatePassed: Boolean
+        latency: LatencyClass
     ): CapabilityScorecard {
         val total = recipes.size.coerceAtLeast(1)
         var verified = 0
         val entries = ArrayList<SubsystemScoreEntry>(recipes.size)
         for (r in recipes) {
-            val slotVerified = sightGatePassed || r.probeKernel != CastProbeKernelId.NONE
+            val slotVerified = r.probeKernel != CastProbeKernelId.NONE
             if (slotVerified) verified++
             entries += SubsystemScoreEntry(
                 slot = r.slot,
@@ -445,11 +454,7 @@ object CastCubeCompiler {
                 recipeTitle = r.title,
                 potentialPoints = 1,
                 actualPoints = if (slotVerified) 1 else 0,
-                status = when {
-                    sightGatePassed -> "VERIFIED"
-                    r.probeKernel != CastProbeKernelId.NONE -> "PROBED"
-                    else -> "COMPILED"
-                },
+                status = if (r.probeKernel != CastProbeKernelId.NONE) "PROBED" else "COMPILED",
                 detail = r.description
             )
         }
@@ -458,7 +463,7 @@ object CastCubeCompiler {
             potentialTotal = total,
             actualTotal = verified,
             percentage = pct,
-            sightGatePassed = sightGatePassed,
+            sightGatePassed = false,
             latencyClass = latency,
             entries = entries
         )

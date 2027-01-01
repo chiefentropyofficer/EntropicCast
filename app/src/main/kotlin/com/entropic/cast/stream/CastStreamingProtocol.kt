@@ -241,6 +241,12 @@ data class CastNackTuple(
     val packetId: Int,
     val bitmask: Int
 ) {
+    // R8-L11: this 0xFFFF "whole frame lost" convention is a DEFENSIVE extension, not
+    // receiver-observed wire behavior — real Cast NACKs carry packetId bounded by the
+    // frame's packet count, so this branch fires only on garbage. It is retained because
+    // CastStreamingProtocolTest pins the whole-frame recovery it enables (a malformed
+    // tuple degrades to a full-frame retransmit instead of a no-op), but it is not part
+    // of the OpenScreen/Chromium NACK wire contract.
     val isWholeFrameLost: Boolean get() = packetId == 0xFFFF
 }
 

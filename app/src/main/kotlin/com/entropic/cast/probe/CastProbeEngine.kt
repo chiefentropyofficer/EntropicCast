@@ -242,9 +242,12 @@ class CastProbeEngine(
                             }
                             val probedHttp = portResults.values.filter { it.label == "HTTP" }
                             val resetCount = probedHttp.count { it.verdict == PortVerdict.CLOSED_OR_REFUSED }
-                            val deadCount = probedHttp.count {
-                                it.verdict == PortVerdict.CLOSED_OR_REFUSED || it.verdict == PortVerdict.TIMEOUT
-                            }
+                            // R8-M3: route the dead-probe count through VpnHeuristics so the
+                            // accept-then-FIN shape (TCP_ONLY_SILENT — TCP open, GET answered
+                            // 0 bytes) counts as "no usable HTTP reply" exactly like reset and
+                            // read timeout; the old inline count missed it, letting a mostly-FIN
+                            // interceptor with >=1 reset escape VPN classification entirely.
+                            val deadCount = VpnHeuristics.deadHttpProbeCount(probedHttp)
                             // Audit M-14: pure dead-HTTP-pattern classifier replaces the old
                             // >=15-probed-ports gate that selective VPN interceptors slipped under.
                             // R3-M13b, revised in R4-1: the phone's OWN link address —
@@ -710,6 +713,22 @@ class CastProbeEngine(
         private const val HTTP_PROBE_CONCURRENCY = 6
         /** LRU cap for the :7236 dial-in rate-limit map (audit Low-24). */
         private const val DIAL_IN_LOG_LRU_CAP = 256
+
+        /**
+         * R8-M2: worst-case wall-clock budget of ONE full probe against a rich TV, for
+         * callers that block on the completion callback (the bridge's `probe_and_solve`
+         * lane). The engine fires `onSinkSnapshot` exactly once — at completion or on a
+         * crash — so this budget is only a safety cap against a wedged probe, never a
+         * truncated-result deadline. Sum of the fixed phase budgets: SSDP 2.8 s +
+         * per-location UPnP XML fetches (2.0 s connect + 2.5 s read each; target-filtered,
+         * typically 1–3) + mDNS 2.0 s + the 650 ms TCP sweep + the 10 s parallel
+         * HTTP-probe deadline + the sequential per-stack enrichers (AirPlay dynamic,
+         * /stream.xml, UPnP GetProtocolInfo, Tizen :8001, Eureka :8008, Cast availability
+         * :8009, VIDAA MQTT, Roku ECP, ATV :6467 TLS — each bounded ~1.5–4 s).
+         * The bridge's old flat 14 s await fired PROBE_TIMEOUT against healthy receivers
+         * whose real probe takes 18–28 s.
+         */
+        const val PROBE_WALL_BUDGET_MS = 60_000L
         private val SERVICE_TYPE_RX = Regex("<(?:[A-Za-z0-9_.-]+:)?serviceType[^>]*>([^<]+)</(?:[A-Za-z0-9_.-]+:)?serviceType>", RegexOption.IGNORE_CASE)
         private val SERVICE_BLOCK_RX = Regex("<(?:[A-Za-z0-9_.-]+:)?service\\b[^>]*>([\\s\\S]*?)</(?:[A-Za-z0-9_.-]+:)?service>", RegexOption.IGNORE_CASE)
         private val TLS_OR_BINARY_PORTS = setOf(
