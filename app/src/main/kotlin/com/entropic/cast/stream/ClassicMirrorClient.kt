@@ -234,7 +234,11 @@ class ClassicMirrorClient(
      * a chunked GET /stream.xml reply with no Content-Length used to leave its body
      * bytes on the wire, which the next readHttpResponse then misparsed as the POST
      * /stream status line. R9-3.1: every chunk is drained IN FULL — only the
-     * CAPTURE is bounded; the drain itself never stops mid-chunk.
+     * CAPTURE is bounded; the drain itself never stops mid-chunk. R10-H1: chunk
+     * sizes parse as Long, and an unparseable size token discards the pending
+     * remainder — a >2^31-1 size header used to overflow toIntOrNull(16) to
+     * null and break the drain with the chunk payload still on the wire (stray
+     * bytes, at the exact misparse cliff this drain exists to close).
      */
     internal fun readHttpResponse(input: InputStream): HttpReply? {
         return try {
@@ -293,8 +297,22 @@ class ClassicMirrorClient(
                 val sink = ByteArrayOutputStream(1024)
                 chunkDrain@ while (true) {
                     val sizeLine = readLineBounded(input) ?: break@chunkDrain
-                    val chunkSize = sizeLine.trim().split(';').firstOrNull()?.toIntOrNull(16) ?: break@chunkDrain
-                    if (chunkSize <= 0) {
+                    // R10-H1: parse as Long — a size header > 2^31-1 used to overflow
+                    // toIntOrNull(16) to null and break the drain with the chunk payload
+                    // still on the wire (those stray bytes were then misparsed as the
+                    // next reply's status line). The whole previously-parseable range
+                    // drains byte-identically; the 2^31-1..2^63-1 range now drains in
+                    // full like any other chunk instead of breaking with strays.
+                    val chunkSize = sizeLine.trim().split(';').firstOrNull()?.toLongOrNull(16)
+                    if (chunkSize == null) {
+                        // R10-H1: garbage size token (non-hex, or beyond Long range) —
+                        // the framing is corrupt, so the payload boundary is unknowable.
+                        // Discard what the receiver still has pending so those bytes can
+                        // never be misparsed as the next reply's status line.
+                        discardPending(input)
+                        break@chunkDrain
+                    }
+                    if (chunkSize <= 0L) {
                         // Terminal 0-chunk: consume the trailer lines up to the blank line.
                         while (true) {
                             val trailer = readLineBounded(input) ?: break@chunkDrain
@@ -303,15 +321,17 @@ class ClassicMirrorClient(
                         break
                     }
                     var still = chunkSize
-                    val readBuf = ByteArray(minOf(still, 1024))
-                    while (still > 0) {
-                        val n = input.read(readBuf, 0, minOf(readBuf.size, still))
+                    val readBuf = ByteArray(minOf(still, 1024L).toInt())
+                    while (still > 0L) {
+                        val n = input.read(readBuf, 0, minOf(readBuf.size.toLong(), still).toInt())
                         if (n < 0) break@chunkDrain
                         if (sink.size() < MAX_BODY_BYTES) {
                             sink.write(readBuf, 0, minOf(n, MAX_BODY_BYTES - sink.size()))
                         }
                         still -= n
-                        consumed += n
+                        // R10-H1: saturate — a body whose chunks sum past 2^31 (possible
+                        // only under garbage/oversize framing) must not wrap the counter.
+                        consumed = (consumed.toLong() + n).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                     }
                     // Consume the CRLF that follows each chunk body.
                     readLineBounded(input)
@@ -336,6 +356,29 @@ class ClassicMirrorClient(
         return sb.toString()
     }
 
+    /**
+     * R10-H1: corrupt chunked framing — discard whatever the receiver still has
+     * pending (until EOF, a read timeout, or [MAX_DISCARD_BYTES]) so those bytes
+     * can never be misparsed as the next reply's status line. Never throws: a
+     * stream that misbehaves here is simply left as-is; the next read then
+     * reports EOF or times out, which every caller of [readHttpResponse] already
+     * handles.
+     */
+    private fun discardPending(input: InputStream) {
+        val buf = ByteArray(1024)
+        var discarded = 0L
+        try {
+            while (discarded < MAX_DISCARD_BYTES) {
+                val n = input.read(buf)
+                if (n < 0) break
+                discarded += n
+            }
+        } catch (_: Throwable) {
+            // EOF-adjacent failure, read timeout, or a closed stream — nothing
+            // more to discard.
+        }
+    }
+
     private fun isHttp2xx(statusLine: String): Boolean {
         val code = HTTP_STATUS_RX.find(statusLine.trim())?.groupValues?.get(1)?.toIntOrNull() ?: return false
         return code in 200..299
@@ -353,6 +396,9 @@ class ClassicMirrorClient(
         private const val READ_TIMEOUT_MS = 1200
         private const val MAX_HEADER_BYTES = 4096
         private const val MAX_BODY_BYTES = 65536
+
+        /** R10-H1: discard budget for a chunked body whose framing cannot be parsed. */
+        private const val MAX_DISCARD_BYTES = 1_048_576L
 
         /** Timeline hex-dump budget for the 7100 RX monitor. */
         private const val MAX_WIRE_DUMPS_PER_SECOND = 30
