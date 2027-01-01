@@ -1,11 +1,16 @@
 package com.entropic.cast.stream
 
 /**
- * G0 gate for the extracted [SegmentCutPolicy] (M-2 / M-3):
+ * G0 gate for the extracted [SegmentCutPolicy] (M-2 / M-3, R4-15 honest contract):
  *  - target reached + keyframe -> cut (keyframe-anchored cut window incl. its 300 ms floor);
  *  - the overtime hold engages past target + 1.2 s and is bounded;
- *  - held frames flush into the NEW segment (the overtime segment finalizes without them),
- *    so no published segment exceeds its declared EXTINF/TARGETDURATION;
+ *  - held frames are DROPPED at the forced cut (R3-M2: they reference the old segment's
+ *    GOP) — the overtime segment finalizes WITHOUT them and the anchoring IDR starts the
+ *    new segment alone. The forced-cut segment's span is bounded by
+ *    target + OVERTIME_GRACE_MS + one frame; on this rare encoder-starved path that can
+ *    exceed the declared EXTINF by up to the grace (the normal in-window cut stays inside
+ *    the window, and the segmenter's hold-gated audio appender keeps audio from inflating
+ *    the span further — R4-15);
  *  - the no-IDR bound path drops held mid-GOP frames, cuts, and keeps the next segment
  *    empty until a keyframe starts it.
  * Plain-JVM main() runner (repo wall: stdlib only, no test framework dep).

@@ -368,9 +368,15 @@ class HlsStreamProducer(
                             putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
                         }
                         var cachedCodecConfig: ByteArray? = null
-                        // M-3: held overtime AUs now flush into the NEW segment via
-                        // [SegmentCutPolicy] (the overtime segment finalizes without them),
-                        // so no published segment exceeds its declared EXTINF/TARGETDURATION.
+                        // M-3/R3-M2: the overtime segment finalizes WITHOUT the held video
+                        // AUs (they are dropped at the forced cut), and R4-15 gates the
+                        // silent-audio appender during the hold so audio cannot inflate the
+                        // overtime segment beyond the video span. The forced-cut segment's
+                        // muxed span stays <= target + OVERTIME_GRACE_MS + one frame — the
+                        // honest contract: on this rare encoder-starved path that bound can
+                        // exceed the playlist's declared EXTINF (segSec) / TARGETDURATION
+                        // (segSec+1) by up to the grace; the normal in-window IDR cut path
+                        // keeps every segment inside the declared window.
                         val cutPolicy = SegmentCutPolicy(segTargetMs, holdBoundFrames = fps * 2)
                         val overtimeHold = ArrayList<Triple<ByteArray, Long, Boolean>>()
 
@@ -405,8 +411,16 @@ class HlsStreamProducer(
                         while (isCurrent()) {
                             val nowMs = SystemClock.elapsedRealtime()
                             if (audioBaseMs > 0L) {
+                                // R4-15 (the R3-M2 duration half): during the overtime hold
+                                // the current segment is already past its target — appending
+                                // the due silent-audio frames while the video P-frames sit in
+                                // the hold list inflated the published overtime segment's
+                                // audio span to target+grace+holdBound (~4.5 s against
+                                // EXTINF:2.0). Advance the audio clock WITHOUT writing,
+                                // mirroring the held video frames' drop at the forced cut.
+                                val holdingNow = cutPolicy.isHolding
                                 while (MpegTsMuxer.audioFrameDueMs(audioBaseMs, audioIndex) <= nowMs) {
-                                    muxer.writeSilentAudioFrame()
+                                    if (!holdingNow) muxer.writeSilentAudioFrame()
                                     audioIndex++
                                 }
                             }
@@ -562,8 +576,12 @@ class HlsStreamProducer(
                             if (!isCurrent()) break
                             frameIndex++
                             val audioNowMs = SystemClock.elapsedRealtime()
+                            // R4-15 (the R3-M2 duration half): same hold gate as the capture
+                            // path — never append silent audio into a segment that is past
+                            // its target and waiting for the anchoring IDR.
+                            val holdingNow = cutPolicy.isHolding
                             while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
-                                muxer.writeSilentAudioFrame()
+                                if (!holdingNow) muxer.writeSilentAudioFrame()
                                 audioIndex++
                             }
                             localSeq++
