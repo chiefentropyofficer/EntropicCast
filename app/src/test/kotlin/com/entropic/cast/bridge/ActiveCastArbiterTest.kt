@@ -159,6 +159,32 @@ fun main() {
     tok.release("ui", t3)
     check("R4-8: token cleanup", tok.currentOwner() == null)
 
+    // ------------------------------------------ 9. R5-2: currentClaimTokenOf (stop-path snapshot)
+    // A stop path snapshots its token at entry, then releases token-checked AFTER the
+    // heavy teardown — the snapshot must return -1 for a non-owner and the LIVE token
+    // for the owner, and the R5-2 interleaving (newer same-tag claim during teardown)
+    // must survive the stale stop's release.
+    val tok2 = ActiveCastArbiter()
+    check("R5-2: currentClaimTokenOf is -1 with no owner", tok2.currentClaimTokenOf("bridge") == -1L)
+    val stopToken = tok2.claim("bridge") { }
+    check("R5-2: currentClaimTokenOf returns the live claim's token for the owner",
+        tok2.currentClaimTokenOf("bridge") == stopToken, "got ${tok2.currentClaimTokenOf("bridge")} want $stopToken")
+    check("R5-2: currentClaimTokenOf is -1 for a non-owner while another owns",
+        tok2.currentClaimTokenOf("ui") == -1L)
+    // The R5-2 interleaving: a quick re-tap re-claims the same tag DURING the stop's
+    // teardown (stopAll join) — the newer claim gets a fresh token.
+    val reToken = tok2.claim("bridge") { }
+    check("R5-2: re-claim during teardown mints a distinct token", reToken != stopToken)
+    // The stale stop's token-checked release (snapshot taken at ENTRY) must not drop it.
+    tok2.release("bridge", stopToken)
+    check("R5-2: stale stop's token-checked release leaves the re-claim live", tok2.currentOwner() == "bridge")
+    check("R5-2: snapshot after re-claim returns the NEW token",
+        tok2.currentClaimTokenOf("bridge") == reToken)
+    tok2.release("bridge", reToken)
+    check("R5-2: the re-claim's own release clears it", tok2.currentOwner() == null)
+    check("R5-2: -1 token degrades to the tag-only no-op for a non-owner",
+        run { tok2.release("bridge", -1L); tok2.currentOwner() == null })
+
     println(if (failures == 0) "ACTIVE CAST ARBITER M-24: ALL PASS" else "ACTIVE CAST ARBITER M-24: $failures FAILURE(S)")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

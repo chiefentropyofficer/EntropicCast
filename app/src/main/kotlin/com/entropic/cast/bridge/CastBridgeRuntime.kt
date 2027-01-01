@@ -71,6 +71,16 @@ object CastBridgeRuntime {
      */
     const val EXTRA_START_TOKEN = "bridge_start_token"
 
+    /**
+     * R5-1: how long a start intent may sit awaiting its consent grant before a newer
+     * startCast force-takes-over the consent window. The trampoline's onDestroy echo
+     * resolves the normal abandonment paths; this TTL is the belt for paths that never
+     * reach the trampoline (a PendingIntent EntropicUI never fires) or whose echo is
+     * lost — without it the in-flight flag wedges true and every future startCast
+     * returns START_ALREADY_PENDING forever.
+     */
+    private const val CONSENT_FLOW_TTL_MS = 60_000L
+
     /** Owner tag this runtime registers under the shared single-cast arbiter (M-24). */
     private const val BRIDGE_OWNER_TAG = "bridge"
 
@@ -119,6 +129,10 @@ object CastBridgeRuntime {
     // stamping a second token over the first.
     private val startIntentInFlight = AtomicBoolean(false)
 
+    /** R5-1: when the in-flight start intent captured the consent window (CAS timestamp). */
+    @Volatile
+    private var pendingStartAtMs = 0L
+
     @Volatile
     private var cachedPermission: ScreenCapturePermission? = null
 
@@ -157,6 +171,26 @@ object CastBridgeRuntime {
                     // single-cast claim goes back to the pool (M-24, idempotent release).
                     ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG)
                     updateState(ctx2) { it.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false) }
+                } else if (ctx2 != null && state.phase == CastBridgeContract.PHASE_PROBING) {
+                    // R5-10: a start that dies mid-startup (TV off mid-handshake,
+                    // projection revoked, receiver teardown) never produces an
+                    // onStartOutcome in the killed paths — the launcher's wasKilled gate
+                    // drops the ok — and the CASTING-only correction above left the
+                    // dropdown at "starting" forever. A stop callback while PROBING is
+                    // authoritative for "the startup died": publish the honest error.
+                    // (A user stop transiently lands here too — stopBridgeCast then
+                    // overwrites with IDLE, which is the correct final state.)
+                    updateState(ctx2) {
+                        it.copy(
+                            phase = CastBridgeContract.PHASE_ERROR,
+                            verifiedLive = false,
+                            errorCode = "START_ABORTED",
+                            errorTitle = "Cast Stopped During Startup",
+                            errorExplanation = "The connection to the display dropped while the cast was starting. Tap Cast to retry.",
+                            errorFixAction = CastBridgeContract.FIX_RETRY,
+                            errorFixLabel = "Retry"
+                        )
+                    }
                 }
             }
             handler.onActiveModeChanged = { active ->
@@ -164,6 +198,20 @@ object CastBridgeRuntime {
                 if (ctx2 != null && active == null && state.phase == CastBridgeContract.PHASE_CASTING) {
                     ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG)
                     updateState(ctx2) { it.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false) }
+                } else if (ctx2 != null && active == null && state.phase == CastBridgeContract.PHASE_PROBING) {
+                    // R5-10: same PROBING correction as onCastStopped — the mode cleared
+                    // while a start was still probing means the startup died.
+                    updateState(ctx2) {
+                        it.copy(
+                            phase = CastBridgeContract.PHASE_ERROR,
+                            verifiedLive = false,
+                            errorCode = "START_ABORTED",
+                            errorTitle = "Cast Stopped During Startup",
+                            errorExplanation = "The connection to the display dropped while the cast was starting. Tap Cast to retry.",
+                            errorFixAction = CastBridgeContract.FIX_RETRY,
+                            errorFixLabel = "Retry"
+                        )
+                    }
                 }
             }
             val testServer = TestStreamServer(ctx) { /* headless */ }
@@ -625,22 +673,42 @@ object CastBridgeRuntime {
             )
         }
         val label = shortLabel.trim().ifBlank { state.activeTarget.ifBlank { prepared.ir.link.targetHost } }
-        // R4-4: refuse a second start intent while the previous one is still awaiting its
-        // consent grant (or is mid direct-launch). The old single-slot wiring let every
-        // startCast stamp a fresh token over its predecessor's, so both consents of a
-        // double-tap read the same latest token and both passed every M-22 gate — the
-        // second worker's hub.startSession then released the first's in-flight projection
-        // (or published PIPELINE_BUSY over a healthy live cast). Newest-wins is for
-        // STARTS; a still-unresolved consent is not superseded, it is refused.
+        // R4-4 + R5-1: refuse a second start intent while the previous one is still
+        // awaiting its consent grant. The old single-slot wiring let every startCast
+        // stamp a fresh token over its predecessor's, so both consents of a double-tap
+        // read the same latest token and both passed every M-22 gate. R5-1 bounds the
+        // refusal: an in-flight intent older than CONSENT_FLOW_TTL_MS is treated as
+        // abandoned (trampoline destroyed without a result, or a PendingIntent the
+        // external UI never fired) — without the takeover, the flag wedged true and
+        // every future startCast refused forever with a dead-loop Retry button. A late
+        // grant for the abandoned intent carries a token that no longer matches the
+        // slot and is dropped by the R4-4 mismatch branch.
         if (!startIntentInFlight.compareAndSet(false, true)) {
-            return errorBundle(
-                code = "START_ALREADY_PENDING",
-                title = "Cast Start Already In Progress",
-                explanation = "A cast start is still waiting for the screen-capture prompt (or finishing startup). Let it finish or stop the cast, then tap Cast again.",
-                fixAction = CastBridgeContract.FIX_RETRY,
-                fixLabel = "Retry"
-            )
+            val stale = System.currentTimeMillis() - pendingStartAtMs > CONSENT_FLOW_TTL_MS
+            if (!stale) {
+                return errorBundle(
+                    code = "START_ALREADY_PENDING",
+                    title = "Cast Start Already In Progress",
+                    explanation = "A cast start is still waiting for the screen-capture prompt. Answer or dismiss the prompt (or stop the cast), then tap Cast again.",
+                    fixAction = CastBridgeContract.FIX_RETRY,
+                    fixLabel = "Retry"
+                )
+            }
+            // TTL takeover: force-clear the abandoned intent's flag, then re-CAS so two
+            // racing takeovers still resolve to exactly one winner.
+            startIntentInFlight.set(false)
+            if (!startIntentInFlight.compareAndSet(false, true)) {
+                return errorBundle(
+                    code = "START_ALREADY_PENDING",
+                    title = "Cast Start Already In Progress",
+                    explanation = "A cast start is still waiting for the screen-capture prompt. Answer or dismiss the prompt (or stop the cast), then tap Cast again.",
+                    fixAction = CastBridgeContract.FIX_RETRY,
+                    fixLabel = "Retry"
+                )
+            }
+            SessionTimeline.state("BRIDGE_START", "abandoned consent intent (>${CONSENT_FLOW_TTL_MS / 1000}s without a result) taken over by a new start")
         }
+        pendingStartAtMs = System.currentTimeMillis()
         pendingStartLabel = label
         // M-22: capture the epoch of THIS start intent. A stopCast() while the consent
         // dialog is up (or while the pipeline is starting) bumps the epoch and makes the
@@ -711,8 +779,18 @@ object CastBridgeRuntime {
             startTokenExtra == 0L -> pendingStartToken
             startTokenExtra == pendingStartToken -> startTokenExtra
             else -> {
-                cachedPermission = null
-                SessionTimeline.state("BRIDGE_START", "consent result ignored — grant belongs to a superseded or already-consumed start intent")
+                // R5-3a/R5-4: this result belongs to a superseded, already-consumed, or
+                // stopped intent — but a GRANT is still a fresh, unconsumed permission
+                // (its start never launched, so nothing consumed the Intent). Cache it
+                // so the next Cast tap direct-launches instead of re-prompting — the
+                // base behavior R4-4's nulling dropped on the floor, which also erased
+                // the permission a healthy live start had just cached when a duplicate
+                // grant of the same PI arrived. When the current start already cached
+                // the same grant this is a value no-op.
+                if (perm != null) {
+                    cachedPermission = perm
+                }
+                SessionTimeline.state("BRIDGE_START", "consent result ignored — its start intent was superseded, already consumed, or stopped mid-consent")
                 return
             }
         }
@@ -758,11 +836,13 @@ object CastBridgeRuntime {
         label: String,
         startToken: Long
     ) {
-        // R4-4: the launch is underway — past the consent window. From here the epoch
-        // tokens own newest-wins (a newer begin() invalidates this worker at every
-        // gate below), so the next startCast may proceed; a second start while the
-        // FIRST was still consent-pending was already refused in startCast.
-        startIntentInFlight.set(false)
+        // R4-4/R5-3b: the launch is underway — past the consent window. Clear the dedup
+        // flag ONLY while this start's token still owns the slot: a stop (or a newer
+        // start that took over) may have replaced the slot since, and an unconditional
+        // clear would open the NEWER start's consent window to a third start.
+        if (pendingStartToken == startToken) {
+            startIntentInFlight.set(false)
+        }
         // M-22: a stop that already landed cancels this start before it touches the
         // arbiter or publishes PROBING — the stop path owns the state from here on.
         if (!epochGate.isCurrent(startToken)) return
@@ -850,15 +930,35 @@ object CastBridgeRuntime {
                         // state field may be published from here.
                         runCatching { castHandler?.stopAll("bridge start cancelled by stop") }
                     } else if (ok) {
-                        updateState(context) {
-                            it.copy(
-                                phase = CastBridgeContract.PHASE_CASTING,
-                                activeTarget = label,
-                                activeShortLabel = label,
-                                verifiedLive = false
-                            )
+                        if (castHandler?.activeMode() == null) {
+                            // R5-9: the kill chains (streamer fail-fast, transport loss,
+                            // hub revoke) do NOT bump the epoch gate — a kill completing
+                            // between the launcher's wasKilled() check and this publish
+                            // still carried a live-looking ok here. Nothing active means
+                            // nothing live: publish the honest startup error, never
+                            // CASTING-with-zero-video (the R4-3/R5-5 wedge shape).
+                            updateState(context) {
+                                it.copy(
+                                    phase = CastBridgeContract.PHASE_ERROR,
+                                    verifiedLive = false,
+                                    errorCode = "START_ABORTED",
+                                    errorTitle = "Cast Stopped During Startup",
+                                    errorExplanation = "The connection dropped while the cast was starting. Tap Cast to retry.",
+                                    errorFixAction = CastBridgeContract.FIX_RETRY,
+                                    errorFixLabel = "Retry"
+                                )
+                            }
+                        } else {
+                            updateState(context) {
+                                it.copy(
+                                    phase = CastBridgeContract.PHASE_CASTING,
+                                    activeTarget = label,
+                                    activeShortLabel = label,
+                                    verifiedLive = false
+                                )
+                            }
+                            scheduleTransmissionVerification(context)
                         }
-                        scheduleTransmissionVerification(context)
                     } else {
                         // The consent Intent was consumed by this failed start; drop it so the
                         // next startCast re-opens the trampoline instead of reusing a dead token.
@@ -929,8 +1029,15 @@ object CastBridgeRuntime {
 
     fun stopCast(context: Context, reason: String = "Stopped by user"): Bundle {
         ensureInitialized(context)
+        // R5-2: snapshot OUR claim token BEFORE the heavy teardown. A quick re-tap can
+        // re-claim "bridge" (same-tag refresh, no hook dispatch) while stopAll joins for
+        // up to ~1.5 s — the old tag-only release then dropped the NEW start's
+        // registration and left its live cast unarbitrated (the M-24 violation). The
+        // token-checked release only clears the registration this stop observed at
+        // entry; -1 (not owner) degrades to the same no-op the tag-only form had.
+        val arbiterClaimToken = ActiveCastArbiter.PROCESS.currentClaimTokenOf(BRIDGE_OWNER_TAG)
         stopBridgeCast(context, reason)
-        ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG)
+        ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, arbiterClaimToken)
         return Bundle().apply {
             putBoolean(CastBridgeContract.KEY_OK, true)
             putString(CastBridgeContract.KEY_PHASE, CastBridgeContract.PHASE_IDLE)

@@ -23,10 +23,18 @@ class CastPermissionTrampolineActivity : Activity() {
         intent.getLongExtra(CastBridgeRuntime.EXTRA_START_TOKEN, 0L)
     }.getOrDefault(0L)
 
+    /**
+     * R5-1: set on every path that already delivered a consent result, so the
+     * [onDestroy] abandonment echo fires only when the activity is destroyed WITHOUT a
+     * result (system kill, task removal, OEM finish-while-covered).
+     */
+    private var resolved = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (mgr == null) {
+            resolved = true
             CastBridgeRuntime.onMediaProjectionResult(this, null, startTokenExtra())
             finish()
             return
@@ -35,6 +43,7 @@ class CastPermissionTrampolineActivity : Activity() {
             @Suppress("DEPRECATION")
             startActivityForResult(mgr.createScreenCaptureIntent(), REQ_CAPTURE)
         }.onFailure {
+            resolved = true
             CastBridgeRuntime.onMediaProjectionResult(this, null, startTokenExtra())
             finish()
         }
@@ -44,6 +53,7 @@ class CastPermissionTrampolineActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_CAPTURE) {
+            resolved = true
             val perm = if (resultCode == RESULT_OK && data != null) {
                 ScreenCapturePermission(resultCode, data)
             } else {
@@ -52,6 +62,18 @@ class CastPermissionTrampolineActivity : Activity() {
             CastBridgeRuntime.onMediaProjectionResult(this, perm, startTokenExtra())
         }
         finish()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (!resolved) {
+            // R5-1: destroyed without a consent result — the consent flow is dead. Echo
+            // a null result so the runtime consumes the in-flight intent instead of
+            // refusing every future startCast with START_ALREADY_PENDING forever (the
+            // runtime's TTL is the belt for the case where even this echo is lost).
+            resolved = true
+            CastBridgeRuntime.onMediaProjectionResult(this, null, startTokenExtra())
+        }
     }
 
     companion object {

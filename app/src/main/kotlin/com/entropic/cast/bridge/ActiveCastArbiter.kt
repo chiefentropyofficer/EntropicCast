@@ -17,9 +17,11 @@ package com.entropic.cast.bridge
  * bridge start releasing "bridge" would drop a newer bridge start's registration and
  * leave its live cast unarbitrated. [claim] therefore returns a per-claim token, and
  * [release] accepts it: a token-checked release only clears the registration that token
- * belongs to. The tag-only [release] (default token) remains the stop-path form: after
- * stopBridgeCast nothing of that owner is live, so dropping whatever the tag holds is
- * correct.
+ * belongs to. R5-2 correction: even a STOP path can no longer use the tag-only form
+ * blindly — a quick re-tap re-claims the same tag DURING the stop's heavy teardown, and
+ * the teardown-completing release would drop the fresh claim. Stop paths snapshot
+ * [currentClaimTokenOf] at entry and release token-checked; the tag-only form remains
+ * only for paths that know no newer same-tag claim can exist (process teardown).
  *
  * Wiring contract:
  *  - claim ONLY from a start path; an onPreempted hook is a pure stop path and must
@@ -97,6 +99,17 @@ class ActiveCastArbiter {
             owner = null
             onPreempted = null
         }
+    }
+
+    /**
+     * R5-2: token of the registration [ownerTag] currently holds, or -1 when it does
+     * not own. Lets a stop path snapshot its claim BEFORE a heavy teardown and release
+     * token-checked afterwards — a newer same-tag claim made during the teardown gets a
+     * fresh token and the stale stop's release no-ops against it instead of dropping
+     * the live cast's registration.
+     */
+    fun currentClaimTokenOf(ownerTag: String): Long = synchronized(lock) {
+        if (owner == ownerTag) currentClaimToken else -1L
     }
 
     companion object {
