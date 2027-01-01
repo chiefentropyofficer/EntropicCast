@@ -103,7 +103,14 @@ data class AttemptRecord(
     val endSeq: Long,
     val feedback: VisualFeedback,
     val analysis: CausalAnalysis,
-    val recordedAtMs: Long = System.currentTimeMillis()
+    val recordedAtMs: Long = System.currentTimeMillis(),
+    /**
+     * M-15: true when this attempt outlived the SessionTimeline ring — the causal slice was
+     * missing [eventsLostToWrap] opening events, so the analysis ran on the retained tail
+     * only. The healer consumes these as evidence-completeness flags, never silently.
+     */
+    val sliceWrapped: Boolean = false,
+    val eventsLostToWrap: Long = 0L
 )
 
 enum class HealStatus { HEALED, HARD_BLOCKED, EXHAUSTED }
@@ -129,16 +136,6 @@ object LogCausalAnalyzer {
     private val soapErrRegex = Regex("""errorCode=(\d+)""", RegexOption.IGNORE_CASE)
     private val upnpErrTagRegex = Regex("""<errorCode>\s*(\d+)\s*</errorCode>""", RegexOption.IGNORE_CASE)
     private val totalBytesRegex = Regex("""totalBytes=(\d+)""")
-
-    /**
-     * Structured carrier-grade NAT range (RFC 6598 100.64.0.0/10, which includes the
-     * Tailscale-style 100.100.* overlay). Anchored on true octet boundaries, not word
-     * boundaries: the left lookbehind (?<![\d.]) rejects any quad preceded by a digit OR
-     * a dot, so version strings ("fw 4.100.100.5", "1.100.64.1.2") never trip; the right
-     * lookahead (?!\.?\d) rejects a following fifth octet ("100.64.1.2.5") while still
-     * allowing ":41641", "/", ")", sentence periods before non-digits, and end-of-string.
-     */
-    private val cgnatIpRegex = Regex("""(?<![\d.])100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?!\.?\d)""")
 
     /**
      * A real seek storm is a LOOP: several far-from-EOF seeks and/or 416 responses in one
@@ -188,7 +185,12 @@ object LogCausalAnalyzer {
             val dl = d.lowercase(Locale.ROOT)
             val tag = e.tag
 
-            if (cgnatIpRegex.containsMatchIn(d) || "vpnintercept=true" in dl) {
+            // M-14: VPN classification lives in the probe layer (CastProbeEngine link-aware
+            // heuristic feeding vec.proxyIntercepted, plus the structured vpnIntercept=true
+            // summary field). Raw log-text IP sniffing is GONE: a TV legitimately numbered in
+            // 100.64.0.0/10 whose own IP appeared in a connect-error line used to false-positive
+            // VPN_INTERCEPT and hard-block self-heal for a non-VPN network.
+            if ("vpnintercept=true" in dl) {
                 sawVpnIntercept = true
             }
             if ("fairplay" in dl || "drm_wall" in dl || (tag in rtspWireTags && ("403" in d || "470" in d))) {
@@ -311,12 +313,9 @@ object LogCausalAnalyzer {
                         sawControlLaunchFailed = true
                     }
                 }
-                "DLNA" -> {
-                    soapErrRegex.findAll(d).forEach { soapErrors += it.groupValues[1] }
-                    upnpErrTagRegex.findAll(d).forEach { soapErrors += it.groupValues[1] }
-                    if ("illegal mime" in dl) soapErrors += "714"
-                    if ("transition not available" in dl) soapErrors += "701"
-                }
+                // Low-15: the exact-tag "DLNA" analyzer branch was dead — no emitter produces
+                // that tag (the ~40 other consumed tags are verified against emitters). The
+                // SOAP error paths that matter all arrive on SOAP_RESP/SOAP_ERR/DLNA_STATE.
             }
         }
 
@@ -460,9 +459,10 @@ object MasterLogSelfHealer {
 
         val allSymptoms = attempts.flatMap { it.analysis.symptoms }.toSet()
 
-        // Hard wall #1: local VPN/firewall intercept (structured 100.64.0.0/10 CGNAT detection)
+        // Hard wall #1: local VPN/firewall intercept (probe-layer link-aware heuristic;
+        // M-14 removed the log-text CGNAT-IP sniffing that false-positived on receiver IPs)
         if (vec.proxyIntercepted || WireSymptom.VPN_INTERCEPT in allSymptoms) {
-            val reason = "Local VPN/firewall intercepted LAN traffic to ${vec.targetHost} (proxy/100.64.0.0/10 CGNAT detected). Disable or bypass local LAN/RFC1918 in your VPN app, then re-probe."
+            val reason = "Local VPN/firewall intercepted LAN traffic to ${vec.targetHost} (probe-layer VPN intercept heuristic). Disable or bypass local LAN/RFC1918 in your VPN app, then re-probe."
             return HealResult(
                 status = HealStatus.HARD_BLOCKED,
                 healPass = healPass,

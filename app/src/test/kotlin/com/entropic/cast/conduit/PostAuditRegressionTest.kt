@@ -160,13 +160,13 @@ fun main() {
         "symptoms=${vpnSymptoms("Receiver 'rethink lounge tv' answered")}"
     )
     assertFix(
-        "R6b: an octet-anchored 100.100.1.1 IS a VPN intercept",
-        WireSymptom.VPN_INTERCEPT in vpnSymptoms("route via 100.100.1.1 (tailscale0)"),
+        "R6b: log-text IPs are never VPN intercepts (M-14: CGNAT check moved to the phone's own link; a TV IP in a log line must not poison the healer)",
+        WireSymptom.VPN_INTERCEPT !in vpnSymptoms("route via 100.100.1.1 (tailscale0)"),
         "symptoms=${vpnSymptoms("route via 100.100.1.1 (tailscale0)")}"
     )
     assertFix(
-        "R6c: 100.64.0.5 (CGNAT block) IS a VPN intercept (old substring missed 63/64 of the range)",
-        WireSymptom.VPN_INTERCEPT in vpnSymptoms("peer 100.64.0.5:41641 answered"),
+        "R6c: a CGNAT-range TV IP in a log line is NOT a VPN intercept (M-14: classification is the probe layer's structured verdict, not log text)",
+        WireSymptom.VPN_INTERCEPT !in vpnSymptoms("peer 100.64.0.5:41641 answered"),
         "symptoms=${vpnSymptoms("peer 100.64.0.5:41641 answered")}"
     )
     assertFix(

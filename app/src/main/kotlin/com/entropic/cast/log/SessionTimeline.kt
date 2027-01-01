@@ -61,6 +61,7 @@ object SessionTimeline {
     private val sessionFmt = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
 
     @Volatile private var appContext: Context? = null
+    @Volatile private var fileSink: File? = null
     @Volatile var sessionId: String = "S-INIT"
         private set
     @Volatile var activeButton: String = "IDLE"
@@ -74,6 +75,24 @@ object SessionTimeline {
 
     fun init(context: Context) {
         appContext = context.applicationContext
+        startInternal()
+    }
+
+    /**
+     * Plain-JVM overload (audit M-9): master-log lines append to a file under [logDir] via the
+     * same single writer thread instead of MediaStore, so the timeline — including honest
+     * dropped-event accounting — is fully exercisable in `fun main()` tests. The Context
+     * version delegates to the same [startInternal] core.
+     */
+    fun init(logDir: File) {
+        if (!started.get()) {
+            runCatching { logDir.mkdirs() }
+            fileSink = File(logDir, "EntropicCast_Timeline.log")
+        }
+        startInternal()
+    }
+
+    private fun startInternal() {
         if (started.compareAndSet(false, true)) {
             monoOriginMs = monotonicMs()
             sessionId = synchronized(sessionFmt) { "S${sessionFmt.format(Date())}" }
@@ -87,10 +106,51 @@ object SessionTimeline {
 
     fun currentSeq(): Long = eventCount.get()
 
+    /**
+     * Attempt token for causal slicing (audit M-9/M-15): the timeline sequence AT CALL.
+     * Capture at every launch start; the attempt's causal window is `sliceSince(token)` —
+     * never a fabricated `currentSeq() - 80` window that can bleed a previous candidate's
+     * events into the current attempt's evidence.
+     */
+    fun beginAttempt(): Long = eventCount.get()
+
+    /** Honest attempt slice (M-15): the retained events plus explicit wrap accounting. */
+    data class AttemptSlice(
+        val events: List<TimelineEvent>,
+        /** True when events of THIS window were already evicted from the ring — the slice is the retained tail only. */
+        val wrapped: Boolean,
+        /** How many events in (afterSeq, oldestRetained) were evicted before the slice was taken. */
+        val lostEvents: Long
+    )
+
+    /**
+     * Slices the retained events with sequence in (afterSeq, endSeq], plus HONEST wrap
+     * accounting (M-15): when [afterSeq] is older than the retained history, [AttemptSlice.wrapped]
+     * is set and [AttemptSlice.lostEvents] counts the evicted opening events — a silently
+     * truncated (or silently empty) slice must never feed a self-heal pass.
+     */
+    fun attemptSlice(afterSeq: Long, endSeq: Long = Long.MAX_VALUE): AttemptSlice = synchronized(ringLock) {
+        val out = ArrayList<TimelineEvent>(ring.size)
+        for (e in ring) {
+            if (e.seq > afterSeq && e.seq <= endSeq) out += e
+        }
+        val oldestRetained = ring.firstOrNull()?.seq ?: -1L
+        val lost = if (oldestRetained > afterSeq + 1L) oldestRetained - afterSeq - 1L else 0L
+        AttemptSlice(out, lost > 0L, lost)
+    }
+
     /** Returns all buffered events with sequence strictly greater than [afterSeq] and <= [endSeq]. */
-    fun sliceSince(afterSeq: Long, endSeq: Long = Long.MAX_VALUE): List<TimelineEvent> = synchronized(ringLock) {
-        if (ring.isEmpty()) return emptyList()
-        ring.filter { it.seq > afterSeq && it.seq <= endSeq }
+    fun sliceSince(afterSeq: Long, endSeq: Long = Long.MAX_VALUE): List<TimelineEvent> {
+        val slice = attemptSlice(afterSeq, endSeq)
+        if (slice.wrapped) {
+            // Ring wraparound is EXPLICIT, never silent: the master log records that the
+            // causal window was truncated before any healer audits the retained tail.
+            err(
+                "TIMELINE",
+                "Attempt slice wrapped: ${slice.lostEvents} event(s) after seq=$afterSeq were evicted from the $MAX_RING_EVENTS-event ring before the slice was taken — the audit window is the retained tail only"
+            )
+        }
+        return slice.events
     }
 
     fun recentEvents(limit: Int = 200): List<TimelineEvent> = synchronized(ringLock) {
@@ -129,7 +189,12 @@ object SessionTimeline {
             ring.addLast(evt)
         }
         val line = "$mono | $wall | $sessionId | $activeButton | c$connId | ${dir.name} | $tag | $cleanDetail"
-        if (started.get() && !queue.offer(line)) {
+        if (started.get()) {
+            if (!queue.offer(line)) droppedEvents.incrementAndGet()
+        } else {
+            // Pre-init lines are ring-buffered but can never reach any master-log file —
+            // count them in the dropped-events accounting instead of vanishing uncounted
+            // (audit Low-25 honest-accounting gap).
             droppedEvents.incrementAndGet()
         }
         onTimelineEventForUi?.let { cb -> runCatching { cb(evt) } }
@@ -204,6 +269,9 @@ object SessionTimeline {
 
     fun totalEvents(): Long = eventCount.get()
 
+    /** Honest-accounting accessor: events dropped from the master log so far (queue full, write failed, or pre-init). */
+    fun droppedEventsCount(): Long = droppedEvents.get()
+
     private fun monotonicMs(): Long = runCatching { SystemClock.elapsedRealtime() }
         .getOrElse { System.nanoTime() / 1_000_000L }
 
@@ -215,7 +283,8 @@ object SessionTimeline {
                 batch.add(first)
                 queue.drainTo(batch, 127)
                 val ctx = appContext
-                if (ctx != null && batch.isNotEmpty()) {
+                val sink = fileSink
+                if (batch.isNotEmpty()) {
                     val dropped = droppedEvents.getAndSet(0L)
                     val text = buildString(batch.size * 128) {
                         if (dropped > 0L) {
@@ -227,14 +296,24 @@ object SessionTimeline {
                                 .append(activeButton).append(" | ")
                                 .append("c0 | WARN | TIMELINE | dropped=")
                                 .append(dropped)
-                                .append(" events (queue full or write failed)\n")
+                                .append(" events (queue full, write failed, or pre-init)\n")
                         }
                         for (line in batch) {
                             append(line)
                             append('\n')
                         }
                     }
-                    if (!LogManager.appendRawBatch(ctx, text)) {
+                    val written = if (ctx != null) {
+                        LogManager.appendRawBatch(ctx, text)
+                    } else if (sink != null) {
+                        runCatching {
+                            FileOutputStream(sink, true).use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                            true
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    if (!written) {
                         // The failed write also lost the `dropped=N` WARN line embedded in
                         // `text`, so those queue-full events were never reported to any file:
                         // re-queue `dropped` with the batch lines. Double-reporting could only

@@ -1,8 +1,10 @@
 package com.entropic.cast.conduit
 
 import android.content.Context
+import com.entropic.cast.log.SessionTimeline
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
 
 /**
  * Atomic on-disk store for:
@@ -12,6 +14,16 @@ import java.io.File
  *    (mirrors EntropicLinux's `ConduitAdapterStore` Master Silicon Blueprint store).
  *
  * Lives strictly under app-private `context.filesDir/conduit/` (zero external storage, zero raw SSIDs).
+ *
+ * All File-based core operations take the store root as a [File] so the whole store is
+ * plain-JVM testable; the Context versions delegate (audit M-5).
+ *
+ * H-1(c): every state-file mutation runs under a sidecar `<file>.lock` java.nio FileLock —
+ * the MainActivity coordinator and the CastBridgeRuntime coordinator (and any second OS
+ * process) share these per-fingerprint files, so plain last-writer-wins full-file writes
+ * could erase each other's committed quarantines/seals. Callers that need read-modify-write
+ * semantics use the merge-aware `applyAndSave` entry points in CastEliminationChamber /
+ * SinkGloveboxStore, which reload the latest on-disk state under the lock.
  */
 object CastAdapterStore {
     private const val ROOT_DIR = "conduit"
@@ -20,40 +32,111 @@ object CastAdapterStore {
     private const val INDEX_FILE = "sinks-index.json"
     private const val PRIMARY_FILE = "conduit-adapter.json"
     private const val PREV_FILE = "conduit-adapter.json.prev"
+    private const val LOCK_SUFFIX = ".lock"
 
     fun rootDir(context: Context): File = File(context.filesDir, ROOT_DIR)
 
+    fun sinkDir(storeRoot: File, fingerprint: String): File =
+        File(File(storeRoot, SINKS_DIR), sanitizeId(fingerprint))
+
     fun sinkDir(context: Context, fingerprint: String): File =
-        File(File(rootDir(context), SINKS_DIR), sanitizeId(fingerprint))
+        sinkDir(rootDir(context), fingerprint)
+
+    fun primaryFile(storeRoot: File, fingerprint: String): File =
+        File(sinkDir(storeRoot, fingerprint), PRIMARY_FILE)
 
     fun primaryFile(context: Context, fingerprint: String): File =
-        File(sinkDir(context, fingerprint), PRIMARY_FILE)
+        primaryFile(rootDir(context), fingerprint)
+
+    fun previousFile(storeRoot: File, fingerprint: String): File =
+        File(sinkDir(storeRoot, fingerprint), PREV_FILE)
 
     fun previousFile(context: Context, fingerprint: String): File =
-        File(sinkDir(context, fingerprint), PREV_FILE)
+        previousFile(rootDir(context), fingerprint)
+
+    fun blueprintFile(storeRoot: File, stackBlueprintKey: String): File =
+        File(File(storeRoot, BLUEPRINTS_DIR), "${sanitizeId(stackBlueprintKey)}.json")
 
     fun blueprintFile(context: Context, stackBlueprintKey: String): File =
-        File(File(rootDir(context), BLUEPRINTS_DIR), "${sanitizeId(stackBlueprintKey)}.json")
+        blueprintFile(rootDir(context), stackBlueprintKey)
 
-    private fun indexFile(context: Context): File =
-        File(rootDir(context), INDEX_FILE)
+    private fun indexFile(storeRoot: File): File = File(storeRoot, INDEX_FILE)
 
     private val storeLock = Any()
 
-    fun loadPrimary(context: Context, fingerprint: String): ResolvedCastAdapter? = synchronized(storeLock) {
-        val f = primaryFile(context, fingerprint)
+    /**
+     * JVM-test seam for the adapter JSON codec. Production uses Android's real org.json via
+     * [ResolvedCastAdapter.toJson]/[ResolvedCastAdapter.fromJson]; the SDK's android.jar
+     * STUBS every org.json method at plain-JVM runtime (they all throw "Stub!" — the same
+     * android.jar-stub tolerance SessionTimeline shows with its File-based init overload and
+     * runCatching SystemClock fallback), so the plain-JVM test suite swaps in a hand-rolled
+     * codec to exercise this store's atomicity / rotation / .prev-fallback / blueprint
+     * retirement logic. Android behavior is untouched: the defaults below are the exact
+     * org.json calls the store always made.
+     */
+    internal object AdapterJsonCodec {
+        @Volatile var encode: (ResolvedCastAdapter) -> String = { it.toJson().toString(2) }
+        @Volatile var decode: (String) -> ResolvedCastAdapter? = { text ->
+            runCatching { ResolvedCastAdapter.fromJson(JSONObject(text)) }.getOrNull()
+        }
+    }
+
+    /**
+     * H-1(c): serializes [body] against ONE conduit state file across threads, coordinator
+     * instances, AND OS processes. In-process this is the reentrant [storeLock] (JVM
+     * FileLocks are process-wide, never per-thread — two threads locking the same sidecar
+     * would throw OverlappingFileLockException); cross-process it is a blocking java.nio
+     * FileLock on the sidecar `<file>.lock`. Filesystems without lock support degrade to
+     * in-process serialization only.
+     */
+    internal fun <T> withStateFileLock(file: File, body: () -> T): T = synchronized(storeLock) {
+        val sidecar = File(file.parentFile, file.name + LOCK_SUFFIX)
+        val raf = runCatching {
+            sidecar.parentFile?.mkdirs()
+            RandomAccessFile(sidecar, "rw")
+        }.getOrNull() ?: return body()
+        try {
+            val lock = runCatching { raf.channel.lock() }.getOrNull() ?: return body()
+            try {
+                return body()
+            } finally {
+                runCatching { lock.release() }
+            }
+        } finally {
+            runCatching { raf.close() }
+        }
+    }
+
+    /** Parses one adapter JSON file; null when missing, too short, corrupt, or schema-stale. */
+    private fun readAdapterJson(f: File): ResolvedCastAdapter? {
         if (!f.isFile || f.length() < 16L) return null
-        val loaded = runCatching {
-            ResolvedCastAdapter.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
-        }.getOrNull() ?: return null
+        val loaded = AdapterJsonCodec.decode(f.readText(Charsets.UTF_8)) ?: return null
         if (loaded.schemaVersion < ResolvedCastAdapter.CURRENT_SCHEMA_VERSION) return null
         return loaded
     }
 
-    fun hasPrevious(context: Context, fingerprint: String): Boolean = synchronized(storeLock) {
-        val f = previousFile(context, fingerprint)
-        return f.isFile && f.length() >= 16L
+    fun loadPrimary(storeRoot: File, fingerprint: String): ResolvedCastAdapter? = synchronized(storeLock) {
+        readAdapterJson(primaryFile(storeRoot, fingerprint))?.let { return it }
+        // M-5: the sealed Primary JSON is unreadable/corrupt — fall back to the sealed `.prev`
+        // rollback copy so one torn write can never silently delete the 1-tap fast path.
+        val prev = readAdapterJson(previousFile(storeRoot, fingerprint)) ?: return null
+        SessionTimeline.err(
+            "CONDUIT_STORE",
+            "Primary adapter JSON for $fingerprint is unreadable/corrupt — serving the sealed .prev rollback copy (key=${prev.adapterKey}); re-seal the adapter to repair the file"
+        )
+        return prev
     }
+
+    fun loadPrimary(context: Context, fingerprint: String): ResolvedCastAdapter? =
+        loadPrimary(rootDir(context), fingerprint)
+
+    fun hasPrevious(storeRoot: File, fingerprint: String): Boolean = synchronized(storeLock) {
+        val f = previousFile(storeRoot, fingerprint)
+        f.isFile && f.length() >= 16L
+    }
+
+    fun hasPrevious(context: Context, fingerprint: String): Boolean =
+        hasPrevious(rootDir(context), fingerprint)
 
     /**
      * Fingerprint reconciliation: returns the persisted sink fingerprint whose stored
@@ -68,18 +151,14 @@ object CastAdapterStore {
      * The caller additionally re-requires the Sight Gate after a host-based reconcile, so a
      * wrong guess degrades to a fresh verification instead of a silent identity swap.
      */
-    fun findStableFingerprintByHost(context: Context, host: String): String? = synchronized(storeLock) {
+    fun findStableFingerprintByHost(storeRoot: File, host: String): String? = synchronized(storeLock) {
         if (host.isBlank()) return null
-        val sinksRoot = File(File(rootDir(context), SINKS_DIR), "")
+        val sinksRoot = File(File(storeRoot, SINKS_DIR), "")
         val dirs = runCatching { sinksRoot.listFiles()?.toList() }.getOrNull() ?: return null
         var bestFp: String? = null
         var bestSealedAtMs = -1L
         for (d in dirs) {
-            val f = File(d, PRIMARY_FILE)
-            if (!f.isFile || f.length() < 16L) continue
-            val adapter = runCatching {
-                ResolvedCastAdapter.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
-            }.getOrNull() ?: continue
+            val adapter = readAdapterJson(File(d, PRIMARY_FILE)) ?: continue
             val sink = adapter.sink
             if (!sink.targetHost.trim().equals(host.trim(), ignoreCase = true)) continue
             val mdnsDeviceId = sink.mdnsTxt["deviceid"]?.trim().orEmpty()
@@ -96,47 +175,56 @@ object CastAdapterStore {
         return bestFp
     }
 
-    /** Atomically rotates any existing Primary -> .prev, writes the new Primary, and updates Blueprint if verified. */
-    fun saveAsPrimary(context: Context, adapter: ResolvedCastAdapter): Pair<Boolean, Boolean> = synchronized(storeLock) {
-        val primary = primaryFile(context, adapter.fingerprint)
-        val prev = previousFile(context, adapter.fingerprint)
-        var rotated = false
-        val ok = runCatching {
-            primary.parentFile?.mkdirs()
-            if (primary.isFile && primary.length() >= 16L) {
-                val prevText = primary.readText(Charsets.UTF_8)
-                // Never destroy the only known-good Primary: if the .prev rotation fails
-                // (disk-full, transient IO error), abort the whole save so the existing
-                // sealed adapter and its rollback path stay intact.
-                if (!atomicWriteText(prev, prevText)) return@runCatching false
-                rotated = true
+    fun findStableFingerprintByHost(context: Context, host: String): String? =
+        findStableFingerprintByHost(rootDir(context), host)
+
+    /**
+     * Atomically rotates any existing Primary -> .prev, writes the new Primary, and updates
+     * Blueprint if verified. Cross-instance safe via the Primary's sidecar file lock (H-1c).
+     */
+    fun saveAsPrimary(storeRoot: File, adapter: ResolvedCastAdapter): Pair<Boolean, Boolean> {
+        val primary = primaryFile(storeRoot, adapter.fingerprint)
+        return withStateFileLock(primary) {
+            val prev = previousFile(storeRoot, adapter.fingerprint)
+            var rotated = false
+            val ok = runCatching {
+                primary.parentFile?.mkdirs()
+                if (primary.isFile && primary.length() >= 16L) {
+                    val prevText = primary.readText(Charsets.UTF_8)
+                    // Never destroy the only known-good Primary: if the .prev rotation fails
+                    // (disk-full, transient IO error), abort the whole save so the existing
+                    // sealed adapter and its rollback path stay intact.
+                    if (!atomicWriteText(prev, prevText)) return@runCatching false
+                    rotated = true
+                }
+                atomicWriteText(primary, AdapterJsonCodec.encode(adapter))
+            }.getOrDefault(false)
+            if (ok) {
+                updateIndexLocked(storeRoot, adapter)
+                if (adapter.scorecard.sightGatePassed && adapter.stackBlueprintKey.isNotBlank()) {
+                    saveBlueprintLocked(storeRoot, adapter)
+                }
             }
-            atomicWriteText(primary, adapter.toJson().toString(2))
-        }.getOrDefault(false)
-        if (ok) {
-            updateIndexLocked(context, adapter)
-            if (adapter.scorecard.sightGatePassed && adapter.stackBlueprintKey.isNotBlank()) {
-                saveBlueprintLocked(context, adapter)
-            }
+            ok to rotated
         }
-        return ok to rotated
     }
+
+    fun saveAsPrimary(context: Context, adapter: ResolvedCastAdapter): Pair<Boolean, Boolean> =
+        saveAsPrimary(rootDir(context), adapter)
 
     /**
      * Loads a verified Master Receiver Stack Blueprint matching [stackBlueprintKey] (for <3ms
      * instant cloning onto another receiver with the exact same wire stack signature).
      */
-    fun loadBlueprint(context: Context, stackBlueprintKey: String): ResolvedCastAdapter? = synchronized(storeLock) {
+    fun loadBlueprint(storeRoot: File, stackBlueprintKey: String): ResolvedCastAdapter? = synchronized(storeLock) {
         if (stackBlueprintKey.isBlank()) return null
-        val f = blueprintFile(context, stackBlueprintKey)
-        if (!f.isFile || f.length() < 16L) return null
-        val loaded = runCatching {
-            ResolvedCastAdapter.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
-        }.getOrNull() ?: return null
-        if (loaded.schemaVersion < ResolvedCastAdapter.CURRENT_SCHEMA_VERSION) return null
+        val loaded = readAdapterJson(blueprintFile(storeRoot, stackBlueprintKey)) ?: return null
         if (!loaded.scorecard.sightGatePassed) return null
         return loaded
     }
+
+    fun loadBlueprint(context: Context, stackBlueprintKey: String): ResolvedCastAdapter? =
+        loadBlueprint(rootDir(context), stackBlueprintKey)
 
     /**
      * Re-binds a Master Receiver Stack Blueprint to a new sink's [SinkVector] and validates
@@ -207,27 +295,75 @@ object CastAdapterStore {
         )
     }
 
-    fun rollbackToPrevious(context: Context, fingerprint: String): ResolvedCastAdapter? = synchronized(storeLock) {
-        val primary = primaryFile(context, fingerprint)
-        val prev = previousFile(context, fingerprint)
-        if (!prev.isFile || prev.length() < 16L) return null
-        val restored = runCatching {
-            ResolvedCastAdapter.fromJson(JSONObject(prev.readText(Charsets.UTF_8)))
-        }.getOrNull() ?: return null
-        if (restored.schemaVersion < ResolvedCastAdapter.CURRENT_SCHEMA_VERSION) return null
-        if (restored.fingerprint != fingerprint || !restored.scorecard.sightGatePassed) return null
-        val prevPrimaryText = if (primary.isFile && primary.length() >= 16L) primary.readText(Charsets.UTF_8) else null
-        val updated = restored.copy(source = "rollback")
-        val ok = atomicWriteText(primary, updated.toJson().toString(2))
-        if (ok) {
-            if (prevPrimaryText != null) atomicWriteText(prev, prevPrimaryText)
-            updateIndexLocked(context, updated)
-            updated
-        } else {
-            null
+    /**
+     * Restores the sealed `.prev` rollback as the Primary. M-6: the rolled-back-from
+     * adapter's Master Blueprint is retired FIRST — the user's "this adapter is broken"
+     * verdict must propagate to every same-model TV that would otherwise clone the rejected
+     * tuple at rank #1 and silently undo the rollback. Cross-instance safe via the Primary's
+     * sidecar file lock (H-1c).
+     */
+    fun rollbackToPrevious(storeRoot: File, fingerprint: String): ResolvedCastAdapter? {
+        val primary = primaryFile(storeRoot, fingerprint)
+        return withStateFileLock(primary) {
+            val prev = previousFile(storeRoot, fingerprint)
+            if (!prev.isFile || prev.length() < 16L) return@withStateFileLock null
+            val restored = readAdapterJson(prev) ?: return@withStateFileLock null
+            if (restored.fingerprint != fingerprint || !restored.scorecard.sightGatePassed) return@withStateFileLock null
+            val prevPrimaryText = if (primary.isFile && primary.length() >= 16L) primary.readText(Charsets.UTF_8) else null
+            retireBlueprintForPrimaryLocked(storeRoot, prevPrimaryText)
+            val updated = restored.copy(source = "rollback")
+            val ok = atomicWriteText(primary, AdapterJsonCodec.encode(updated))
+            if (ok) {
+                if (prevPrimaryText != null) atomicWriteText(prev, prevPrimaryText)
+                updateIndexLocked(storeRoot, updated)
+                updated
+            } else {
+                null
+            }
         }
     }
 
+    fun rollbackToPrevious(context: Context, fingerprint: String): ResolvedCastAdapter? =
+        rollbackToPrevious(rootDir(context), fingerprint)
+
+    /**
+     * M-6: deletes `blueprints/<stackBlueprintKey>.json` for the CURRENT (bad) Primary
+     * identified by its raw JSON text, so a same-model TV B can no longer clone the
+     * user-rejected adapter. When the bad Primary's JSON cannot be parsed at all its
+     * blueprint key is unknowable — the retirement is skipped and loudly logged.
+     */
+    private fun retireBlueprintForPrimaryLocked(storeRoot: File, prevPrimaryText: String?): Boolean {
+        if (prevPrimaryText == null) return false
+        val badKey = AdapterJsonCodec.decode(prevPrimaryText)?.stackBlueprintKey.orEmpty()
+            .ifBlank {
+                // Anchored raw fallback (blueprint keys never contain quotes/backslashes):
+                // still retires the blueprint when the full adapter parse fails.
+                BLUEPRINT_KEY_TEXT_REGEX.find(prevPrimaryText)?.groupValues?.getOrNull(1).orEmpty()
+            }
+        if (badKey.isBlank()) {
+            SessionTimeline.err(
+                "CONDUIT_ROLLBACK",
+                "Could not determine the rolled-back-from Primary's blueprint key — its Master Blueprint was NOT retired; same-model TVs may still clone the rejected adapter until it is re-sealed"
+            )
+            return false
+        }
+        val bpFile = blueprintFile(storeRoot, badKey)
+        val deleted = runCatching { bpFile.isFile && bpFile.delete() }.getOrDefault(false)
+        if (deleted) {
+            SessionTimeline.state("CONDUIT_ROLLBACK", "Retired Master Blueprint $badKey (rolled-back-from adapter must not be cloned by same-model TVs)")
+        } else {
+            SessionTimeline.state("CONDUIT_ROLLBACK", "No Master Blueprint file for $badKey present to retire")
+        }
+        return deleted
+    }
+
+    /**
+     * Atomic tmp+rename write. M-5: a failed `renameTo` returns false WITHOUT ever touching
+     * [dst] — the old non-atomic `copyTo(overwrite = true)` fallback truncated the sealed
+     * Primary first and could leave it half-written exactly in the disk-full condition that
+     * made the rename fail, silently deleting the 1-tap fast path. The tmp file is always
+     * cleaned up.
+     */
     fun atomicWriteText(dst: File, content: String): Boolean = synchronized(storeLock) {
         var tmp: File? = null
         try {
@@ -239,8 +375,7 @@ object CastAdapterStore {
                 tmp = null
                 true
             } else {
-                tmp.copyTo(dst, overwrite = true)
-                true
+                false
             }
         } catch (_: Throwable) {
             false
@@ -249,8 +384,8 @@ object CastAdapterStore {
         }
     }
 
-    private fun saveBlueprintLocked(context: Context, adapter: ResolvedCastAdapter) {
-        val bpFile = blueprintFile(context, adapter.stackBlueprintKey)
+    private fun saveBlueprintLocked(storeRoot: File, adapter: ResolvedCastAdapter) {
+        val bpFile = blueprintFile(storeRoot, adapter.stackBlueprintKey)
         // Strip device-specific host IP/UDN from saved blueprint template
         val sanitizedSink = adapter.sink.copy(
             fingerprint = "blueprint",
@@ -264,29 +399,44 @@ object CastAdapterStore {
             source = "blueprint_master",
             sink = sanitizedSink
         )
-        atomicWriteText(bpFile, template.toJson().toString(2))
+        withStateFileLock(bpFile) {
+            atomicWriteText(bpFile, AdapterJsonCodec.encode(template))
+        }
     }
 
-    private fun updateIndexLocked(context: Context, adapter: ResolvedCastAdapter) {
-        val f = indexFile(context)
-        val root = runCatching {
-            if (f.isFile) JSONObject(f.readText(Charsets.UTF_8)) else JSONObject()
-        }.getOrDefault(JSONObject())
-        root.put(
-            adapter.fingerprint,
-            JSONObject().apply {
-                put("label", adapter.sink.displayLabel)
-                put("last_seen_ms", System.currentTimeMillis())
-                put("adapter_key", adapter.adapterKey)
-                put("blueprint_key", adapter.stackBlueprintKey)
-                put("pct", adapter.scorecard.percentage)
-                put("tier", adapter.deliveryTier.name)
-                put("latency", adapter.latencyClass.name)
+    /**
+     * Read-merge-write of the sinks index under its sidecar file lock (H-1c). Best-effort:
+     * the index is a display cache — a failed update must never fail the seal/rollback that
+     * owns the real state files.
+     */
+    private fun updateIndexLocked(storeRoot: File, adapter: ResolvedCastAdapter) {
+        runCatching {
+            val f = indexFile(storeRoot)
+            withStateFileLock(f) {
+                val root = runCatching {
+                    if (f.isFile) JSONObject(f.readText(Charsets.UTF_8)) else JSONObject()
+                }.getOrDefault(JSONObject())
+                root.put(
+                    adapter.fingerprint,
+                    JSONObject().apply {
+                        put("label", adapter.sink.displayLabel)
+                        put("last_seen_ms", System.currentTimeMillis())
+                        put("adapter_key", adapter.adapterKey)
+                        put("blueprint_key", adapter.stackBlueprintKey)
+                        put("pct", adapter.scorecard.percentage)
+                        put("tier", adapter.deliveryTier.name)
+                        put("latency", adapter.latencyClass.name)
+                    }
+                )
+                atomicWriteText(f, root.toString(2))
             }
-        )
-        atomicWriteText(f, root.toString(2))
+        }.onFailure {
+            SessionTimeline.err("CONDUIT_STORE", "sinks-index update failed (non-fatal display cache)", it)
+        }
     }
 
     private fun sanitizeId(id: String): String =
         id.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "sink_unknown" }
+
+    private val BLUEPRINT_KEY_TEXT_REGEX = Regex("\"stack_blueprint_key\"\\s*:\\s*\"([^\"]*)\"")
 }

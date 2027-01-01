@@ -420,6 +420,20 @@ object ProbeFlowDialogs {
             })
         }
 
+        if (ui.degraded) {
+            card.addView(TextView(context).apply {
+                text = "\u26A0 Degraded: ${ui.degradedDetail}"
+                setTextColor(DatumTokens.CAUTION)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.MONOSPACE
+                setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6))
+                background = DatumDrawables.flatPlate(context, DatumTokens.WELL, DatumTokens.CAUTION, DatumTokens.RADIUS_WELL_DP)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = context.dp(8) }
+            })
+        }
+
         if (ui.lastHealSummary.isNotBlank()) {
             card.addView(TextView(context).apply {
                 text = "[SELF_HEAL] ${ui.lastHealSummary}"

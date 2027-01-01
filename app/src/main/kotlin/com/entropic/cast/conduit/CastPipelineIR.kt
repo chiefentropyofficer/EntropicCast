@@ -459,6 +459,14 @@ object CastPipelineIrCompiler {
             noFetchTimeoutMs = 9_000L
         )
 
+        // Low-16: telemetry-only IR properties are INTENTIONALLY EXCLUDED from the irHash
+        // identity input — they are written into the IR for diagnostics but affect no runtime
+        // behavior, so hashing them only churned novel-IR retry decisions:
+        //   TrustPlan.openLawful, VideoPlan.prependHeaderToSyncFrames, SendPlan.poolEnabled,
+        //   SurfacePlan.encryptAirPlayVideo.
+        // (TalkPlan.airPlayEncryptVideo STAYS in the hash: CastLauncher feeds it into the
+        // AirPlay dynamic client's encryption negotiation, so it is behavior-bearing.)
+        // NOTE: irHash values change by design whenever this canonical list changes.
         val canonical = listOf(
             linkPlan.recipeId, linkPlan.maxBitrateCeilingBps,
             trustPlan.recipeId,
@@ -467,7 +475,7 @@ object CastPipelineIrCompiler {
             talkPlan.rtspCooldownMs, talkPlan.tizenTokenAuth, talkPlan.airPlayPreferHap,
             talkPlan.airPlayEncryptVideo, talkPlan.webOsPreferTls, talkPlan.castAppId,
             talkPlan.rokuChannelId, talkPlan.rtspServerPort,
-            surfacePlan.recipeId, surfacePlan.requiresCors, surfacePlan.encryptAirPlayVideo,
+            surfacePlan.recipeId, surfacePlan.requiresCors,
             videoPlan.recipeId, videoPlan.width, videoPlan.height, videoPlan.bitrateBps, videoPlan.avcProfile, videoPlan.captureSource.name,
             packPlan.recipeId, packPlan.container.name, packPlan.streamPath, packPlan.useQ3232Timestamps, packPlan.didlMode.name, packPlan.mimeType, packPlan.hlsSegmentSec, packPlan.hlsStartSegments, packPlan.hlsWindowSize,
             sendPlan.recipeId, sendPlan.rangePolicy.name, sendPlan.httpPort,

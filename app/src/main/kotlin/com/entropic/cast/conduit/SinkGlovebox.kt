@@ -155,23 +155,83 @@ data class SinkGlovebox(
 object SinkGloveboxStore {
     private const val FILE_NAME = "glovebox.json"
 
+    /**
+     * JVM-test seam for the glovebox JSON codec (the SDK's android.jar stubs every org.json
+     * method at plain-JVM runtime — same tolerance pattern as [CastAdapterStore.AdapterJsonCodec]
+     * and SessionTimeline's File-based init overload). The defaults below are the exact
+     * org.json calls the store always made; Android behavior is untouched.
+     */
+    internal object GloveboxJsonCodec {
+        @Volatile var encode: (SinkGlovebox) -> String = { it.toJson().toString(2) }
+        @Volatile var decode: (String, String) -> SinkGlovebox = { text, fp ->
+            runCatching { SinkGlovebox.fromJson(JSONObject(text), fp) }.getOrDefault(SinkGlovebox(fp))
+        }
+    }
+
+    private fun fileFor(storeRoot: File, fingerprint: String): File =
+        File(CastAdapterStore.sinkDir(storeRoot, fingerprint), FILE_NAME)
+
     private fun fileFor(context: Context, fingerprint: String): File =
         File(CastAdapterStore.sinkDir(context, fingerprint), FILE_NAME)
 
-    fun load(context: Context, fingerprint: String): SinkGlovebox {
-        val f = fileFor(context, fingerprint)
+    /** Lock-free parse (writes are atomic tmp+rename, so a plain read can never be torn). */
+    private fun parseFile(f: File, fingerprint: String): SinkGlovebox {
         if (!f.isFile || f.length() < 8L) return SinkGlovebox(fingerprint)
-        return runCatching {
-            SinkGlovebox.fromJson(JSONObject(f.readText(Charsets.UTF_8)), fingerprint)
-        }.getOrDefault(SinkGlovebox(fingerprint))
+        return GloveboxJsonCodec.decode(f.readText(Charsets.UTF_8), fingerprint)
+    }
+
+    fun load(storeRoot: File, fingerprint: String): SinkGlovebox =
+        parseFile(fileFor(storeRoot, fingerprint), fingerprint)
+
+    fun load(context: Context, fingerprint: String): SinkGlovebox =
+        load(CastAdapterStore.rootDir(context), fingerprint)
+
+    /** Full-state persist under the sidecar file lock (intentional resets; merges should use [applyAndSave]). */
+    fun save(storeRoot: File, box: SinkGlovebox): Boolean {
+        val f = fileFor(storeRoot, box.fingerprint)
+        return CastAdapterStore.withStateFileLock(f) {
+            CastAdapterStore.atomicWriteText(f, GloveboxJsonCodec.encode(box))
+        }
     }
 
     fun save(context: Context, box: SinkGlovebox): Boolean =
-        CastAdapterStore.atomicWriteText(fileFor(context, box.fingerprint), box.toJson().toString(2))
+        save(CastAdapterStore.rootDir(context), box)
 
-    fun clear(context: Context, fingerprint: String): SinkGlovebox {
+    /**
+     * H-1(c) merge-aware persist: under the sidecar file lock, reloads the LATEST on-disk
+     * glovebox, applies the pure field-scoped [mutator] onto it, and atomically writes the
+     * result — a field committed concurrently by the second coordinator instance
+     * (CastBridgeRuntime) or another process can never be erased by a stale-derived
+     * full-file write. No-op mutations never rewrite the file.
+     */
+    fun applyAndSave(
+        storeRoot: File,
+        fingerprint: String,
+        mutator: (SinkGlovebox) -> SinkGlovebox
+    ): SinkGlovebox {
+        val f = fileFor(storeRoot, fingerprint)
+        return CastAdapterStore.withStateFileLock(f) {
+            val latest = parseFile(f, fingerprint)
+            val next = mutator(latest)
+            if (next != latest) {
+                CastAdapterStore.atomicWriteText(f, GloveboxJsonCodec.encode(next))
+            }
+            next
+        }
+    }
+
+    fun applyAndSave(
+        context: Context,
+        fingerprint: String,
+        mutator: (SinkGlovebox) -> SinkGlovebox
+    ): SinkGlovebox = applyAndSave(CastAdapterStore.rootDir(context), fingerprint, mutator)
+
+    fun clear(storeRoot: File, fingerprint: String): SinkGlovebox {
         val clean = SinkGlovebox(fingerprint)
-        save(context, clean)
+        save(storeRoot, clean)
         return clean
     }
+
+    fun clear(context: Context, fingerprint: String): SinkGlovebox =
+        clear(CastAdapterStore.rootDir(context), fingerprint)
 }

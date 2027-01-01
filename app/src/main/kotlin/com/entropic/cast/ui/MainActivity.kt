@@ -1016,11 +1016,17 @@ class MainActivity : Activity() {
                 executePreparedLaunch(launch)
             }
             is PendingCaptureAction.Sealed -> {
-                val launch = conduit.prepareSealedLaunch() ?: run {
-                    Toast.makeText(this, "Sealed adapter unavailable", Toast.LENGTH_SHORT).show()
-                    return
+                // M-8: sealed fast path + solve fallback run on the coordinator's background
+                // executor (never the main thread); result posted back to the UI thread.
+                conduit.prepareSealedLaunchAsync { launch ->
+                    postUi {
+                        if (launch == null) {
+                            Toast.makeText(this, "Sealed adapter unavailable", Toast.LENGTH_SHORT).show()
+                        } else {
+                            executePreparedLaunch(launch)
+                        }
+                    }
                 }
-                executePreparedLaunch(launch)
             }
             is PendingCaptureAction.Workbench -> {
                 val launch = conduit.prepareCurrentWorkbenchLaunch() ?: run {
@@ -1176,6 +1182,15 @@ class MainActivity : Activity() {
                                 requestLaunchAction(PendingCaptureAction.Deck(outcome.nextIndex))
                             }
                         }, 550L)
+                    }
+
+                    is FeedbackOutcome.Blocked.SealFailed -> {
+                        lastConduitUi = outcome.snapshot
+                        statusLabel.text = outcome.reason
+                        refreshHomeStage()
+                        refreshPrimaryButton()
+                        refreshWorkbench()
+                        Toast.makeText(this, outcome.reason, Toast.LENGTH_LONG).show()
                     }
 
                     is FeedbackOutcome.Blocked -> {
