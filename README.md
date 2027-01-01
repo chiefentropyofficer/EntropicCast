@@ -141,7 +141,7 @@ flowchart LR
 | **4** | `ENC` | `MediaPipelineBank` | **100% brand-blind** capture & hardware `MediaCodec` H.264 / HD WebP / MJPEG encoder matched strictly to `SURFACE_*` + `W2_ENCODER_CAP` |
 | **5** | `CONT` | `MediaPipelineBank` | **100% brand-blind** framing & container (`Cast RTP AES-128-CTR`, `AirPlay 128B AVCC`, `EntropicDirect v2 Canvas`, `fMP4 MSE`, `RTSP/RTP H.264`, `Live/Sized MPEG-TS`, `CORS Live HLS`, `CORS Live fMP4`, `Zero-JS MJPEG`, `OS WFD`) + `W3_ENGINE_BIND` |
 | **6** | `TX` | `MediaPipelineBank` | **100% brand-blind** transport & pacing (`UDP Cast RTP + RTCP ACK/NACK/PLI`, `TCP AirPlay`, `WS Paint-ACK`, `WS MSE`, `RTSP :8554`, `HTTP/1.1 CORS`, `HTTP Sized 206`) |
-| **7** | `LIFE` | `ControlSurfaceBank` | Keepalive heartbeats + ordered graceful teardown (closes TV control channel **before** cutting local media sockets) |
+| **7** | `LIFE` | `ControlSurfaceBank` | Keepalive heartbeats + ordered graceful teardown. Control-first ordering holds on the DLNA/browser lanes (TV control channel closes **before** local media sockets); AirPlay sessions close the mirror data socket first and rely on the fail-safe RTSP `TEARDOWN` for control |
 
 ### Core Subsystems
 
@@ -178,13 +178,13 @@ flowchart LR
 | **Xiaomi Mi TV Stick & Box — web UI lane** | Always available (`AUTH_OPEN_LAN`); no Cast channel needed | Universal QR + LAN URL opens the receiver's own browser → EntropicDirect v2 HD web casting (brand-blind `SURFACE_BROWSER_DOM` pipeline) |
 | **Andowl Q-713 / Classic AirPlay Dongles** | `:7000` RTSP + `:7100/stream.xml` `200 OK`, `MicroStack` UPnP | `#1` Classic AirPlay `7000+7100` (`DEFAULT_720P` `bootUs` baseline preserved verbatim), `#2` Legacy `1h` Sized CBR MPEG-TS (`206` tail probe) |
 | **Open AirPlay 2 / UxPlay / Dynamic** | Dynamic mDNS port + `et=0` / HAP Transient `3939` | `#1` AirPlay Dynamic (`bootUs`), `#2` AirPlay Dynamic Open-Crypto (`AES-128-CTR`) |
-| **Samsung Tizen (2016–2026)** | `:8001/:8002` Tizen REST/WSS + UPnP | `#1` `SURFACE_BROWSER_DOM` → EntropicDirect v2 HD WebP/JPEG (`~80 ms`), `#2` Single-Frame fMP4 MSE, `#3` DLNA Live TS / HLS / fMP4 |
+| **Samsung Tizen (2016–2026)** | `:8001/:8002` Tizen REST/WSS + UPnP | `#1` `SURFACE_BROWSER_DOM` → EntropicDirect v2 HD JPEG (`~80 ms`; WebP frame types are wire-typed but encoding is disabled pending a Tizen 4.0 software-decode artifact fix), `#2` Single-Frame fMP4 MSE, `#3` DLNA Live TS / HLS / fMP4 |
 | **LG webOS (2015–2026)** | `:3001/:3000` SSAP + cached `client-key` | `#1` EntropicDirect v2 HD, `#2` Browser MSE, `#3` DLNA Live TS |
 | **Hisense VIDAA (2016–2026)** | `:36669` silent `W1` MQTT `CONNACK` probe | Open MQTT → `#1` EntropicDirect v2 HD, `#2` Browser MSE; VIDAA U4+ mTLS → eliminates dead MQTT cleanly, shows **`⚠ VIDAA mTLS`** warning, threads DLNA / Universal QR |
 | **Roku TVs & Players** | `:8060/query/apps` (`782875` / `883989` / `15985`) | Verified media channel → `#1` Roku ECP Fast HLS; Bare Roku → eliminates dead ECP, shows **`⚠ Roku locked`** warning, threads Universal QR + Android Miracast OS |
 | **JVC / Skyworth / Cling / Generic DLNA TVs** | `ConnectionManager#GetProtocolInfo` schemes + MIMEs | RTSP advertised → `#1` Realtime RTSP/RTP H.264 (`:8554`); HTTP-only → `#1` Endless Live MPEG-TS, `#2` Fast 1s HLS, `#3` Sized 1h MPEG-TS (`206` tail probe) |
 | **Any Browser / Fire TV Silk / Console / PC** | Always available (non-DRM) | Offline QR (`QrMatrixEncoder`) + LAN URL → EntropicDirect v2 HD / MSE / Zero-JS MJPEG |
-| **FairPlay-Only Apple TV / VPN Blocked** | FairPlay bitmask / `100.100.*` proxy detection | Honest refusal + prominent **`⚠ Encrypted / DRM`** or **`⚠ VPN blocked`** warning badge directly on the device row & probe card |
+| **FairPlay-Only Apple TV / VPN Blocked** | AirPlay `et`-flags / FairPlay indicators; behavioral VPN-intercept heuristic (TCP-open-but-HTTP-dead across ports) plus a `100.64.0.0/10` CGNAT check on the phone's own link | Honest refusal + prominent **`⚠ Encrypted / DRM`** or **`⚠ VPN blocked`** warning badge directly on the device row & probe card |
 
 ---
 

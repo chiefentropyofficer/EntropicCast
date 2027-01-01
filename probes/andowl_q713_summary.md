@@ -22,7 +22,7 @@
 - Candidate for Stage 1 (*Honest Wire*): test `7100` without `7000` RTSP handshake (D4), consume `GET /stream.xml` body (D3), filter `BUFFER_FLAG_CODEC_CONFIG` (D2), unify session clock (D1).
 
 ### DLNA HLS (`TCP 60099`, `/live.m3u8`) — Fallback Viewing Lane
-- ~10–15 s startup delay (6 × 2 s segment live-start cushion).
+- ~10–15 s startup delay (6 × 2 s segment live-start cushion). *(Historical measurement from 28 December 2026 — the HLS presets have since been retuned; current code ships 1 s segments × 2 start / window 3 for Fast HLS and 2 s segments × 3–4 start / window 6 for cushioned/DLNA lanes, see `MediaPipelineBank`.)*
 - Rendered **2,500+ frames** cleanly until manually stopped.
 - Cannot meet `< 125 ms` mirroring target due to receiver read-ahead buffering.
 

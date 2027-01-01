@@ -1,2 +1,2 @@
 M	app
-D	app	lib	org.jetbrains.kotlin:kotlin-stdlib:2.0.21	IMPLEMENTATION	
+D	app	lib	org.jetbrains.kotlin:kotlin-stdlib:2.4.20	IMPLEMENTATION	
