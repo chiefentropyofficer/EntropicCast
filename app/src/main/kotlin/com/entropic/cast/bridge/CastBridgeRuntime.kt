@@ -707,6 +707,11 @@ object CastBridgeRuntime {
                 stopBridgeCast(hookCtx, "preempted by another cast owner")
             }
         }
+        // R3-M10: the preemption hook above can run for up to ~1.5 s (stopAll + pacer
+        // join). A stop that landed during that window bumped the epoch and published
+        // IDLE — re-check before publishing PROBING so the stale start cannot wedge the
+        // dropdown at "starting" with nothing left to correct it.
+        if (!epochGate.isCurrent(startToken)) return
         updateState(context) {
             it.copy(
                 phase = CastBridgeContract.PHASE_PROBING,
