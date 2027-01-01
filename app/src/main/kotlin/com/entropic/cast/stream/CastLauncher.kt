@@ -37,7 +37,19 @@ class CastLauncher(
     // discipline the probe layer already enforces.
     private val wifiNetworkProvider: (() -> android.net.Network?)? = null
 ) {
-    private fun launchWifiNetwork(): android.net.Network? = runCatching { wifiNetworkProvider?.invoke() }.getOrNull()
+    private fun launchWifiNetwork(): android.net.Network? = runCatching { wifiNetworkProvider?.invoke() }.getOrElse { t ->
+        // R5-11: a provider failure used to fall back to the (possibly VPN-tunneled)
+        // default route with zero diagnostic — the exact mis-route R4-10 exists to
+        // prevent, undetected. Log it; the legit null case (no Wi-Fi found) stays
+        // silent because it is the documented legacy fallback.
+        onProbeLog(
+            ProbeLogEntry(
+                System.currentTimeMillis(), ProbeLevel.WARN, "ROKU_ECP",
+                "Wi-Fi network lookup failed (${t.message}); launch request uses the default route"
+            )
+        )
+        null
+    }
     /** Executes a compiled 8-slot [CastPipelineIR] through the single-active-cast mutex. */
     fun startPipeline(
         ir: CastPipelineIR,
@@ -645,6 +657,14 @@ class CastLauncher(
                     return@Thread
                 }
                 session.start(host, capture, captureHub)
+                // R5-5: mirror the classic lane's R4-3 gate. The dynamic session wires
+                // the SAME AirPlayUdpStreamer fail-fast — projection revoked mid-handshake
+                // stops the session from its executor thread while start() is returning —
+                // and the bridge's corrections only act on CASTING, so an un-gated ok=true
+                // from a dead session wedged the dropdown at "casting" with zero video.
+                if (session.wasKilled()) {
+                    return@Thread
+                }
                 onStartOutcome?.invoke(true, res.summary)
             } catch (t: Throwable) {
                 runCatching { mirrorLink?.socket?.close() }
@@ -937,6 +957,14 @@ private class DynamicAirPlaySession(
             mirrorNtp.stop()
         }
     }
+
+    /**
+     * R5-5: true once any stop path — or the streamer's fail-fast (projection revoked
+     * mid-handshake) — has killed this session. Gates the dynamic lane's ok=true
+     * publish exactly like the classic lane's R4-3 gate: a session that died while
+     * start() was returning must never report mirroring active.
+     */
+    fun wasKilled(): Boolean = killed.get()
 
     fun onTransportLost(reason: String) {
         if (killed.get()) return
