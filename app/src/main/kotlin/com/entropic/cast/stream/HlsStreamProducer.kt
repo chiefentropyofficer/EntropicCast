@@ -368,15 +368,17 @@ class HlsStreamProducer(
                             putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
                         }
                         var cachedCodecConfig: ByteArray? = null
-                        // M-3/R3-M2: the overtime segment finalizes WITHOUT the held video
-                        // AUs (they are dropped at the forced cut), and R4-15 gates the
-                        // silent-audio appender during the hold so audio cannot inflate the
-                        // overtime segment beyond the video span. The forced-cut segment's
-                        // muxed span stays <= target + OVERTIME_GRACE_MS + one frame — the
-                        // honest contract: on this rare encoder-starved path that bound can
-                        // exceed the playlist's declared EXTINF (segSec) / TARGETDURATION
-                        // (segSec+1) by up to the grace; the normal in-window IDR cut path
-                        // keeps every segment inside the declared window.
+                        // M-3/R3-M2/R5-6/R5-7: the overtime segment finalizes WITHOUT the
+                        // held video AUs (dropped at the forced cut), and the silent-audio
+                        // appender is bounded by an in-window check (writes stop at the
+                        // segment target) with skip-advances through the excluded spans, so
+                        // audio neither inflates the segment (stall included — the bound
+                        // does not depend on the hold engaging) nor falls behind wall-anchored
+                        // video. Honest contract: a forced-cut segment's VIDEO span can reach
+                        // target + OVERTIME_GRACE_MS + one frame, exceeding the declared
+                        // EXTINF/TARGETDURATION by up to the grace on that rare encoder-starved
+                        // path; the normal in-window IDR cut keeps every segment inside the
+                        // declared window, and audio never exceeds target by more than a frame.
                         val cutPolicy = SegmentCutPolicy(segTargetMs, holdBoundFrames = fps * 2)
                         val overtimeHold = ArrayList<Triple<ByteArray, Long, Boolean>>()
 
@@ -411,16 +413,25 @@ class HlsStreamProducer(
                         while (isCurrent()) {
                             val nowMs = SystemClock.elapsedRealtime()
                             if (audioBaseMs > 0L) {
-                                // R4-15 (the R3-M2 duration half): during the overtime hold
-                                // the current segment is already past its target — appending
-                                // the due silent-audio frames while the video P-frames sit in
-                                // the hold list inflated the published overtime segment's
-                                // audio span to target+grace+holdBound (~4.5 s against
-                                // EXTINF:2.0). Advance the audio clock WITHOUT writing,
-                                // mirroring the held video frames' drop at the forced cut.
+                                // R5-7 + R5-6 (the R3-M2 duration half, done right):
+                                //  - Capture video PTS is WALL-anchored (explicitPts from the
+                                //    encoder's presentationTimeUs), so a held/dropped frame
+                                //    batch leaves a PTS gap the audio timeline must cross —
+                                //    the R4-15 index-only advance froze the accumulator and
+                                //    permanently offset audio behind video by every hold
+                                //    duration, cumulative. skipSilentAudioFrame() advances
+                                //    the exact accumulator without writing bytes, keeping
+                                //    A/V locked through the gap.
+                                //  - The in-window bound stops WRITES at the segment target:
+                                //    `holding` only engages on a drained AU, so an encoder
+                                //    zero-output stall (the encBufs=0 class) used to append
+                                //    unbounded silent audio while the hold never engaged.
+                                //    The span bound must not depend on the hold.
                                 val holdingNow = cutPolicy.isHolding
                                 while (MpegTsMuxer.audioFrameDueMs(audioBaseMs, audioIndex) <= nowMs) {
-                                    if (!holdingNow) muxer.writeSilentAudioFrame()
+                                    val dueMs = MpegTsMuxer.audioFrameDueMs(audioBaseMs, audioIndex)
+                                    val inWindow = dueMs - segStartMs <= segTargetMs
+                                    if (inWindow && !holdingNow) muxer.writeSilentAudioFrame() else muxer.skipSilentAudioFrame()
                                     audioIndex++
                                 }
                             }
@@ -576,12 +587,20 @@ class HlsStreamProducer(
                             if (!isCurrent()) break
                             frameIndex++
                             val audioNowMs = SystemClock.elapsedRealtime()
-                            // R4-15 (the R3-M2 duration half): same hold gate as the capture
-                            // path — never append silent audio into a segment that is past
-                            // its target and waiting for the anchoring IDR.
+                            // R5-6 + R5-7: same in-window span bound as the capture path —
+                            // an encoder stall can no longer inflate the segment (the hold
+                            // never engages without a drained AU, so the bound must not
+                            // depend on it). The SKIP differs from the capture path
+                            // deliberately: pattern video PTS is MUXED-COUNT-anchored
+                            // (writeAccessUnit advances it per written frame), so dropped
+                            // video and index-only-advanced audio lag the wall EQUALLY and
+                            // stay locked — advancing the accumulator here would desync the
+                            // pattern path in the opposite direction.
                             val holdingNow = cutPolicy.isHolding
                             while (MpegTsMuxer.audioFrameDueMs(t0, audioIndex) <= audioNowMs) {
-                                if (!holdingNow) muxer.writeSilentAudioFrame()
+                                val dueMs = MpegTsMuxer.audioFrameDueMs(t0, audioIndex)
+                                val inWindow = dueMs - segStartMs <= segTargetMs
+                                if (inWindow && !holdingNow) muxer.writeSilentAudioFrame()
                                 audioIndex++
                             }
                             localSeq++

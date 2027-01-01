@@ -97,6 +97,35 @@ fun main() {
     check("Audio timeline advances at ~90,000 ticks per wall second (not 62,700)",
         oneSecTicks in 89_790..90_000, "got $oneSecTicks")
 
+    // ------------------------------------------ 7. R5-7: skipSilentAudioFrame semantics
+    // The skip advances the exact accumulator identically to a write — the capture path
+    // crosses hold gaps with it so A/V stays locked — while writing NO bytes and NOT
+    // counting a frame as sent.
+    val sink2 = java.io.ByteArrayOutputStream()
+    val sk2 = MpegTsMuxer(sink2)
+    repeat(43) { sk2.writeSilentAudioFrame() }
+    val bytesAfterWrites = sink2.size()
+    val framesAfterWrites = sk2.audioFramesSent
+    sk2.skipSilentAudioFrame()
+    sk2.skipSilentAudioFrame()
+    check("R5-7: skip advances the exact accumulator by exactly one frame step per skip",
+        sk2.currentAudioPtsF == 45L * MpegTsMuxer.AUDIO_PTS_STEP_F,
+        "got ${sk2.currentAudioPtsF} want ${45L * MpegTsMuxer.AUDIO_PTS_STEP_F}")
+    check("R5-7: skip writes no bytes and counts no frame as sent",
+        sink2.size() == bytesAfterWrites && sk2.audioFramesSent == framesAfterWrites,
+        "bytes ${sink2.size()}/$bytesAfterWrites frames ${sk2.audioFramesSent}/$framesAfterWrites")
+    val ref = MpegTsMuxer(java.io.ByteArrayOutputStream())
+    repeat(45) { ref.writeSilentAudioFrame() }
+    check("R5-7: write-skip-skip timeline equals the all-write timeline (A/V lock through the gap)",
+        sk2.currentAudioPtsF == ref.currentAudioPtsF,
+        "got ${sk2.currentAudioPtsF} want ${ref.currentAudioPtsF}")
+    check("R5-7: PTS after 43 writes + 2 skips == floor(45*92160000/44100) exactly",
+        sk2.currentAudioPts == 45L * MpegTsMuxer.AUDIO_PTS_STEP_F / MpegTsMuxer.AUDIO_PTS_DEN,
+        "got ${sk2.currentAudioPts}")
+    check("R5-7: skips compose with the section-1 exactness (43 writes then 2 skips, no drift)",
+        sk2.currentAudioPtsF % MpegTsMuxer.AUDIO_PTS_STEP_F == 0L,
+        "accumulator not frame-quantized: ${sk2.currentAudioPtsF}")
+
     println(if (failures == 0) "PACING G0: ALL PASS" else "PACING G0: $failures FAILURE(S)")
     if (failures > 0) kotlin.system.exitProcess(1)
 }

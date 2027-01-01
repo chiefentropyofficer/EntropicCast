@@ -344,6 +344,21 @@ class MpegTsMuxer(
     }
 
     /**
+     * R5-7: advances the exact audio PTS accumulator by one frame WITHOUT writing
+     * bytes. The capture-path segmenter uses this to cross the PTS gap a held/dropped
+     * video batch leaves at a forced cut — capture video PTS is wall-anchored, so an
+     * audio timeline frozen for the hold duration fell permanently behind video (the
+     * R4-15 freeze regression, cumulative per hold episode). Skipping keeps A/V locked
+     * while adding nothing to the published segment's span. Mirrors
+     * [writeSilentAudioFrame]'s accumulator step exactly; does not touch
+     * [lastAudioPtsTick] (that reflects the last frame actually WRITTEN) or the
+     * audio frame counter.
+     */
+    fun skipSilentAudioFrame() {
+        audioPtsF += AUDIO_PTS_STEP_F
+    }
+
+    /**
      * Writes a silent AAC audio frame into MPEG-TS (PID 0x0101) with synchronized PTS.
      */
     fun writeSilentAudioFrame() {

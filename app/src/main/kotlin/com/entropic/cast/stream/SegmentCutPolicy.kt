@@ -17,12 +17,13 @@ package com.entropic.cast.stream
  *    P-frames reference the OLD segment's GOP — muxing them into the new segment, in any
  *    position, produces undecodable AUs and (ahead of the anchor) starts the segment with
  *    non-key AUs. Dropping ≤ [holdBoundFrames] of mirror frames at a forced-cut boundary
- *    is the standard live-encoder behavior. R4-15 honest contract: the forced-cut
- *    segment's muxed span stays ≤ target + OVERTIME_GRACE_MS + one frame — on this rare
- *    encoder-starved path that bound can exceed the playlist's declared EXTINF/TARGETDURATION
- *    by up to the grace; the normal in-window IDR cut keeps segments inside the window,
- *    and the segmenter gates its silent-audio appender during the hold so audio never
- *    inflates the span beyond that video bound);
+ *    is the standard live-encoder behavior. R4-15/R5-6/R5-7 honest contract: a forced-cut
+ *    segment's VIDEO span can reach target + OVERTIME_GRACE_MS + one frame — on this rare
+ *    encoder-starved path that can exceed the playlist's declared EXTINF/TARGETDURATION by
+ *    up to the grace; the normal in-window IDR cut keeps segments inside the window. The
+ *    segmenter's silent-audio appender is bounded independently of the hold (writes stop
+ *    at the segment target, skips advance the accumulator), so audio never inflates the
+ *    span — not even during an encoder zero-output stall, where `holding` never engages);
  *  - if no IDR arrives within the bound, the held mid-GOP frames are dropped, the segment
  *    finalizes, and the hold persists so the next segment stays empty until a keyframe
  *    starts it (a segment must never begin with a non-key AU).

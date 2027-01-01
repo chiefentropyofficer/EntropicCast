@@ -6,11 +6,11 @@ package com.entropic.cast.stream
  *  - the overtime hold engages past target + 1.2 s and is bounded;
  *  - held frames are DROPPED at the forced cut (R3-M2: they reference the old segment's
  *    GOP) — the overtime segment finalizes WITHOUT them and the anchoring IDR starts the
- *    new segment alone. The forced-cut segment's span is bounded by
+ *    new segment alone. The forced-cut segment's VIDEO span is bounded by
  *    target + OVERTIME_GRACE_MS + one frame; on this rare encoder-starved path that can
  *    exceed the declared EXTINF by up to the grace (the normal in-window cut stays inside
- *    the window, and the segmenter's hold-gated audio appender keeps audio from inflating
- *    the span further — R4-15);
+ *    the window; the segmenter's R5-6 in-window audio gate keeps the audio span at the
+ *    target regardless of stalls, and R5-7 skip-advances keep A/V locked through holds);
  *  - the no-IDR bound path drops held mid-GOP frames, cuts, and keeps the next segment
  *    empty until a keyframe starts it.
  * Plain-JVM main() runner (repo wall: stdlib only, no test framework dep).
@@ -109,7 +109,7 @@ fun main() {
     }
     val overtimeSegment = sim.finalized.first()
     assertC(
-        "R3-M2: the overtime segment finalizes WITHOUT the held frames (never exceeds EXTINF/TARGETDURATION)",
+        "R3-M2: the overtime segment finalizes WITHOUT the held frames (video span bounded at target+grace; audio bounded at target by the R5-6 in-window gate)",
         overtimeSegment == (0..96).toList(),
         "overtimeSegment=$overtimeSegment"
     )
