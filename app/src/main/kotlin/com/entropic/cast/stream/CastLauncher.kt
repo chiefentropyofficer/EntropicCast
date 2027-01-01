@@ -29,8 +29,15 @@ class CastLauncher(
     private val streamServer: TestStreamServer,
     private val audit: AuditRunner,
     private val onMasterLog: (tag: String, message: String) -> Unit,
-    private val onProbeLog: (ProbeLogEntry) -> Unit
+    private val onProbeLog: (ProbeLogEntry) -> Unit,
+    // R4-10: bound-Wi-Fi Network provider for launch-lane control fetches (Roku ECP
+    // POST / channel query / Home exit). Null (default) keeps the legacy process-bind
+    // behavior; when supplied, the launch path no longer depends on the process bind
+    // surviving (which fails silently without a resolvable network), the same H-3
+    // discipline the probe layer already enforces.
+    private val wifiNetworkProvider: (() -> android.net.Network?)? = null
 ) {
+    private fun launchWifiNetwork(): android.net.Network? = runCatching { wifiNetworkProvider?.invoke() }.getOrNull()
     /** Executes a compiled 8-slot [CastPipelineIR] through the single-active-cast mutex. */
     fun startPipeline(
         ir: CastPipelineIR,
@@ -179,11 +186,11 @@ class CastLauncher(
                     override val mode = CastStreamHandler.Mode.ROKU
                     override val tag = "ROKU_ECP"
                     override fun open(streamUrl: String, isStillValid: () -> Boolean): Pair<Boolean, String> {
-                        val res = RokuEcpLauncher.launchStream(host, streamUrl, preferredChannelIds = chList, onLog = onProbeLog)
+                        val res = RokuEcpLauncher.launchStream(host, streamUrl, preferredChannelIds = chList, onLog = onProbeLog, wifiNetwork = launchWifiNetwork())
                         return res.ok to res.detail
                     }
                     override fun close() {
-                        RokuEcpLauncher.sendHomeExit(host, onLog = onProbeLog)
+                        RokuEcpLauncher.sendHomeExit(host, onLog = onProbeLog, wifiNetwork = launchWifiNetwork())
                     }
                 }
                 startUrlDrivenPipeline(ir, captureHub, isBrowserSurface = false, driver = driver, onStartOutcome = onStartOutcome)
@@ -538,6 +545,15 @@ class CastLauncher(
                     return@Thread
                 }
                 session.start(host, capture, captureHub)
+                // R4-3: the streamer's fail-fast (projection revoked mid-handshake) stops
+                // the session from its executor thread and can land while session.start()
+                // is returning. Mirror the DLNA path's wasKilled gate so a dead session
+                // never publishes a live outcome — the bridge's PROBING-phase correction
+                // only acts on CASTING, so a late ok=true wedged the dropdown at "casting"
+                // with activeMode == null and zero video. The stop path owns the state.
+                if (session.wasKilled()) {
+                    return@Thread
+                }
                 onStartOutcome?.invoke(true, "AirPlay mirroring active ($host:$mirrorPort)")
             } catch (t: Throwable) {
                 mirrorClient.stop(mirror)
@@ -777,6 +793,14 @@ private class AirPlaySession(
         handler.emit(ProbeLevel.FAIL, "AIRPLAY", "Transport ended: $reason - stopping session")
         handler.stopMode(mode, reason)
     }
+
+    /**
+     * R4-3: true once the streamer's fail-fast (projection revoked mid-handshake) or any
+     * stop path has killed this session — the caller gates its ok=true publish on this
+     * exactly like the DLNA lane does, so a session that died while start() was returning
+     * never reports a live mirroring outcome.
+     */
+    fun wasKilled(): Boolean = killed.get()
 
     fun start(host: String, capture: ScreenCapturePermission?, captureHub: ScreenCaptureHub?) {
         val shouldStart = synchronized(sessionLock) {

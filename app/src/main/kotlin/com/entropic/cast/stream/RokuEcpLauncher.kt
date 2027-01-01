@@ -82,14 +82,22 @@ object RokuEcpLauncher {
         streamUrl: String,
         preferredChannelIds: List<String> = emptyList(),
         port: Int = ECP_PORT,
-        onLog: (ProbeLogEntry) -> Unit
+        onLog: (ProbeLogEntry) -> Unit,
+        // R4-10: binds the launch POST (and the fallback channel query) to the Wi-Fi
+        // network when provided — the same H-3 discipline queryMediaChannels gained
+        // in R3-M11. The launch lane previously rode the process bind, which fails
+        // silently when no network is resolvable; the cast then goes out through a
+        // VPN tunnel or dies with no badge explaining why.
+        wifiNetwork: android.net.Network? = null
     ): RokuLaunchResult {
         val connId = SessionTimeline.nextConnId()
-        val liveChannels = if (preferredChannelIds.isNotEmpty()) preferredChannelIds else queryMediaChannels(host, port)
+        val liveChannels = if (preferredChannelIds.isNotEmpty()) preferredChannelIds else queryMediaChannels(host, port, wifiNetwork)
         val channelId = pickBestChannelId(liveChannels)
         val url = buildDeeplinkUrl(host, port, channelId, streamUrl)
         return try {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            val conn = (com.entropic.cast.probe.ProbeNet.openConnection(
+                wifiNetwork, URL(url)
+            ) as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 3_500
@@ -121,9 +129,12 @@ object RokuEcpLauncher {
         }
     }
 
-    fun sendHomeExit(host: String, port: Int = ECP_PORT, onLog: (ProbeLogEntry) -> Unit) {
+    fun sendHomeExit(host: String, port: Int = ECP_PORT, onLog: (ProbeLogEntry) -> Unit, wifiNetwork: android.net.Network? = null) {
         runCatching {
-            val conn = (URL("http://$host:$port/keypress/Home").openConnection() as HttpURLConnection).apply {
+            // R4-10: bound Home exit, same as the launch POST above.
+            val conn = (com.entropic.cast.probe.ProbeNet.openConnection(
+                wifiNetwork, URL("http://$host:$port/keypress/Home")
+            ) as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 2_000
