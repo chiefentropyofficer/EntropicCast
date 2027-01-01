@@ -4,6 +4,7 @@ import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import com.entropic.cast.stream.CastV2Protocol
 import com.entropic.cast.stream.HisenseVidaaLauncher
+import android.net.Network
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.InputStream
@@ -161,18 +162,43 @@ object WireMicroKernels {
     }
 
     /**
+     * Pure-JVM combiner for the full VIDAA `:36669` probe sequence (audit Low-22):
+     * plain-TCP Step 2 now ALWAYS runs, so a TLS-leg CONNACK can no longer short-circuit
+     * the probe before any verdict. Plain TCP still always wins (pre-2022 brokers that
+     * reset TLS ClientHellos are the launchable case); a TLS-broker CONNACK verdict is
+     * used only when plain TCP produced nothing usable; and an mTLS verdict still
+     * additionally requires the plain leg to be dead (see [resolveVidaaFallbackState]).
+     */
+    fun resolveVidaaTlsConnackState(
+        tlsConnackState: VidaaMqttState?,
+        sawTlsError: Boolean,
+        sawExplicitMtlsAlert: Boolean,
+        plainTcpState: VidaaMqttState
+    ): VidaaMqttState = when {
+        plainTcpState.isLaunchableWithoutCert || plainTcpState == VidaaMqttState.AUTH_REJECTED -> plainTcpState
+        tlsConnackState != null &&
+            (tlsConnackState.isLaunchableWithoutCert || tlsConnackState == VidaaMqttState.AUTH_REJECTED) ->
+            tlsConnackState
+        else -> resolveVidaaFallbackState(sawTlsError, sawExplicitMtlsAlert, plainTcpState)
+    }
+
+    /**
      * W1 silent micro-kernel: probes Hisense VIDAA `:36669` with a real MQTT 3.1.1 CONNECT packet
      * to distinguish open pre-2022 brokers (plain TCP or TLS) from 2022-2026 VIDAA U4+ mutual-TLS brokers.
+     * Both legs pin their raw socket to [wifiNetwork] (audit H-3) so an active VPN cannot
+     * silently tunnel the probe away from the Wi-Fi link the sweep validated.
      */
     fun probeVidaaMqttConnack(
         host: String,
         port: Int = HisenseVidaaLauncher.MQTT_PORT,
-        onLog: (ProbeLogEntry) -> Unit
+        onLog: (ProbeLogEntry) -> Unit,
+        wifiNetwork: Network? = null
     ): VidaaMqttState {
         val connectPkt = HisenseVidaaLauncher.buildMqttConnectPacket("entropic-w1-probe")
         val discPkt = HisenseVidaaLauncher.buildMqttDisconnectPacket()
         var sawTlsError = false
         var sawExplicitMtlsAlert = false
+        var tlsConnackState: VidaaMqttState? = null
 
         // 1. Try TLS first (standard VIDAA U3/U4+)
         var tcpConnected = false
@@ -181,6 +207,7 @@ object WireMicroKernels {
                 init(null, arrayOf<TrustManager>(TrustAllProbeManager), SecureRandom())
             }
             Socket().use { raw ->
+                ProbeNet.bindTo(wifiNetwork, raw)
                 raw.connect(InetSocketAddress(host, port), 1400)
                 tcpConnected = true
                 raw.soTimeout = 1500
@@ -196,9 +223,13 @@ object WireMicroKernels {
                     if (connack != null && (connack[1].toInt() and 0xFF) == 0x02) {
                         val state = parseMqttConnack(connack, isTls = true)
                         onLog(ProbeLogEntry(System.currentTimeMillis(), if (state.isLaunchableWithoutCert) ProbeLevel.OK else ProbeLevel.WARN, "W1_VIDAA", "MQTT TLS :$port -> ${state.wireName}${connackRcDetail(connack)}"))
-                        return state
+                        // No early return (audit Low-22): plain-TCP Step 2 below must ALWAYS run
+                        // before any verdict — a 4-byte TLS answer (even a non-CONNACK one, or a
+                        // CONNACK with rc=1-3 that collapses to UNREACHABLE) must not skip it.
+                        tlsConnackState = state
+                    } else {
+                        sawTlsError = true
                     }
-                    sawTlsError = true
                 }
             }
         } catch (he: SSLHandshakeException) {
@@ -213,9 +244,10 @@ object WireMicroKernels {
             if (tcpConnected) sawTlsError = true
         }
 
-        // 2. Always try plain TCP MQTT (pre-2022 VIDAA firmware) before concluding mTLS — plain TCP always wins
+        // 2. Always try plain TCP MQTT (pre-2022 VIDAA firmware) before any verdict — plain TCP always wins
         val plainState = try {
             Socket().use { s ->
+                ProbeNet.bindTo(wifiNetwork, s)
                 s.connect(InetSocketAddress(host, port), 1200)
                 s.soTimeout = 1200
                 s.getOutputStream().write(connectPkt)
@@ -237,7 +269,7 @@ object WireMicroKernels {
         } catch (_: Throwable) {
             VidaaMqttState.UNREACHABLE
         }
-        val resolved = resolveVidaaFallbackState(sawTlsError, sawExplicitMtlsAlert, plainState)
+        val resolved = resolveVidaaTlsConnackState(tlsConnackState, sawTlsError, sawExplicitMtlsAlert, plainState)
         onLog(
             ProbeLogEntry(
                 System.currentTimeMillis(),
@@ -253,6 +285,8 @@ object WireMicroKernels {
      * W1 silent micro-kernel: queries Google Cast `:8009` via `GET_APP_AVAILABILITY`
      * for Chrome Mirroring (`0F5096E8`), Default Media Receiver (`CC1AD845`), and DashCast (`84912283`).
      * Completely invisible on the TV screen — never launches or interrupts active TV content.
+     * The raw socket is pinned to [wifiNetwork] (audit H-3) BEFORE connect so the probe
+     * cannot silently route through a VPN tunnel while the gating sweep stayed on Wi-Fi.
      */
     fun probeCastAppAvailability(
         host: String,
@@ -262,13 +296,15 @@ object WireMicroKernels {
             CastV2Protocol.APP_DEFAULT_MEDIA_RECEIVER,
             CastV2Protocol.APP_DASHCAST
         ),
-        onLog: (ProbeLogEntry) -> Unit
+        onLog: (ProbeLogEntry) -> Unit,
+        wifiNetwork: Network? = null
     ): Map<String, Boolean> {
         return try {
             val ctx = SSLContext.getInstance("TLS").apply {
                 init(null, arrayOf<TrustManager>(TrustAllProbeManager), SecureRandom())
             }
             Socket().use { raw ->
+                ProbeNet.bindTo(wifiNetwork, raw)
                 raw.connect(InetSocketAddress(host, port), 1800)
                 raw.soTimeout = 2000
                 val tls = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
@@ -404,11 +440,13 @@ object WireMicroKernels {
     /**
      * Quick mDNS-level warning hint for the multi-display chooser BEFORE a full TCP probe runs,
      * spotting FairPlay-only AirPlay devices from their advertised `et=` TXT encryption types.
+     * The open-lane allowlist is the shared [ReceiverLabels.OPEN_LANES] registry (audit M-18),
+     * which covers every label the scanner can emit — including DIAL, MS-MICE, AndroidTV,
+     * Vizio, VIDAA and RAOP — so a device with Miracast/DIAL/RAOP alongside FairPlay-only
+     * AirPlay is a CAUTION, not a premature BLOCKED.
      */
     fun classifyEarlyMdnsWarning(services: Set<String>, txt: Map<String, String>): DisplayWarning {
-        val hasOpenSvc = services.any {
-            it == "Cast" || it == "DLNA" || it == "Tizen" || it == "webOS" || it == "Roku" || it == "UPnP" || it == "EntropicSink"
-        }
+        val hasOpenSvc = services.any { it in ReceiverLabels.OPEN_LANES }
         val etRaw = txt["et"].orEmpty()
         if (etRaw.isNotBlank()) {
             val parts = etRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }

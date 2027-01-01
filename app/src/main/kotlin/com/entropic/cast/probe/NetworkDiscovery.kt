@@ -32,7 +32,8 @@ internal fun hostHeader(host: String, port: Int): String =
 
 /**
  * Multi-protocol local discovery for casting receivers:
- *  - SSDP M-SEARCH (multicast 239.255.255.250:1900 + optional unicast targets:1900)
+ *  - SSDP M-SEARCH (multicast 239.255.255.250:1900 + optional unicast targets:1900),
+ *    sent for `ssdp:all` AND targeted root/AVTransport/MediaRenderer STs (audit Low-21)
  *  - mDNS PTR queries across AirPlay, RAOP, Google Cast, MS-MICE (_display),
  *    Android TV Remote v2, VizioCast, and EntropicSink with:
  *      (a) Wi-Fi Network socket binding + explicit IP_MULTICAST_IF (TX) and joinGroup (RX)
@@ -52,6 +53,26 @@ object NetworkDiscovery {
         "_services._dns-sd._udp.local"
     )
 
+    /**
+     * Targeted SSDP search targets sent ALONGSIDE `ssdp:all` (audit Low-21): some picky
+     * stacks (certain TVs / embedded renderers) only answer an ST they actually implement
+     * and ignore wildcard searches entirely.
+     */
+    private val SSDP_SEARCH_TARGETS = listOf(
+        "ssdp:all",
+        "upnp:rootdevice",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "urn:schemas-upnp-org:device:MediaRenderer:1"
+    )
+
+    private fun buildMsearch(st: String, hostHeader: String): ByteArray = (
+        "M-SEARCH * HTTP/1.1\r\n" +
+            "HOST: $hostHeader\r\n" +
+            "MAN: \"ssdp:discover\"\r\n" +
+            "MX: 2\r\n" +
+            "ST: $st\r\n\r\n"
+        ).toByteArray(Charsets.US_ASCII)
+
     fun discoverSsdp(
         wifiManager: WifiManager,
         timeoutMs: Int = 2800,
@@ -70,13 +91,6 @@ object NetworkDiscovery {
         val found = LinkedHashMap<String, SsdpDevice>()
         try {
             val group = InetAddress.getByName("239.255.255.250")
-            val msg = (
-                "M-SEARCH * HTTP/1.1\r\n" +
-                    "HOST: 239.255.255.250:1900\r\n" +
-                    "MAN: \"ssdp:discover\"\r\n" +
-                    "MX: 2\r\n" +
-                    "ST: ssdp:all\r\n\r\n"
-                ).toByteArray(Charsets.US_ASCII)
 
             val allUnicast = LinkedHashSet<String>().apply {
                 val primary = unicastTargetHost.trim()
@@ -98,23 +112,32 @@ object NetworkDiscovery {
                     }
                 }
                 sock.soTimeout = 500
-                runCatching { sock.send(DatagramPacket(msg, msg.size, group, 1900)) }
-                runCatching { sock.send(DatagramPacket(msg, msg.size, group, 1900)) }
+                // Audit Low-21: targeted STs (rootdevice / AVTransport / MediaRenderer) are sent
+                // alongside ssdp:all — picky devices answer only an ST they implement. Each ST is
+                // still sent twice, preserving the legacy loss-robustness double-send.
+                for (st in SSDP_SEARCH_TARGETS) {
+                    val msg = buildMsearch(st, "239.255.255.250:1900")
+                    runCatching { sock.send(DatagramPacket(msg, msg.size, group, 1900)) }
+                    runCatching { sock.send(DatagramPacket(msg, msg.size, group, 1900)) }
+                }
                 for (target in allUnicast) {
                     runCatching {
                         val uniAddr = InetAddress.getByName(target)
-                        val uniMsg = (
-                            "M-SEARCH * HTTP/1.1\r\n" +
-                                "HOST: $target:1900\r\n" +
-                                "MAN: \"ssdp:discover\"\r\n" +
-                                "MX: 2\r\n" +
-                                "ST: ssdp:all\r\n\r\n"
-                            ).toByteArray(Charsets.US_ASCII)
-                        sock.send(DatagramPacket(uniMsg, uniMsg.size, uniAddr, 1900))
+                        for (st in SSDP_SEARCH_TARGETS) {
+                            val uniMsg = buildMsearch(st, "$target:1900")
+                            sock.send(DatagramPacket(uniMsg, uniMsg.size, uniAddr, 1900))
+                        }
                     }
                 }
                 val uniTag = if (allUnicast.isNotEmpty()) " + unicast ${allUnicast.joinToString(",")}:1900" else ""
-                onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "SSDP", "Sent M-SEARCH (ssdp:all) to 239.255.255.250:1900$uniTag"))
+                onLog(
+                    ProbeLogEntry(
+                        System.currentTimeMillis(),
+                        ProbeLevel.STEP,
+                        "SSDP",
+                        "Sent M-SEARCH x${SSDP_SEARCH_TARGETS.size} STs (${SSDP_SEARCH_TARGETS.joinToString(", ")}) to 239.255.255.250:1900$uniTag"
+                    )
+                )
 
                 val buf = ByteArray(4096)
                 val deadline = System.currentTimeMillis() + timeoutMs
@@ -124,12 +147,15 @@ object NetworkDiscovery {
                         sock.receive(pkt)
                         val raw = String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8)
                         // Start-line gate before header parsing: only HTTP/1.x 200 replies to our
-                        // M-SEARCH and unsolicited NOTIFY alive announcements are discovery replies;
-                        // M-SEARCH echoes and other datagrams are not.
+                        // M-SEARCH are discovery replies. Unsolicited NOTIFY alive announcements
+                        // can never reach this socket (audit Low-21): it neither joins the
+                        // 239.255.255.250 multicast group nor binds :1900 — it only sends to the
+                        // group and reads unicast replies to its own ephemeral port — so a NOTIFY
+                        // branch here was unreachable dead code. M-SEARCH echoes and other
+                        // datagrams are not discovery replies either.
                         val firstLine = raw.lineSequence().firstOrNull().orEmpty()
                         val isMsearchReply = firstLine.startsWith("HTTP/1.", ignoreCase = true) && firstLine.contains(" 200 ")
-                        val isNotifyAlive = firstLine.startsWith("NOTIFY", ignoreCase = true)
-                        if (!isMsearchReply && !isNotifyAlive) continue
+                        if (!isMsearchReply) continue
                         val headers = parseHeaders(raw)
                         val loc = headers["location"].orEmpty()
                         val st = headers["st"].orEmpty()
@@ -168,12 +194,35 @@ object NetworkDiscovery {
         return found.values.toList()
     }
 
-    /** Legacy text-list wrapper kept for backward compatibility. */
-    fun discoverMdnsAirPlay(
-        wifiManager: WifiManager,
-        timeoutMs: Int = 2200,
-        onLog: (ProbeLogEntry) -> Unit
-    ): List<String> = discoverMdnsServices(wifiManager, timeoutMs, onLog).map { it.rawLine }.distinct()
+    /** Dedup key for one mDNS service identity: host IP | service type | instance name.
+     *  Audit Low-23: the key used to include the PORT, so the `existing.port == 0` ->
+     *  `rec.port > 0` upgrade merge below could never fire — PTR-only (port 0) and later
+     *  SRV (port N) records for the same service landed under different keys and produced
+     *  duplicate rows per service. The port now merges into the existing record instead. */
+    fun mdnsDedupKey(rec: MdnsServiceRecord): String =
+        "${rec.hostIp}|${rec.serviceType}|${rec.instanceName}"
+
+    /**
+     * Pure merge decision for the mDNS dedup map (conditions preserved from the legacy
+     * merge branch): returns the record to store under [mdnsDedupKey] — [rec] itself when
+     * it is new, a merged upgrade when it carries a bigger TXT set or upgrades a port-0
+     * record, or null when it adds nothing (caller keeps the existing record and does not
+     * log a duplicate row). A merged record takes the newer SRV port when [rec] has one.
+     * Public + pure for JVM tests.
+     */
+    fun mergeMdnsRecord(existing: MdnsServiceRecord?, rec: MdnsServiceRecord): MdnsServiceRecord? {
+        if (existing == null) return rec
+        val addsTxt = rec.txt.size > existing.txt.size
+        val addsPort = existing.port == 0 && rec.port > 0
+        if (!addsTxt && !addsPort) return null
+        val mergedPort = if (rec.port > 0) rec.port else existing.port
+        val mergedTxt = LinkedHashMap(existing.txt).apply { putAll(rec.txt) }
+        return existing.copy(
+            port = mergedPort,
+            txt = mergedTxt,
+            rawLine = formatRecordLine(rec.hostIp, rec.serviceType, rec.instanceName, mergedPort, mergedTxt)
+        )
+    }
 
     fun discoverMdnsServices(
         wifiManager: WifiManager,
@@ -217,16 +266,13 @@ object NetworkDiscovery {
                     }
                 } else {
                     for (rec in parsed) {
-                        val key = "${rec.hostIp}|${rec.serviceType}|${rec.port}|${rec.instanceName}"
+                        val key = mdnsDedupKey(rec)
                         val existing = records[key]
+                        val merged = mergeMdnsRecord(existing, rec)
+                        if (merged == null) continue
+                        records[key] = merged
                         if (existing == null) {
-                            records[key] = rec
-                            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "mDNS", rec.rawLine))
-                        } else if (rec.txt.size > existing.txt.size || (existing.port == 0 && rec.port > 0)) {
-                            val mergedTxt = LinkedHashMap(existing.txt).apply { putAll(rec.txt) }
-                            val mergedPort = if (rec.port > 0) rec.port else existing.port
-                            val mergedLine = formatRecordLine(rec.hostIp, rec.serviceType, rec.instanceName, mergedPort, mergedTxt)
-                            records[key] = existing.copy(port = mergedPort, txt = mergedTxt, rawLine = mergedLine)
+                            onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.OK, "mDNS", merged.rawLine))
                         }
                     }
                 }

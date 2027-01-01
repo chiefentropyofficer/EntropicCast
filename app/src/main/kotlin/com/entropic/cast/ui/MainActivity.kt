@@ -45,6 +45,7 @@ import com.entropic.cast.probe.CastProbeEngine
 import com.entropic.cast.probe.KnownLanDisplayStore
 import com.entropic.cast.probe.LanReceiver
 import com.entropic.cast.probe.LanReceiverScanner
+import com.entropic.cast.probe.RouterGuardPolicy
 import com.entropic.cast.sink.LoopbackSinkServer
 import com.entropic.cast.stream.AirPlayUdpStreamer
 import com.entropic.cast.stream.AirPlayVideoProfile
@@ -188,7 +189,10 @@ class MainActivity : Activity() {
                 if (link.connected && link.phoneIp.isNotBlank()) {
                     knownDisplays.recentHostsForPhoneIp(
                         phoneIp = link.phoneIp,
-                        excludeGatewayIp = if (link.hasInternet) link.gatewayIp else ""
+                        excludeGatewayIp = RouterGuardPolicy.excludeGatewayIp(
+                            wifiManager.isCurrentLinkSoftAp(), link.gatewayIp
+                        ),
+                        prefixLen = wifiManager.activeLinkPrefixLength()
                     )
                 } else {
                     emptyList()
@@ -809,7 +813,7 @@ class MainActivity : Activity() {
         if (!link.hasInternet && link.gatewayIp.isNotBlank()) {
             val manualMatchesSubnet = manualHost.isNotBlank() &&
                 link.phoneIp.isNotBlank() &&
-                wifiManager.isSameSlash24(manualHost, link.phoneIp)
+                wifiManager.isSameSubnet(manualHost, link.phoneIp, wifiManager.activeLinkPrefixLength())
             val target = if (manualMatchesSubnet) manualHost else link.gatewayIp
             settingsPane.setHostText(target)
             probeSpecificHost(target, label = link.ssid.ifBlank { target }, extraPorts = emptySet())
@@ -834,9 +838,11 @@ class MainActivity : Activity() {
                     return@postUi
                 }
                 val link = wifiManager.inspectActiveWifiLink()
-                val excludeGw = if (link.hasInternet) link.gatewayIp else ""
+                val excludeGw = RouterGuardPolicy.excludeGatewayIp(wifiManager.isCurrentLinkSoftAp(), link.gatewayIp)
                 for (rx in found) knownDisplays.remember(rx, excludeGatewayIp = excludeGw)
-                val enriched = knownDisplays.enrichWithStoredWarnings(found, link.phoneIp, excludeGatewayIp = excludeGw)
+                val enriched = knownDisplays.enrichWithStoredWarnings(
+                    found, link.phoneIp, excludeGatewayIp = excludeGw, prefixLen = wifiManager.activeLinkPrefixLength()
+                )
                 lanReceivers = enriched
                 settingsPane.renderLanReceivers(enriched)
                 settingsPane.setLanStatus(note)
@@ -856,7 +862,9 @@ class MainActivity : Activity() {
                     probingNow = false
                     refreshPrimaryButton()
                     val recents = if (link.connected && link.phoneIp.isNotBlank()) {
-                        knownDisplays.recentForPhoneIp(link.phoneIp, excludeGatewayIp = excludeGw)
+                        knownDisplays.recentForPhoneIp(
+                            link.phoneIp, excludeGatewayIp = excludeGw, prefixLen = wifiManager.activeLinkPrefixLength()
+                        )
                     } else {
                         emptyList()
                     }
@@ -1480,9 +1488,11 @@ class MainActivity : Activity() {
             postUi {
                 if (lanNote != "LAN scan already running") {
                     val link = wifiManager.inspectActiveWifiLink()
-                    val excludeGw = if (link.hasInternet) link.gatewayIp else ""
+                    val excludeGw = RouterGuardPolicy.excludeGatewayIp(wifiManager.isCurrentLinkSoftAp(), link.gatewayIp)
                     for (rx in foundLan) knownDisplays.remember(rx, excludeGatewayIp = excludeGw)
-                    val enriched = knownDisplays.enrichWithStoredWarnings(foundLan, link.phoneIp, excludeGatewayIp = excludeGw)
+                    val enriched = knownDisplays.enrichWithStoredWarnings(
+                        foundLan, link.phoneIp, excludeGatewayIp = excludeGw, prefixLen = wifiManager.activeLinkPrefixLength()
+                    )
                     lanReceivers = enriched
                     settingsPane.renderLanReceivers(enriched)
                 }
@@ -1508,11 +1518,11 @@ class MainActivity : Activity() {
         val changed = sig != lastLinkSig
         val subnetChanged = link.phoneIp.isNotBlank() &&
             lastPhoneIp.isNotBlank() &&
-            !wifiManager.isSameSlash24(lastPhoneIp, link.phoneIp)
+            !wifiManager.isSameSubnet(lastPhoneIp, link.phoneIp, wifiManager.activeLinkPrefixLength())
         val currentManual = settingsPane.getHostText()
         val manualStale = link.phoneIp.isNotBlank() &&
             currentManual.isNotBlank() &&
-            !wifiManager.isSameSlash24(currentManual, link.phoneIp)
+            !wifiManager.isSameSubnet(currentManual, link.phoneIp, wifiManager.activeLinkPrefixLength())
 
         if (subnetChanged || manualStale) {
             settingsPane.setHostText("")
@@ -1540,7 +1550,9 @@ class MainActivity : Activity() {
             }
         } else if (link.connected && !link.hasInternet && link.gatewayIp.isNotBlank() && settingsPane.getHostText().isBlank()) {
             val hasRememberedWlanDisplays = link.phoneIp.isNotBlank() &&
-                knownDisplays.recentHostsForPhoneIp(link.phoneIp, excludeGatewayIp = link.gatewayIp).isNotEmpty()
+                knownDisplays.recentHostsForPhoneIp(
+                    link.phoneIp, excludeGatewayIp = link.gatewayIp, prefixLen = wifiManager.activeLinkPrefixLength()
+                ).isNotEmpty()
             if (!hasRememberedWlanDisplays) {
                 settingsPane.setHostText(link.gatewayIp)
             }

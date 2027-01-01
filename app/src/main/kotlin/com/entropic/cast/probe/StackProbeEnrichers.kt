@@ -3,6 +3,7 @@ package com.entropic.cast.probe
 import com.entropic.cast.conduit.SinkProbeSnapshot
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
+import android.net.Network
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStream
@@ -57,12 +58,15 @@ object StackProbeEnrichers {
     /**
      * Stateless read-only AirPlay capability probe on any port (classic 7000 OR dynamic e.g. 40955).
      * Tests HTTP /server-info, RTSP OPTIONS *, RTSP GET /info, and HTTP GET /stream.xml.
+     * Every raw socket is pinned to [wifiNetwork] (audit H-3) so an active VPN cannot
+     * silently tunnel the enricher away from the Wi-Fi link the sweep validated.
      */
     fun probeAirPlayDynamic(
         host: String,
         port: Int,
         mdnsTxt: Map<String, String>,
-        onLog: (ProbeLogEntry) -> Unit
+        onLog: (ProbeLogEntry) -> Unit,
+        wifiNetwork: Network? = null
     ): AirPlayProbeFacts {
         if (port !in 1..65535) return AirPlayProbeFacts()
         var serverHeader = ""
@@ -87,7 +91,8 @@ object StackProbeEnrichers {
 
         val serverInfo = fetchRawSingleShot(
             host, port,
-            "GET /server-info HTTP/1.1\r\nHost: ${hostHeader(host, port)}\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n"
+            "GET /server-info HTTP/1.1\r\nHost: ${hostHeader(host, port)}\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n",
+            wifiNetwork
         )
         if (serverInfo.isNotBlank()) {
             HEADER_SERVER_RX.find(serverInfo)?.groupValues?.get(1)?.trim()?.let { serverHeader = it }
@@ -102,7 +107,8 @@ object StackProbeEnrichers {
 
         val rtspOptions = fetchRawSingleShot(
             host, port,
-            "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n"
+            "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n",
+            wifiNetwork
         )
         if (rtspOptions.isNotBlank()) {
             val firstLine = rtspOptions.lineSequence().firstOrNull().orEmpty()
@@ -120,7 +126,8 @@ object StackProbeEnrichers {
         val rtspInfoBytes = fetchRawBinarySingleShot(
             host,
             port,
-            buildRtspGetInfoRequest()
+            buildRtspGetInfoRequest(),
+            wifiNetwork
         )
         if (rtspInfoBytes != null && rtspInfoBytes.isNotEmpty()) {
             val splitIdx = findHttpHeaderBodySplit(rtspInfoBytes)
@@ -155,7 +162,8 @@ object StackProbeEnrichers {
 
         val streamXml = fetchRawSingleShot(
             host, port,
-            "GET /stream.xml HTTP/1.1\r\nHost: ${hostHeader(host, port)}\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n"
+            "GET /stream.xml HTTP/1.1\r\nHost: ${hostHeader(host, port)}\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n",
+            wifiNetwork
         )
         if (streamXml.isNotBlank()) {
             val firstLine = streamXml.lineSequence().firstOrNull().orEmpty()
@@ -194,13 +202,18 @@ object StackProbeEnrichers {
         )
     }
 
-    /** Calls UPnP ConnectionManager#GetProtocolInfo to extract BOTH supported transport schemes and Sink MIME types. */
-    fun probeUpnpGetProtocolInfoFull(controlUrl: String, onLog: (ProbeLogEntry) -> Unit): UpnpProtocolInfoResult {
+    /** Calls UPnP ConnectionManager#GetProtocolInfo to extract BOTH supported transport schemes and Sink MIME types.
+     *  The SOAP POST is opened through [wifiNetwork] (audit H-3) so a VPN cannot tunnel the fetch. */
+    fun probeUpnpGetProtocolInfoFull(
+        controlUrl: String,
+        onLog: (ProbeLogEntry) -> Unit,
+        wifiNetwork: Network? = null
+    ): UpnpProtocolInfoResult {
         if (controlUrl.isBlank()) return UpnpProtocolInfoResult()
         var conn: HttpURLConnection? = null
         return try {
             val soap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:GetProtocolInfo xmlns:u="urn:schemas-upnp-org:service:ConnectionManager:1"/></s:Body></s:Envelope>"""
-            val c = (URL(controlUrl).openConnection() as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNetwork, URL(controlUrl)) as HttpURLConnection).apply {
                 connectTimeout = 1800
                 readTimeout = 2000
                 doOutput = true
@@ -236,14 +249,19 @@ object StackProbeEnrichers {
     }
 
     /** Backwards-compatible helper returning only MIME strings. */
-    fun probeUpnpGetProtocolInfo(controlUrl: String, onLog: (ProbeLogEntry) -> Unit): List<String> =
-        probeUpnpGetProtocolInfoFull(controlUrl, onLog).mimes
+    fun probeUpnpGetProtocolInfo(
+        controlUrl: String,
+        onLog: (ProbeLogEntry) -> Unit,
+        wifiNetwork: Network? = null
+    ): List<String> =
+        probeUpnpGetProtocolInfoFull(controlUrl, onLog, wifiNetwork).mimes
 
-    /** Unauthenticated Samsung Tizen device metadata API (GET http://<ip>:8001/api/v2/). */
-    fun probeSamsungTizen(host: String, onLog: (ProbeLogEntry) -> Unit): TizenInfo {
+    /** Unauthenticated Samsung Tizen device metadata API (GET http://<ip>:8001/api/v2/),
+     *  opened through [wifiNetwork] (audit H-3). */
+    fun probeSamsungTizen(host: String, onLog: (ProbeLogEntry) -> Unit, wifiNetwork: Network? = null): TizenInfo {
         var conn: HttpURLConnection? = null
         return try {
-            val c = (URL("http://$host:8001/api/v2/").openConnection() as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNetwork, URL("http://$host:8001/api/v2/")) as HttpURLConnection).apply {
                 connectTimeout = 1200
                 readTimeout = 1500
                 requestMethod = "GET"
@@ -277,11 +295,12 @@ object StackProbeEnrichers {
         }
     }
 
-    /** Unauthenticated Roku ECP device-info query (GET http://<ip>:8060/query/device-info). */
-    fun probeRokuEcp(host: String, onLog: (ProbeLogEntry) -> Unit): String {
+    /** Unauthenticated Roku ECP device-info query (GET http://<ip>:8060/query/device-info),
+     *  opened through [wifiNetwork] (audit H-3). */
+    fun probeRokuEcp(host: String, onLog: (ProbeLogEntry) -> Unit, wifiNetwork: Network? = null): String {
         var conn: HttpURLConnection? = null
         return try {
-            val c = (URL("http://$host:8060/query/device-info").openConnection() as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNetwork, URL("http://$host:8060/query/device-info")) as HttpURLConnection).apply {
                 connectTimeout = 1200
                 readTimeout = 1500
                 requestMethod = "GET"
@@ -306,8 +325,9 @@ object StackProbeEnrichers {
     /**
      * Read-only TLS certificate CN inspection on Android TV Remote v2 pairing port 6467.
      * Extracts CN=atvremote/<board>/<device>/<model>/<MAC> without sending any pairing bytes.
+     * The raw socket is pinned to [wifiNetwork] (audit H-3) BEFORE connect.
      */
-    fun probeAndroidTvCertCn(host: String, onLog: (ProbeLogEntry) -> Unit): String {
+    fun probeAndroidTvCertCn(host: String, onLog: (ProbeLogEntry) -> Unit, wifiNetwork: Network? = null): String {
         return runCatching {
             val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -316,6 +336,7 @@ object StackProbeEnrichers {
             })
             val ctx = SSLContext.getInstance("TLS").apply { init(null, trustAll, SecureRandom()) }
             Socket().use { raw ->
+                ProbeNet.bindTo(wifiNetwork, raw)
                 raw.connect(InetSocketAddress(host, 6467), 1200)
                 raw.soTimeout = 1500
                 val ssl = ctx.socketFactory.createSocket(raw, host, 6467, true) as SSLSocket
@@ -332,11 +353,12 @@ object StackProbeEnrichers {
         }.getOrDefault("")
     }
 
-    /** Unauthenticated Google Cast device metadata query (GET http://<ip>:8008/setup/eureka_info). */
-    fun probeCastEurekaName(host: String, onLog: (ProbeLogEntry) -> Unit): String {
+    /** Unauthenticated Google Cast device metadata query (GET http://<ip>:8008/setup/eureka_info),
+     *  opened through [wifiNetwork] (audit H-3). */
+    fun probeCastEurekaName(host: String, onLog: (ProbeLogEntry) -> Unit, wifiNetwork: Network? = null): String {
         var conn: HttpURLConnection? = null
         return try {
-            val c = (URL("http://$host:8008/setup/eureka_info").openConnection() as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNetwork, URL("http://$host:8008/setup/eureka_info")) as HttpURLConnection).apply {
                 connectTimeout = 1200
                 readTimeout = 1500
                 requestMethod = "GET"
@@ -409,8 +431,9 @@ object StackProbeEnrichers {
             sb.toString()
         }
 
-    private fun fetchRawSingleShot(host: String, port: Int, request: String): String = runCatching {
+    private fun fetchRawSingleShot(host: String, port: Int, request: String, wifiNet: Network? = null): String = runCatching {
         Socket().use { sock ->
+            ProbeNet.bindTo(wifiNet, sock)
             sock.connect(InetSocketAddress(host, port), 1200)
             sock.soTimeout = 1000
             val out = OutputStreamWriter(sock.getOutputStream(), Charsets.US_ASCII)
@@ -452,8 +475,9 @@ object StackProbeEnrichers {
         }
     }
 
-    private fun fetchRawBinarySingleShot(host: String, port: Int, request: ByteArray): ByteArray? = runCatching {
+    private fun fetchRawBinarySingleShot(host: String, port: Int, request: ByteArray, wifiNet: Network? = null): ByteArray? = runCatching {
         Socket().use { sock ->
+            ProbeNet.bindTo(wifiNet, sock)
             sock.connect(InetSocketAddress(host, port), 1200)
             sock.soTimeout = 1000
             sock.getOutputStream().write(request)

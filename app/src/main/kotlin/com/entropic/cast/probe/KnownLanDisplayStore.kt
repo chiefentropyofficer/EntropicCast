@@ -3,9 +3,16 @@ package com.entropic.cast.probe
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 /**
- * Persists recently discovered real LAN displays per /24 subnet in private app storage.
+ * Persists recently discovered real LAN displays in private app storage.
+ *
+ * Entries are stored under per-/24 bucket keys (`subnet_<A.B.C>` — the historical format,
+ * kept byte-compatible so old entries still load), but LOOKUPS match at the phone link's
+ * real prefix length (audit M-20): on /16 or /8 LANs every stored bucket inside the
+ * phone's subnet is merged, so "Recent on this Wi-Fi" and the known-host unicast
+ * fallback no longer silently vanish, and the /24 default keeps legacy behavior exact.
  *
  * Used for two high-leverage recovery paths on home WLANs:
  *  1. Direct unicast mDNS (QU :5353) and unicast SSDP (:1900) queries to known TVs when
@@ -97,10 +104,11 @@ class KnownLanDisplayStore(context: Context) {
     fun enrichWithStoredWarnings(
         live: List<LanReceiver>,
         phoneIp: String,
-        excludeGatewayIp: String = ""
+        excludeGatewayIp: String = "",
+        prefixLen: Int = 24
     ): List<LanReceiver> {
         if (live.isEmpty()) return live
-        val storedByIp = recentForPhoneIp(phoneIp, excludeGatewayIp).associateBy { it.hostIp.lowercase() }
+        val storedByIp = recentForPhoneIp(phoneIp, excludeGatewayIp, prefixLen).associateBy { it.hostIp.lowercase() }
         if (storedByIp.isEmpty()) return live
         return live.map { rx ->
             val saved = storedByIp[rx.hostIp.lowercase()]
@@ -116,11 +124,28 @@ class KnownLanDisplayStore(context: Context) {
         }
     }
 
-    fun recentForPhoneIp(phoneIp: String, excludeGatewayIp: String = ""): List<LanReceiver> {
+    /**
+     * Entries recently seen on the phone's subnet. [prefixLen] is the phone link's real
+     * prefix length (audit M-20): /24-or-LONGER lookups read only the phone's own /24
+     * bucket (exact legacy behavior); SHORTER prefixes (/16, /8) merge every stored
+     * bucket inside the phone's subnet via [storedSubnetsWithinPrefix].
+     */
+    fun recentForPhoneIp(phoneIp: String, excludeGatewayIp: String = "", prefixLen: Int = 24): List<LanReceiver> {
         val subnet = slash24Prefix(phoneIp) ?: return emptyList()
         val excl = excludeGatewayIp.trim()
         return synchronized(lock) {
-            loadLocked(subnet, System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            val buckets = subnetsToLoadLocked(phoneIp, subnet, prefixLen)
+            val merged = LinkedHashMap<String, StoredDisplay>() // lowercase hostIp -> newest entry
+            for (b in buckets) {
+                for (d in loadLocked(b, now)) {
+                    val k = d.hostIp.lowercase(Locale.ROOT)
+                    val prev = merged[k]
+                    if (prev == null || d.lastSeenMs > prev.lastSeenMs) merged[k] = d
+                }
+            }
+            merged.values
+                .sortedByDescending { it.lastSeenMs }
                 .filterNot { excl.isNotEmpty() && it.hostIp.equals(excl, ignoreCase = true) }
                 .map { d ->
                     LanReceiver(
@@ -138,8 +163,21 @@ class KnownLanDisplayStore(context: Context) {
         }
     }
 
-    fun recentHostsForPhoneIp(phoneIp: String, excludeGatewayIp: String = ""): List<String> =
-        recentForPhoneIp(phoneIp, excludeGatewayIp).map { it.hostIp }
+    fun recentHostsForPhoneIp(phoneIp: String, excludeGatewayIp: String = "", prefixLen: Int = 24): List<String> =
+        recentForPhoneIp(phoneIp, excludeGatewayIp, prefixLen).map { it.hostIp }
+
+    /**
+     * Which persisted buckets a lookup must read: just the phone's own /24 for /24-or-longer
+     * prefixes (backward-compatible), or the own bucket plus every stored bucket inside the
+     * phone's [prefixLen] subnet for SHORTER prefixes (/16, /8 — the phone's subnet then spans
+     * several stored /24 buckets). Must be called under [lock].
+     */
+    private fun subnetsToLoadLocked(phoneIp: String, ownSubnet: String, prefixLen: Int): List<String> {
+        if (LanPrefix.effectivePrefixLen(prefixLen) >= 24) return listOf(ownSubnet)
+        val storedKeys = runCatching { prefs.all.keys }.getOrNull().orEmpty()
+        val extras = storedSubnetsWithinPrefix(storedKeys, phoneIp, prefixLen)
+        return if (ownSubnet in extras) extras else listOf(ownSubnet) + extras
+    }
 
     private fun loadLocked(subnet: String, nowMs: Long): List<StoredDisplay> {
         val raw = prefs.getString(keyFor(subnet), null).orEmpty()
@@ -215,11 +253,36 @@ class KnownLanDisplayStore(context: Context) {
         private const val MAX_PER_SUBNET = 6
         private const val TTL_MS = 7L * 24L * 60L * 60L * 1000L
 
+        /**
+         * The /24 bucket key format of a display's IP. This IS the persisted store key
+         * format (`subnet_<A.B.C>`) and stays byte-stable for backward compatibility —
+         * old entries load and still match under the generalized [storedSubnetsWithinPrefix]
+         * comparison (audit M-20).
+         */
         fun slash24Prefix(ip: String): String? {
             val parts = ip.trim().split('.')
             if (parts.size != 4) return null
             if (parts.any { it.toIntOrNull() !in 0..255 }) return null
             return "${parts[0]}.${parts[1]}.${parts[2]}"
+        }
+
+        /**
+         * Pure (JVM-testable): which persisted `subnet_<A.B.C>` store keys lie inside
+         * [phoneIp]'s [prefixLen] subnet (a stored key covers `A.B.C.0/24`). Returns the
+         * buckets to MERGE beyond the phone's own /24 bucket; always empty for /24-or-longer
+         * prefixes (the own bucket alone preserves exact legacy behavior). Order follows
+         * [storedKeys] iteration order, deduplicated.
+         */
+        fun storedSubnetsWithinPrefix(storedKeys: Set<String>, phoneIp: String, prefixLen: Int): List<String> {
+            val effLen = LanPrefix.effectivePrefixLen(prefixLen)
+            if (effLen >= 24) return emptyList()
+            val out = LinkedHashSet<String>()
+            for (k in storedKeys) {
+                val prefix = k.takeIf { it.startsWith("subnet_") }?.removePrefix("subnet_") ?: continue
+                if (prefix.count { it == '.' } != 2) continue
+                if (LanPrefix.samePrefix("$prefix.0", phoneIp, effLen)) out += prefix
+            }
+            return out.toList()
         }
     }
 }

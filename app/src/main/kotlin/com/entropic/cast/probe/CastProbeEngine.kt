@@ -113,7 +113,7 @@ class CastProbeEngine(
                             val p = if (u.port > 0) u.port else if (u.protocol.equals("https", true)) 443 else 80
                             ssdpPorts += p
                         }
-                        val m = fetchXmlSummary(loc)
+                        val m = fetchXmlSummary(loc, wifiNet)
                         mergedServices.addAll(m.services)
                         if (dialAppUrl.isBlank() && m.dialApplicationUrl.isNotBlank()) dialAppUrl = m.dialApplicationUrl
                         upnpMeta = mergeUpnpMeta(upnpMeta, m, mergedServices.toList())
@@ -210,23 +210,43 @@ class CastProbeEngine(
                             }
                         } else {
                             log(ProbeLevel.INFO, "SCAN", "Open ports on $host: ${openPorts.joinToString(", ")}")
-                            for (p in openPorts) {
-                                if (probeGen.get() != myGen) return@submit
-                                if (p in TLS_OR_BINARY_PORTS) {
-                                    portResults[p] = PortProbeResult(p, "TLS", PortVerdict.OPEN_SERVICE, "TLS/binary daemon open", 0L)
-                                    log(ProbeLevel.OK, "$p", "TLS/binary daemon OPEN on $host:$p")
-                                    continue
+                            // Audit M-13: parallel bounded HTTP probing with ONE overall deadline —
+                            // the old serial loop stalled 30-70 s on hosts with many
+                            // TCP-open-but-silent daemons. TLS/binary ports short-circuit inside
+                            // the prober; per-socket timeouts stay inside probeHttpRaw.
+                            val probedByPort = PortSweep.probePortsParallel(
+                                ports = openPorts,
+                                deadlineMs = HTTP_PROBE_DEADLINE_MS,
+                                maxConcurrent = HTTP_PROBE_CONCURRENCY,
+                                prober = { p ->
+                                    if (p in TLS_OR_BINARY_PORTS) {
+                                        PortProbeResult(p, "TLS", PortVerdict.OPEN_SERVICE, "TLS/binary daemon open", 0L)
+                                    } else {
+                                        val path = if (p == 7000 || p == 7100 || p == discoveredAirPlayPort) "/info" else "/"
+                                        probeHttpRaw(host, p, path, wifiNet)
+                                    }
                                 }
-                                val path = if (p == 7000 || p == 7100 || p == discoveredAirPlayPort) "/info" else "/"
-                                portResults[p] = probeHttpRaw(host, p, path, wifiNet)
-                                if (probeGen.get() != myGen) return@submit
+                            )
+                            if (probeGen.get() != myGen) return@submit
+                            for ((p, res) in probedByPort) {
+                                portResults[p] = res
+                                if (res.label == "TLS") {
+                                    log(ProbeLevel.OK, "$p", "TLS/binary daemon OPEN on $host:$p")
+                                }
                             }
                             val probedHttp = portResults.values.filter { it.label == "HTTP" }
                             val resetCount = probedHttp.count { it.verdict == PortVerdict.CLOSED_OR_REFUSED }
                             val deadCount = probedHttp.count {
                                 it.verdict == PortVerdict.CLOSED_OR_REFUSED || it.verdict == PortVerdict.TIMEOUT
                             }
-                            proxyIntercepted = probedHttp.size >= 15 && deadCount == probedHttp.size && resetCount > 0
+                            // Audit M-14: pure dead-HTTP-pattern classifier replaces the old
+                            // >=15-probed-ports gate that selective VPN interceptors slipped under.
+                            proxyIntercepted = VpnHeuristics.classify(
+                                openPortCount = openPorts.size,
+                                httpProbedCount = probedHttp.size,
+                                httpDeadCount = deadCount,
+                                httpResetCount = resetCount
+                            ) == VpnVerdict.VPN_BLOCKED
                             if (proxyIntercepted) {
                                 log(
                                     ProbeLevel.WARN,
@@ -251,7 +271,7 @@ class CastProbeEngine(
                                     else -> 0
                                 }
                                 if (apPortToProbe > 0 && probeGen.get() == myGen) {
-                                    airPlayFacts = StackProbeEnrichers.probeAirPlayDynamic(host, apPortToProbe, mergedMdnsTxt, onLog)
+                                    airPlayFacts = StackProbeEnrichers.probeAirPlayDynamic(host, apPortToProbe, mergedMdnsTxt, onLog, wifiNet)
                                     if (probeGen.get() != myGen) return@submit
                                 }
                                 if (7100 in openPorts && portResults[7100]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
@@ -260,29 +280,29 @@ class CastProbeEngine(
                                     port7100DirectXmlOk = xml7100.summary.contains("200 OK", ignoreCase = true)
                                 }
                                 if (upnpMeta.connectionManagerControlUrl.isNotBlank() && probeGen.get() == myGen) {
-                                    dlnaProtoInfo = StackProbeEnrichers.probeUpnpGetProtocolInfoFull(upnpMeta.connectionManagerControlUrl, onLog)
+                                    dlnaProtoInfo = StackProbeEnrichers.probeUpnpGetProtocolInfoFull(upnpMeta.connectionManagerControlUrl, onLog, wifiNet)
                                 }
                                 if (8001 in openPorts && portResults[8001]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
-                                    tizenInfo = StackProbeEnrichers.probeSamsungTizen(host, onLog)
+                                    tizenInfo = StackProbeEnrichers.probeSamsungTizen(host, onLog, wifiNet)
                                 }
                                 if (8008 in openPorts && portResults[8008]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
-                                    castFriendlyName = StackProbeEnrichers.probeCastEurekaName(host, onLog)
+                                    castFriendlyName = StackProbeEnrichers.probeCastEurekaName(host, onLog, wifiNet)
                                 }
                                 if (8009 in openPorts && probeGen.get() == myGen) {
-                                    castAvailableApps = WireMicroKernels.probeCastAppAvailability(host, onLog = onLog)
+                                    castAvailableApps = WireMicroKernels.probeCastAppAvailability(host, onLog = onLog, wifiNetwork = wifiNet)
                                 }
                                 if (36669 in openPorts && probeGen.get() == myGen) {
-                                    vidaaMqttState = WireMicroKernels.probeVidaaMqttConnack(host, onLog = onLog)
+                                    vidaaMqttState = WireMicroKernels.probeVidaaMqttConnack(host, onLog = onLog, wifiNetwork = wifiNet)
                                 }
                                 if (8060 in openPorts && portResults[8060]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
-                                    rokuModel = StackProbeEnrichers.probeRokuEcp(host, onLog)
+                                    rokuModel = StackProbeEnrichers.probeRokuEcp(host, onLog, wifiNet)
                                     rokuMediaChannels = com.entropic.cast.stream.RokuEcpLauncher.queryMediaChannels(host)
                                     if (rokuMediaChannels.isNotEmpty()) {
                                         log(ProbeLevel.OK, "ROKU_ECP", "Installed Roku cast channels: ${rokuMediaChannels.joinToString(",")}")
                                     }
                                 }
                                 if (6467 in openPorts && probeGen.get() == myGen) {
-                                    androidTvCertCn = StackProbeEnrichers.probeAndroidTvCertCn(host, onLog)
+                                    androidTvCertCn = StackProbeEnrichers.probeAndroidTvCertCn(host, onLog, wifiNet)
                                 }
                             }
                         }
@@ -440,6 +460,7 @@ class CastProbeEngine(
                         val lastLoggedAt = dialInLastLogMs[remote] ?: 0L
                         if (now - lastLoggedAt >= 30_000L) {
                             dialInLastLogMs[remote] = now
+                            trimDialInLogLru()
                             log(ProbeLevel.OK, "7236", "INBOUND DIAL-IN from $remote!")
                         }
                         onVectorUpdate(vectorRef.updateAndGet { it.copy(wfdDialIn7236 = PortVerdict.OPEN_SERVICE) })
@@ -605,8 +626,21 @@ class CastProbeEngine(
         )
     }
 
-    private fun fetchXmlSummary(urlStr: String): UpnpMeta =
-        fetchUpnpMetaFromUrl(urlStr, onLog)
+    private fun fetchXmlSummary(urlStr: String, wifiNet: Network?): UpnpMeta =
+        fetchUpnpMetaFromUrl(urlStr, onLog, wifiNet)
+
+    /**
+     * Keeps [dialInLastLogMs] bounded (audit Low-24): a flooding LAN host rotating source
+     * IPs could otherwise grow the rate-limit map without limit. Oldest entries are
+     * evicted past [DIAL_IN_LOG_LRU_CAP]; removal is value-guarded so concurrent trims
+     * cannot evict a fresher timestamp racing in between read and remove.
+     */
+    private fun trimDialInLogLru() {
+        if (dialInLastLogMs.size <= DIAL_IN_LOG_LRU_CAP) return
+        val excess = dialInLastLogMs.size - DIAL_IN_LOG_LRU_CAP
+        val oldest = dialInLastLogMs.entries.sortedBy { it.value }.take(excess)
+        for (e in oldest) dialInLastLogMs.remove(e.key, e.value)
+    }
 
     private fun log(level: ProbeLevel, tag: String, message: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, message))
@@ -614,6 +648,12 @@ class CastProbeEngine(
 
     companion object {
         private const val SWEEP_TIMEOUT_MS = 650
+        /** Overall wall-clock budget for the parallel per-port HTTP probe phase (audit M-13). */
+        private const val HTTP_PROBE_DEADLINE_MS = 10_000L
+        /** Bounded concurrency for the parallel per-port HTTP probe phase (audit M-13). */
+        private const val HTTP_PROBE_CONCURRENCY = 6
+        /** LRU cap for the :7236 dial-in rate-limit map (audit Low-24). */
+        private const val DIAL_IN_LOG_LRU_CAP = 256
         private val SERVICE_TYPE_RX = Regex("<(?:[A-Za-z0-9_.-]+:)?serviceType[^>]*>([^<]+)</(?:[A-Za-z0-9_.-]+:)?serviceType>", RegexOption.IGNORE_CASE)
         private val SERVICE_BLOCK_RX = Regex("<(?:[A-Za-z0-9_.-]+:)?service\\b[^>]*>([\\s\\S]*?)</(?:[A-Za-z0-9_.-]+:)?service>", RegexOption.IGNORE_CASE)
         private val TLS_OR_BINARY_PORTS = setOf(
@@ -634,11 +674,14 @@ class CastProbeEngine(
         /**
          * Fast ~1.3s SSDP + UPnP XML refresh for receivers whose UPnP HTTP port changes across
          * sessions or app transitions (e.g. Android Cling / CyberLink ephemeral ports).
+         * The XML fetch is opened through [wifiNetwork] when supplied (audit H-3); a null
+         * network (the legacy 3-arg call) falls back to the process-bound default route.
          */
         fun refreshAvTransportControlUrl(
             wifiManager: WifiManager,
             targetHost: String,
-            onLog: (ProbeLogEntry) -> Unit
+            onLog: (ProbeLogEntry) -> Unit,
+            wifiNetwork: Network? = null
         ): String? {
             val host = targetHost.trim()
             if (host.isBlank()) return null
@@ -653,7 +696,7 @@ class CastProbeEngine(
                     runCatching { URL(dev.location).host }.getOrNull().equals(host, ignoreCase = true)
             }.map { it.location }.filter { it.startsWith("http") }.distinct()
             for (loc in locs) {
-                val meta = fetchUpnpMetaFromUrl(loc, onLog)
+                val meta = fetchUpnpMetaFromUrl(loc, onLog, wifiNetwork)
                 if (meta.avTransportControlUrl.isNotBlank()) {
                     return meta.avTransportControlUrl
                 }
@@ -661,11 +704,11 @@ class CastProbeEngine(
             return null
         }
 
-        private fun fetchUpnpMetaFromUrl(urlStr: String, onLog: (ProbeLogEntry) -> Unit): UpnpMeta {
+        private fun fetchUpnpMetaFromUrl(urlStr: String, onLog: (ProbeLogEntry) -> Unit, wifiNetwork: Network? = null): UpnpMeta {
             onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.STEP, "DLNA", "Fetching $urlStr ..."))
             var conn: HttpURLConnection? = null
             try {
-                val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                val c = (ProbeNet.openConnection(wifiNetwork, URL(urlStr)) as HttpURLConnection).apply {
                     connectTimeout = 2000
                     readTimeout = 2500
                     requestMethod = "GET"

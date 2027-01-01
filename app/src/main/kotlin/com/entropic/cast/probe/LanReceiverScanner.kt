@@ -101,26 +101,15 @@ class LanReceiverScanner(
                                 // pay it for entries that look like media renderers / known TV stacks
                                 // (small LANs under ~10 devices still fetch every name).
                                 if (ssdp.size < 10 || looksLikeMediaRenderer(dev)) {
-                                    val friendly = fetchFriendlyName(dev.location)
+                                    val friendly = fetchFriendlyName(dev.location, wifiNet)
                                     if (friendly.isNotBlank() && entry.name.isBlank()) entry.name = friendly
                                 }
                             }
                         }
+                        val ssdpLabel = ReceiverLabels.ssdpServiceLabel(dev.st, dev.server)
                         when {
-                            dev.st.contains("AVTransport", true) || dev.st.contains("MediaRenderer", true) ->
-                                entry.services += "DLNA"
-                            dev.st.contains("dial-multiscreen", true) ->
-                                entry.services += "DIAL"
-                            dev.st.contains("roku:ecp", true) ->
-                                entry.services += "Roku"
-                            dev.st.contains("webos-second-screen", true) ->
-                                entry.services += "webOS"
-                            dev.st.contains("samsung.com", true) ->
-                                entry.services += "Tizen"
-                            dev.server.contains("VIDAA", true) || dev.st.contains("hisense", true) ->
-                                entry.services += "VIDAA"
-                            entry.services.isEmpty() ->
-                                entry.services += "UPnP"
+                            ssdpLabel.isNotBlank() -> entry.services += ssdpLabel
+                            entry.services.isEmpty() -> entry.services += ReceiverLabels.UPNP
                         }
                         if (entry.detail.isBlank() && dev.server.isNotBlank()) entry.detail = dev.server.take(48)
                     }
@@ -137,7 +126,7 @@ class LanReceiverScanner(
                         val ip = rec.hostIp.trim()
                         if (ip.isEmpty()) continue
                         val entry = found.getOrPut(ip) { MutableReceiver(ip) }
-                        val label = serviceLabelForType(rec.serviceType)
+                        val label = ReceiverLabels.mdnsServiceLabel(rec.serviceType)
                         entry.services += label
                         if (rec.port > 0) {
                             entry.ports += rec.port
@@ -199,13 +188,13 @@ class LanReceiverScanner(
             return done
         }
         val serviceTypes = listOf(
-            "_googlecast._tcp." to "Cast",
-            "_airplay._tcp." to "AirPlay",
-            "_raop._tcp." to "RAOP",
-            "_display._tcp." to "MS-MICE",
-            "_androidtvremote2._tcp." to "AndroidTV",
-            "_viziocast._tcp." to "Vizio",
-            "_entropicsink._tcp." to "EntropicSink"
+            "_googlecast._tcp." to ReceiverLabels.CAST,
+            "_airplay._tcp." to ReceiverLabels.AIRPLAY,
+            "_raop._tcp." to ReceiverLabels.RAOP,
+            "_display._tcp." to ReceiverLabels.MS_MICE,
+            "_androidtvremote2._tcp." to ReceiverLabels.ANDROID_TV,
+            "_viziocast._tcp." to ReceiverLabels.VIZIO,
+            "_entropicsink._tcp." to ReceiverLabels.ENTROPIC_SINK
         )
         val listeners = ArrayList<NsdManager.DiscoveryListener>()
         val activeInfoCallbacks = CopyOnWriteArrayList<NsdManager.ServiceInfoCallback>()
@@ -213,8 +202,14 @@ class LanReceiverScanner(
         val resolveLock = Any()
         var resolveInFlight = false
 
-        fun recordResolved(info: NsdServiceInfo, label: String) {
-            if (scanGen.get() != myGen) return
+        /**
+         * Records a resolved NSD service; returns true ONLY when a valid IPv4 was actually
+         * captured (audit H-4): on API 34+ the first `onServiceUpdated` legitimately carries
+         * name/type only, and an address-less update must NOT burn the ServiceInfoCallback
+         * registration — resolution may complete in a later update.
+         */
+        fun recordResolved(info: NsdServiceInfo, label: String): Boolean {
+            if (scanGen.get() != myGen) return false
             @Suppress("DEPRECATION")
             val legacyIp = info.host?.hostAddress?.trim().orEmpty()
             val ipv4 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -224,12 +219,12 @@ class LanReceiverScanner(
             } else {
                 legacyIp
             }
-            if (ipv4.isEmpty()) return
+            if (ipv4.isEmpty()) return false
             val entry = found.getOrPut(ipv4) { MutableReceiver(ipv4) }
             entry.services += label
             if (info.port > 0) {
                 entry.ports += info.port
-                if ((label == "AirPlay" || label == "RAOP") && entry.airPlayPort == 0) {
+                if ((label == ReceiverLabels.AIRPLAY || label == ReceiverLabels.RAOP) && entry.airPlayPort == 0) {
                     entry.airPlayPort = info.port
                 }
             }
@@ -242,11 +237,12 @@ class LanReceiverScanner(
             val rawSvcName = info.serviceName.orEmpty().trim()
             val cleanSvcName = rawSvcName.substringAfter('@').ifBlank { rawSvcName }
             val svcName = entry.txt["fn"]?.takeIf { it.isNotBlank() } ?: cleanSvcName
-            if (svcName.isNotBlank() && (entry.name.isBlank() || label == "Cast" || label == "AndroidTV" || label == "AirPlay")) {
+            if (svcName.isNotBlank() && (entry.name.isBlank() || label == ReceiverLabels.CAST || label == ReceiverLabels.ANDROID_TV || label == ReceiverLabels.AIRPLAY)) {
                 entry.name = svcName
             }
             if (entry.detail.isBlank()) entry.detail = "${info.serviceType} :${info.port}"
             log(ProbeLevel.OK, "LAN_SCAN", "$label: ${entry.name.ifBlank { ipv4 }} ($ipv4:${info.port})")
+            return true
         }
 
         fun pumpResolveQueue() {
@@ -288,19 +284,37 @@ class LanReceiverScanner(
                 val cb = object : NsdManager.ServiceInfoCallback {
                     override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
                         log(ProbeLevel.WARN, "LAN_SCAN", "NSD info cb failed for ${serviceInfo.serviceName} (err=$errorCode)")
-                        cbRef[0]?.let { activeInfoCallbacks.remove(it) }
+                        // The system auto-unregisters a failed registration; only drop our tracking.
+                        if (NsdResolvePolicy.shouldUnregister(hasAddress = false, registrationFailed = true)) {
+                            cbRef[0]?.let { activeInfoCallbacks.remove(it) }
+                        }
                     }
 
                     override fun onServiceUpdated(info: NsdServiceInfo) {
-                        recordResolved(info, label)
-                        cbRef[0]?.let { self ->
-                            if (activeInfoCallbacks.remove(self)) {
-                                runCatching { nsd.unregisterServiceInfoCallback(self) }
+                        // Audit H-4: unregister ONLY once a valid IPv4 was actually captured —
+                        // an address-less first update (API 34+ name/type-only) must keep the
+                        // registration alive so a later update can complete resolution.
+                        val captured = recordResolved(info, label)
+                        if (NsdResolvePolicy.shouldUnregister(hasAddress = captured)) {
+                            cbRef[0]?.let { self ->
+                                if (activeInfoCallbacks.remove(self)) {
+                                    runCatching { nsd.unregisterServiceInfoCallback(self) }
+                                }
                             }
                         }
                     }
 
-                    override fun onServiceLost() {}
+                    override fun onServiceLost() {
+                        // The advertised service vanished: release the registration slot (a later
+                        // re-appearance re-fires onServiceFound and enqueues a fresh registration).
+                        if (NsdResolvePolicy.shouldUnregister(hasAddress = false, lost = true)) {
+                            cbRef[0]?.let { self ->
+                                if (activeInfoCallbacks.remove(self)) {
+                                    runCatching { nsd.unregisterServiceInfoCallback(self) }
+                                }
+                            }
+                        }
+                    }
 
                     override fun onServiceInfoCallbackUnregistered() {
                         cbRef[0]?.let { activeInfoCallbacks.remove(it) }
@@ -391,21 +405,10 @@ class LanReceiverScanner(
             "hisense" in signals
     }
 
-    private fun serviceLabelForType(type: String): String = when (type) {
-        "_googlecast._tcp" -> "Cast"
-        "_airplay._tcp" -> "AirPlay"
-        "_raop._tcp" -> "RAOP"
-        "_display._tcp" -> "MS-MICE"
-        "_androidtvremote2._tcp" -> "AndroidTV"
-        "_viziocast._tcp" -> "Vizio"
-        "_entropicsink._tcp" -> "EntropicSink"
-        else -> type
-    }
-
-    private fun fetchFriendlyName(urlStr: String): String {
+    private fun fetchFriendlyName(urlStr: String, wifiNet: Network? = null): String {
         var conn: HttpURLConnection? = null
         return try {
-            val c = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNet, URL(urlStr)) as HttpURLConnection).apply {
                 connectTimeout = 1500
                 readTimeout = 1500
                 requestMethod = "GET"

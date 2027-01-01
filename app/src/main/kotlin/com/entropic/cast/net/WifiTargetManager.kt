@@ -19,6 +19,8 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import com.entropic.cast.model.ActiveWifiLink
+import com.entropic.cast.probe.LanPrefix
+import com.entropic.cast.probe.WifiP2pMiracastScanner
 import java.net.Inet4Address
 
 /**
@@ -129,10 +131,15 @@ class WifiTargetManager(private val context: Context) {
             }
 
             override fun onLost(network: Network) {
-                synchronized(cbLock) {
-                    if (observedWifiNetwork == network) {
-                        observedWifiNetwork = null
-                    }
+                val wasObserved = synchronized(cbLock) {
+                    val was = observedWifiNetwork == network
+                    if (was) observedWifiNetwork = null
+                    was
+                }
+                if (wasObserved) {
+                    // Wi-Fi Direct / Miracast peers observed on the lost link must not leak
+                    // into later probe verdicts (audit Low-25).
+                    WifiP2pMiracastScanner.clearPeers()
                 }
                 bindToActiveWifiForLan()
                 val link = inspectActiveWifiLink()
@@ -146,7 +153,17 @@ class WifiTargetManager(private val context: Context) {
     private fun handleWifiUpdate(network: Network, onLinkChanged: (ActiveWifiLink) -> Unit) {
         val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
         if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-        synchronized(cbLock) { observedWifiNetwork = network }
+        val prev = synchronized(cbLock) {
+            val p = observedWifiNetwork
+            observedWifiNetwork = network
+            p
+        }
+        if (prev != null && prev != network) {
+            // The OS moved to a DIFFERENT Wi-Fi network: Wi-Fi Direct / Miracast peers observed
+            // on the old link must not outlive it (audit Low-25) — the 60 s staleness window
+            // would otherwise leak a stale WFD sink into the new link's probe verdicts.
+            WifiP2pMiracastScanner.clearPeers()
+        }
         runCatching { connectivityManager.bindProcessToNetwork(network) }
         val link = inspectActiveWifiLink()
         mainHandler.post { onLinkChanged(link) }
@@ -260,8 +277,11 @@ class WifiTargetManager(private val context: Context) {
             ?.gateway?.hostAddress.orEmpty()
 
         val dhcpIp = lp?.dhcpServerAddress?.hostAddress.orEmpty()
+        // Gateway inference generalized to ANY prefix length (audit M-20): network address + 1
+        // within the phone's real prefix (/24 keeps the legacy x.y.z.1 behavior exactly;
+        // invalid/unknown lengths fall back to /24 inside LanPrefix).
         val effectiveGw = gatewayIp.ifBlank { dhcpIp }.ifBlank {
-            if (prefixLen == 24) inferSubnetDotOne(phoneIp) else ""
+            LanPrefix.networkAddressPlusOne(phoneIp, prefixLen)
         }
 
         val connected = net != null && phoneIp.isNotBlank()
@@ -278,15 +298,55 @@ class WifiTargetManager(private val context: Context) {
         )
     }
 
-    fun isSameSlash24(ipA: String, ipB: String): Boolean {
-        val a = ipA.trim().split('.')
-        val b = ipB.trim().split('.')
-        if (a.size != 4 || b.size != 4) return false
-        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+    /**
+     * Generalized same-subnet check (audit M-20): an InetAddress-based mask compare at
+     * [prefixLen] (invalid/unknown lengths fall back to /24), so /16 and /8 LANs work.
+     */
+    fun isSameSubnet(ipA: String, ipB: String, prefixLen: Int): Boolean =
+        LanPrefix.samePrefix(ipA, ipB, prefixLen)
+
+    /** Legacy /24 comparison kept for existing call sites; identical behavior, now routed
+     *  through the generalized [isSameSubnet] mask compare. */
+    fun isSameSlash24(ipA: String, ipB: String): Boolean = isSameSubnet(ipA, ipB, 24)
+
+    /**
+     * Prefix length of the active Wi-Fi link's IPv4 address (24 when unknown/invalid) —
+     * pass to `KnownLanDisplayStore` prefix-aware lookups and [isSameSubnet] (audit M-20).
+     */
+    fun activeLinkPrefixLength(): Int {
+        val net = findActiveWifiNetwork() ?: return 24
+        val lp = runCatching { connectivityManager.getLinkProperties(net) }.getOrNull() ?: return 24
+        val len = lp.linkAddresses.firstOrNull {
+            val a = it.address
+            a is Inet4Address && !a.isLoopbackAddress
+        }?.prefixLength ?: 24
+        return LanPrefix.effectivePrefixLen(len)
     }
 
-    private fun inferSubnetDotOne(phoneIp: String): String {
-        val parts = phoneIp.split(".")
-        return if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}.1" else ""
+    /**
+     * True when the current Wi-Fi link is a DIRECT SoftAP-style dongle link (audit M-12):
+     * the connected network does not claim NET_CAPABILITY_INTERNET at all — unlike an
+     * infrastructure WLAN whose ISP validation merely failed (ISP outage), which still
+     * CLAIMS the capability and only loses NET_CAPABILITY_VALIDATED.
+     *
+     * Router-gateway exclusion (`RouterGuardPolicy`) is keyed on THIS flag, never on
+     * validation, so an ISP outage can no longer re-enable router-IP poisoning.
+     * Conservative by design: when the capability claim is ambiguous the gateway gets
+     * excluded (the dongle flow still targets its gateway through the direct-probe and
+     * host auto-fill paths — only the "Recent" row is skipped).
+     */
+    fun isCurrentLinkSoftAp(): Boolean {
+        val net = findActiveWifiNetwork() ?: return false
+        val caps = runCatching { connectivityManager.getNetworkCapabilities(net) }.getOrNull() ?: return false
+        return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
+
+    /**
+     * RFC 6598 CGNAT check (audit M-14) applied ONLY to the PHONE's own Wi-Fi address:
+     * a 100.64.0.0/10 source address means a local VPN/overlay renumbered the phone's
+     * link — the one place this range is meaningful. Never apply it to a TV's IP found
+     * in log text (a TV legitimately inside 100.64.0.0/10 must not false-positive).
+     */
+    fun isPhoneIpInCgnatRange(): Boolean =
+        LanPrefix.isCgnat(inspectActiveWifiLink().phoneIp)
 }

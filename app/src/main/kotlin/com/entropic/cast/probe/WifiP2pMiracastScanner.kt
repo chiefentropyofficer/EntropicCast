@@ -35,6 +35,18 @@ object WifiP2pMiracastScanner {
     fun recentWfdSinkNames(maxAgeMs: Long = 60_000L): List<String> =
         if (hasRecentWfdSink(maxAgeMs)) lastSinkNames else emptyList()
 
+    /**
+     * Clears remembered Wi-Fi Direct / Miracast sink peers (audit Low-25). Peer state is
+     * global and otherwise survives only on a 60 s staleness window — a peer observed on
+     * one Wi-Fi link must never leak into a different link's probe verdicts, so this is
+     * called on every Wi-Fi network change (see `WifiTargetManager` link transitions).
+     * Safe to call any time, including while a scan is in flight.
+     */
+    fun clearPeers() {
+        lastSinkNames = emptyList()
+        lastSinkFoundAtMs = 0L
+    }
+
     @SuppressLint("MissingPermission")
     fun scanOnce(
         context: Context,
