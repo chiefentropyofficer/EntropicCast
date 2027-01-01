@@ -1,6 +1,6 @@
 <div align="center">
 
-# ENTROPIC CAST
+<h1><img src="assets/banner.svg" alt="ENTROPIC — .: disordering the order back into disordered order :. — ENTROPIC CAST" width="880"></h1>
 
 **Rootless, pure-Kotlin wireless display casting for stock Android — probes a receiver's real wire features, compiles a bespoke pipeline on the fly, and puts a live, responsive picture on any TV or dongle.**
 
