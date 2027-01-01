@@ -39,8 +39,12 @@ object ReceiverLabels {
      * BLOCKED. `AirPlay` itself is deliberately absent: a FairPlay-only AirPlay
      * advertisement with no other service is exactly the case the early
      * `⚠ Encrypted / DRM` badge exists to flag (the deep probe corrects both verdicts).
+     * R3-M14: `RAOP` is absent too — it is an AUDIO-only stream (it cannot carry this
+     * app's video mirror) and itself commonly requires FairPlay, so an AirPlay speaker
+     * advertising `_raop._tcp` + FairPlay `_airplay._tcp` has NO open video lane and
+     * must stay BLOCKED, not "other open services are present".
      */
-    val OPEN_LANES: Set<String> = ALL - AIRPLAY
+    val OPEN_LANES: Set<String> = ALL - AIRPLAY - RAOP
 
     /** mDNS/NSD service-type string -> canonical label (unknown types pass through verbatim). */
     fun mdnsServiceLabel(type: String): String = when (type) {

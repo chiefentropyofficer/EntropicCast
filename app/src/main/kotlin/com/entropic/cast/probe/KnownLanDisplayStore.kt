@@ -147,6 +147,11 @@ class KnownLanDisplayStore(context: Context) {
             merged.values
                 .sortedByDescending { it.lastSeenMs }
                 .filterNot { excl.isNotEmpty() && it.hostIp.equals(excl, ignoreCase = true) }
+                // R3-Low9: on a wide prefix (/16-/8 merges every stored /24 bucket in the
+                // phone's subnet) the merged "Recent" list could grow to dozens of rows;
+                // keep the newest CAP so the chooser dialog stays usable (per-bucket caps
+                // and the 7-day TTL already bound the store itself).
+                .take(MERGED_RECENT_CAP)
                 .map { d ->
                     LanReceiver(
                         hostIp = d.hostIp,
@@ -252,6 +257,9 @@ class KnownLanDisplayStore(context: Context) {
         private const val PREFS_NAME = "entropic_known_lan_displays"
         private const val MAX_PER_SUBNET = 6
         private const val TTL_MS = 7L * 24L * 60L * 60L * 1000L
+
+        /** R3-Low9: cap on the merged "Recent" list when a wide prefix merges many buckets. */
+        const val MERGED_RECENT_CAP = 24
 
         /**
          * The /24 bucket key format of a display's IP. This IS the persisted store key

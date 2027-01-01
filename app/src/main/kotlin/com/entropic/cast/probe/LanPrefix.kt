@@ -53,8 +53,16 @@ object LanPrefix {
             val mask = if (bits == 0) 0 else (0xFF shl (8 - bits)) and 0xFF
             net[i] = ((b[i].toInt() and 0xFF) and mask).toByte()
         }
-        // +1 within the subnet (the /24 case reproduces the legacy inferSubnetDotOne exactly)
-        net[3] = ((net[3].toInt() and 0xFF) + 1).toByte()
+        // +1 within the subnet with full carry (R3-Low6: the old `net[3] + 1` wrapped
+        // x.y.z.255 -> x.y.z.0 on /32-ish prefixes instead of carrying into octet 3;
+        // the /24 case reproduces the legacy inferSubnetDotOne exactly either way).
+        var carry = 1
+        for (i in 3 downTo 0) {
+            if (carry == 0) break
+            val v = (net[i].toInt() and 0xFF) + carry
+            net[i] = (v and 0xFF).toByte()
+            carry = v shr 8
+        }
         return runCatching { InetAddress.getByAddress(net).hostAddress.orEmpty() }.getOrDefault("")
     }
 

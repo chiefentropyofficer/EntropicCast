@@ -17,6 +17,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.ConcurrentHashMap
@@ -245,7 +246,11 @@ class CastProbeEngine(
                                 openPortCount = openPorts.size,
                                 httpProbedCount = probedHttp.size,
                                 httpDeadCount = deadCount,
-                                httpResetCount = resetCount
+                                httpResetCount = resetCount,
+                                // R3-M13b: the phone's OWN link address — a 100.64.0.0/10
+                                // (CGNAT/overlay) renumbering is a sufficient VPN signal on
+                                // its own. Never a TV IP.
+                                phoneIp = currentPhoneIpForVpnCheck()
                             ) == VpnVerdict.VPN_BLOCKED
                             if (proxyIntercepted) {
                                 log(
@@ -296,7 +301,7 @@ class CastProbeEngine(
                                 }
                                 if (8060 in openPorts && portResults[8060]?.verdict != PortVerdict.CLOSED_OR_REFUSED && probeGen.get() == myGen) {
                                     rokuModel = StackProbeEnrichers.probeRokuEcp(host, onLog, wifiNet)
-                                    rokuMediaChannels = com.entropic.cast.stream.RokuEcpLauncher.queryMediaChannels(host)
+                                    rokuMediaChannels = com.entropic.cast.stream.RokuEcpLauncher.queryMediaChannels(host, wifiNetwork = wifiNet)
                                     if (rokuMediaChannels.isNotEmpty()) {
                                         log(ProbeLevel.OK, "ROKU_ECP", "Installed Roku cast channels: ${rokuMediaChannels.joinToString(",")}")
                                     }
@@ -520,6 +525,21 @@ class CastProbeEngine(
     }
 
     private enum class ConnectOutcome { OPEN, REFUSED, TIMEOUT }
+
+    /**
+     * R3-M13b: the PHONE's own Wi-Fi link address for the CGNAT check. The platform
+     * connectionInfo/ipAddress pair is deprecated-but-required for this read on API 30-36
+     * (same class of intentional use as the consent startActivityForResult); it yields 0
+     * without a Wi-Fi link, which formats to "0.0.0.0" and fails isCgnat harmlessly.
+     */
+    @Suppress("DEPRECATION")
+    private fun currentPhoneIpForVpnCheck(): String = runCatching {
+        val raw = wifiManager.connectionInfo.ipAddress
+        String.format(
+            Locale.US, "%d.%d.%d.%d",
+            raw and 0xFF, (raw shr 8) and 0xFF, (raw shr 16) and 0xFF, (raw shr 24) and 0xFF
+        )
+    }.getOrDefault("")
 
     private fun probeTcpConnect(host: String, port: Int, timeoutMs: Int, wifiNet: Network? = null): ConnectOutcome =
         try {

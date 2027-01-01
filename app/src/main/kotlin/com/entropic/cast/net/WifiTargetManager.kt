@@ -163,6 +163,11 @@ class WifiTargetManager(private val context: Context) {
             // on the old link must not outlive it (audit Low-25) — the 60 s staleness window
             // would otherwise leak a stale WFD sink into the new link's probe verdicts.
             WifiP2pMiracastScanner.clearPeers()
+        } else if (prev == null) {
+            // R3-Low7: observation is (re)starting with no remembered link — the Wi-Fi may
+            // have CHANGED while nobody was watching, so any WFD peers still cached from a
+            // previous observation window are suspect for the same staleness reason.
+            WifiP2pMiracastScanner.clearPeers()
         }
         runCatching { connectivityManager.bindProcessToNetwork(network) }
         val link = inspectActiveWifiLink()

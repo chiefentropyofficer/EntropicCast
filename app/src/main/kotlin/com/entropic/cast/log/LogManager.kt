@@ -257,10 +257,28 @@ object LogManager {
     internal fun appendInternalRotating(file: File, bytes: ByteArray, maxBytes: Long = MASTER_LOG_MAX_BYTES): Boolean {
         if (file.exists() && file.length() > maxBytes) {
             val prev = File(file.parentFile, file.name + ".1")
-            runCatching { if (prev.exists()) prev.delete() }
-            // If the rename fails (e.g. fs quirk), start fresh rather than keep growing.
-            runCatching { if (!file.renameTo(prev)) file.delete() }
-            runCatching { SessionTimeline.state("LOG_ROTATION", "internal master log rotated at ~${maxBytes shr 20} MiB") }
+            // R3-Low5: rename FIRST (POSIX rename atomically replaces the old .1) — the
+            // previous code deleted .1 before trying the rename, so a failed rename lost
+            // the old generation for nothing, and a failed compensating delete lost BOTH.
+            // If rename AND the retry after freeing .1 both fail, delete the oversized
+            // active file so the next append starts fresh (bounded) and SAY SO — the old
+            // code silently reverted to unbounded growth in that pathological case.
+            var rotated = runCatching { file.renameTo(prev) }.getOrDefault(false)
+            if (!rotated) {
+                runCatching { prev.delete() }
+                rotated = runCatching { file.renameTo(prev) }.getOrDefault(false)
+            }
+            if (rotated) {
+                runCatching { SessionTimeline.state("LOG_ROTATION", "internal master log rotated at ~${maxBytes shr 20} MiB") }
+            } else {
+                runCatching { file.delete() }
+                runCatching {
+                    SessionTimeline.err(
+                        "LOG_ROTATION",
+                        "internal master log rotation FAILED (rename unavailable) — active file reset to bound disk use; prior generation lost"
+                    )
+                }
+            }
         }
         FileOutputStream(file, true).use { out ->
             out.write(bytes)

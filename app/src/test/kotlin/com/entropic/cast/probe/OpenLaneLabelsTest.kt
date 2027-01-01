@@ -1,10 +1,11 @@
 package com.entropic.cast.probe
 
 /**
- * Plain-JVM G0 gate for audit M-18: the early-warning open-lane allowlist must cover
- * EVERY label the LAN scanner can emit (set equality against the shared ReceiverLabels
- * registry, minus AirPlay itself), and the registry must classify exactly like the
- * scanner's old inline emitters.
+ * Plain-JVM G0 gate for audit M-18 (revised in R3-M14): the early-warning open-lane
+ * allowlist covers every label the LAN scanner can emit minus the two that carry no
+ * open VIDEO lane — AirPlay itself (FairPlay-only is the BLOCKED case) and RAOP
+ * (audio-only, commonly FairPlay itself) — and the registry must classify exactly
+ * like the scanner's old inline emitters.
  */
 private var laneFailures = 0
 
@@ -14,16 +15,17 @@ private fun assertLane(name: String, cond: Boolean, detail: String = "") {
 }
 
 fun main() {
-    // The allowlist is exactly "everything the scanner can emit, minus AirPlay itself"
-    // (AirPlay-only FairPlay is the case the BLOCKED badge exists for).
+    // The allowlist is exactly "everything the scanner can emit, minus AirPlay and RAOP"
+    // (AirPlay-only FairPlay is the case the BLOCKED badge exists for; R3-M14: an AirPlay
+    // speaker advertising RAOP has no open VIDEO lane either).
     assertLane(
-        "Open-lane set == all scanner labels minus AirPlay (set equality)",
-        ReceiverLabels.OPEN_LANES == ReceiverLabels.ALL - "AirPlay",
+        "Open-lane set == all scanner labels minus AirPlay and RAOP (set equality)",
+        ReceiverLabels.OPEN_LANES == ReceiverLabels.ALL - "AirPlay" - "RAOP",
         "open=${ReceiverLabels.OPEN_LANES}"
     )
     assertLane(
         "M-18 additions all count as open lanes",
-        listOf("DIAL", "MS-MICE", "AndroidTV", "Vizio", "VIDAA", "RAOP").all { it in ReceiverLabels.OPEN_LANES }
+        listOf("DIAL", "MS-MICE", "AndroidTV", "Vizio", "VIDAA").all { it in ReceiverLabels.OPEN_LANES }
     )
     assertLane(
         "Original open lanes are all still present",
@@ -32,6 +34,10 @@ fun main() {
     assertLane(
         "AirPlay itself is NOT an open lane (FairPlay-only advertisement stays flaggable)",
         "AirPlay" !in ReceiverLabels.OPEN_LANES
+    )
+    assertLane(
+        "R3-M14: RAOP is NOT an open lane (audio-only; an AirPlay speaker stays BLOCKED)",
+        "RAOP" !in ReceiverLabels.OPEN_LANES
     )
 
     // mDNS/NSD type -> label mapping matches the scanner's emitters exactly.
@@ -84,13 +90,22 @@ fun main() {
         "$fairPlayDial"
     )
     val fairPlayMice = WireMicroKernels.classifyEarlyMdnsWarning(
-        services = setOf("AirPlay", "MS-MICE", "RAOP"),
+        services = setOf("AirPlay", "MS-MICE"),
         txt = mapOf("et" to "4,5")
     )
     assertLane(
-        "FairPlay-only AirPlay + MS-MICE/RAOP is CAUTION",
+        "FairPlay-only AirPlay + MS-MICE is CAUTION",
         fairPlayMice.severity == WarningSeverity.CAUTION && !fairPlayMice.detail.isBlank(),
         "$fairPlayMice"
+    )
+    val fairPlaySpeaker = WireMicroKernels.classifyEarlyMdnsWarning(
+        services = setOf("AirPlay", "RAOP"),
+        txt = mapOf("et" to "1,3")
+    )
+    assertLane(
+        "R3-M14: FairPlay AirPlay + RAOP (audio speaker) stays BLOCKED — no open video lane",
+        fairPlaySpeaker.severity == WarningSeverity.BLOCKED,
+        "$fairPlaySpeaker"
     )
     val fairPlayVizioVidaa = WireMicroKernels.classifyEarlyMdnsWarning(
         services = setOf("AirPlay", "Vizio", "VIDAA", "AndroidTV"),

@@ -42,9 +42,17 @@ object RokuEcpLauncher {
         return "15985"
     }
 
-    /** Queries `GET http://<host>:8060/query/apps` and returns installed channel IDs matching known cast receivers. */
-    fun queryMediaChannels(host: String, port: Int = ECP_PORT): List<String> = runCatching {
-        val conn = (URL("http://$host:$port/query/apps").openConnection() as HttpURLConnection).apply {
+    /**
+     * Queries `GET http://<host>:8060/query/apps` and returns installed channel IDs matching
+     * known cast receivers. R3-M11: [wifiNetwork] binds the fetch to the Wi-Fi network when
+     * provided (H-3 discipline) — the W2 probe calls this right next to the already-bound
+     * device-info fetch, so an unbound channel query would time out through a VPN tunnel
+     * exactly when the bound fetches succeed, yielding a false "Roku locked" badge.
+     */
+    fun queryMediaChannels(host: String, port: Int = ECP_PORT, wifiNetwork: android.net.Network? = null): List<String> = runCatching {
+        val conn = (com.entropic.cast.probe.ProbeNet.openConnection(
+            wifiNetwork, URL("http://$host:$port/query/apps")
+        ) as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 2_000
             readTimeout = 2_000
