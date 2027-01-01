@@ -168,9 +168,13 @@ object ProbeFlowDialogs {
 
         if (receivers.isNotEmpty() || extraRecents.isNotEmpty()) {
             val scroll = ScrollView(context).apply {
+                // R3-M19: a WRAP_CONTENT ScrollView inside a WRAP_CONTENT dialog window is
+                // measured without a height constraint, so it never scrolls — with 25+
+                // rows the manual-IP row and the footer buttons were pushed off-screen.
+                // Bound the list to ~52% of the screen height instead.
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
+                    (context.resources.displayMetrics.heightPixels * 0.52f).toInt()
                 ).apply { bottomMargin = context.dp(10) }
             }
             val listCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -605,7 +609,7 @@ object ProbeFlowDialogs {
 
         card.addView(TextView(context).apply {
             val src = if (launch.ir.video.captureSource == CaptureSource.LIVE_SCREEN) "Live screen" else "Test pattern"
-            text = "#${launch.deckIndex + 1} ${launch.adapter.displayTitle()} · $src · ir=${launch.ir.irHash}"
+            text = "${if (launch.deckIndex >= 0) "#${launch.deckIndex + 1}" else "#W"} ${launch.adapter.displayTitle()} · $src · ir=${launch.ir.irHash}"
             setTextColor(DatumTokens.INK_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.MONOSPACE

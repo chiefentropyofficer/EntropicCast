@@ -237,7 +237,13 @@ class MainActivity : Activity() {
                         warningBadge = ui.warningBadge,
                         warningDetail = ui.warningDetail,
                         overwriteWarning = true,
-                        excludeGatewayIp = if (link.hasInternet) link.gatewayIp else ""
+                        // R3-H2: the LAST remaining hasInternet-keyed guard — and the most
+                        // authoritative one (this write is overwriteWarning=true, so a
+                        // poisoned router row overwrites any prior warning). Key the
+                        // exclusion on link kind like every other site.
+                        excludeGatewayIp = RouterGuardPolicy.excludeGatewayIp(
+                            wifiManager.isCurrentLinkSoftAp(), link.gatewayIp
+                        )
                     )
                 }
                 postUi {
@@ -284,12 +290,30 @@ class MainActivity : Activity() {
 
         castHandler.onActiveModeChanged = {
             postUi {
+                if (!castHandler.isBusy()) {
+                    // R3-M6: every UI cast lane (deck, sealed, workbench, manual) goes idle
+                    // through here — release the single-cast claim centrally instead of
+                    // relying on each stop path remembering to.
+                    ActiveCastArbiter.PROCESS.release("ui")
+                }
                 refreshCastControls()
                 refreshPrimaryButton()
             }
         }
         castHandler.onCastStopped = { mode, reason ->
             autoAppendToMasterLog("ABORT", "mode=${mode.label} reason=$reason")
+            // R3-M18: a cast dying on its own (TV off, Wi-Fi drop, receiver teardown) must
+            // reset the stage — previously only a manual Stop did, so the "Casting" card
+            // and status asserted a live cast indefinitely. FEEDBACK deliberately stays:
+            // it is the black-screen report path for exactly this situation.
+            postUi {
+                if (homeStage == HomeStage.SEALED_ACTIVE) {
+                    homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
+                    statusLabel.text = "Cast ended: ${mode.label} stopped ($reason)"
+                    refreshHomeStage()
+                    refreshPrimaryButton()
+                }
+            }
         }
 
         // Observe live OS Wi-Fi transitions (both WLAN and no-internet SoftAP dongles)
@@ -344,6 +368,9 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacksAndMessages(null)
         castHandler.stopAll("app closing")
         captureHub.release()
+        // R3-M17: the process-wide arbiter singleton otherwise keeps owner "ui" plus this
+        // Activity-capturing onPreempted hook alive for process lifetime.
+        ActiveCastArbiter.PROCESS.release("ui")
         sinkServer.shutdown()
         lanScanner.shutdown()
         probeEngine.shutdown()
@@ -992,6 +1019,15 @@ class MainActivity : Activity() {
                 SessionTimeline.err("CAPTURE", "MediaProjectionManager unavailable")
                 return
             }
+            // R3-H3: a double-tap before the system consent covers the screen stacks a
+            // SECOND consent activity; both grants then return, and the second result
+            // unconditionally re-ran captureHub.startSession — whose first statement is
+            // release() — killing the cast the first grant just started. One consent at
+            // a time: while a capture prompt is up, further launch requests are ignored.
+            if (pendingCaptureAction != null) {
+                Toast.makeText(this, "Screen capture prompt already open", Toast.LENGTH_SHORT).show()
+                return
+            }
             pendingCaptureAction = action
             pendingCaptureGen = probeGen
             try {
@@ -1018,8 +1054,19 @@ class MainActivity : Activity() {
             is PendingCaptureAction.Sealed -> {
                 // M-8: sealed fast path + solve fallback run on the coordinator's background
                 // executor (never the main thread); result posted back to the UI thread.
+                // R3-M9: the async solve result is stale the moment a re-probe replaced the
+                // target — the sync path self-protected; the async callback must too, or it
+                // launches the PREVIOUS receiver's sealed adapter (cast to the wrong TV).
+                // probeGen is the generation a probe refresh bumps (the same token the
+                // consent path checks), so capture it at request and compare at consume.
+                val genAtRequest = probeGen
                 conduit.prepareSealedLaunchAsync { launch ->
                     postUi {
+                        if (genAtRequest != probeGen) {
+                            SessionTimeline.state("SEALED_LAUNCH", "dropped: target changed while the sealed solve ran")
+                            Toast.makeText(this, "Target changed — sealed launch cancelled", Toast.LENGTH_SHORT).show()
+                            return@postUi
+                        }
                         if (launch == null) {
                             Toast.makeText(this, "Sealed adapter unavailable", Toast.LENGTH_SHORT).show()
                         } else {
@@ -1039,6 +1086,7 @@ class MainActivity : Activity() {
             is PendingCaptureAction.ManualAirPlay -> {
                 activeLaunch = null
                 activeBrowserQrUrl = null
+                claimUiCastArbiter()
                 val ok = castLauncher.startCast(
                     mode = CastStreamHandler.Mode.AIRPLAY,
                     host = action.host,
@@ -1046,6 +1094,26 @@ class MainActivity : Activity() {
                     captureHub = captureHub
                 )
                 Toast.makeText(this, if (ok) "Starting manual AirPlay..." else "AirPlay start refused", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /**
+     * R3-M6: single-cast arbitration for EVERY UI launch path — deck, sealed, workbench,
+     * and the manual lanes (this helper replaced the executePreparedLaunch-only claim the
+     * audit found bypassed by manual AirPlay/HLS/TS/AUDIT starts). The hook is a pure
+     * stop path (never re-claims); it runs on the claimant's thread and only the visual
+     * refresh is posted.
+     */
+    private fun claimUiCastArbiter() {
+        ActiveCastArbiter.PROCESS.claim("ui") {
+            castHandler.stopAll("preempted by bridge cast")
+            captureHub.release()
+            postUi {
+                activeLaunch = null
+                homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
+                refreshHomeStage()
+                refreshPrimaryButton()
             }
         }
     }
@@ -1061,21 +1129,16 @@ class MainActivity : Activity() {
         homeStage = HomeStage.FEEDBACK
         refreshHomeStage()
         refreshWorkbench()
-        SessionTimeline.setButton("CAST_CAND_${launch.deckIndex + 1}")
+        // R3-Low19: a workbench-stepped candidate can sit outside the active deck (index -1)
+        // — label it honestly instead of rendering "#0".
+        SessionTimeline.setButton(
+            if (launch.deckIndex >= 0) "CAST_CAND_${launch.deckIndex + 1}" else "CAST_WORKBENCH"
+        )
 
         // Single-cast arbitration (audit M-24): claiming here cleanly preempts a
         // headless bridge cast (its onPreempted hook stops it) before this UI cast
         // starts. Pure stop path only — never re-claims.
-        ActiveCastArbiter.PROCESS.claim("ui") {
-            castHandler.stopAll("preempted by bridge cast")
-            captureHub.release()
-            postUi {
-                activeLaunch = null
-                homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
-                refreshHomeStage()
-                refreshPrimaryButton()
-            }
-        }
+        claimUiCastArbiter()
 
         val launchedFp = launch.ir.fingerprint
         val ok = castLauncher.startPipeline(
@@ -1111,6 +1174,13 @@ class MainActivity : Activity() {
             },
             onStartOutcome = { startedOk, detail ->
                 postUi {
+                    // R3-Low15: a Stop that landed during the 1-3 s driver open cleared
+                    // activeLaunch and set "Stopped" — a late success must not overwrite
+                    // it with "Casting: ..." while every button already shows idle.
+                    if (startedOk && activeLaunch == null) {
+                        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "CAST", "Start outcome after stop ignored: ${launch.adapter.displayTitle()}"))
+                        return@postUi
+                    }
                     if (!startedOk) {
                         statusLabel.text = "Start issue: $detail"
                     } else {
@@ -1144,9 +1214,27 @@ class MainActivity : Activity() {
         }
 
         Thread({
-            val outcome = conduit.onAttemptFeedback(feedback, launch)
+            // R3-M16: the reset lives in postUi only — one throwable inside the huge
+            // coordinator path killed this daemon thread BEFORE the reset ran, wedging
+            // feedbackProcessing=true for the whole session (every later feedback tap
+            // silently returned: the self-heal loop died with no toast, no log).
+            var outcomeOrError: Result<FeedbackOutcome>? = null
+            try {
+                outcomeOrError = Result.success(conduit.onAttemptFeedback(feedback, launch))
+            } catch (t: Throwable) {
+                outcomeOrError = Result.failure(t)
+            }
+            val outcome = outcomeOrError
             postUi {
                 feedbackProcessing = false
+                if (outcome.isFailure) {
+                    val t = outcome.exceptionOrNull()
+                    SessionTimeline.err("HOME_FEEDBACK", "feedback audit failed", t)
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.FAIL, "FEEDBACK", "Audit failed: ${t?.message ?: "unknown"}"))
+                    Toast.makeText(this@MainActivity, "Feedback audit failed — try again", Toast.LENGTH_SHORT).show()
+                    return@postUi
+                }
+                val outcome = outcome.getOrNull() ?: return@postUi
                 when (outcome) {
                     is FeedbackOutcome.Sealed -> {
                         lastConduitUi = outcome.snapshot
@@ -1247,6 +1335,14 @@ class MainActivity : Activity() {
         val perm = ScreenCapturePermission(resultCode, data)
         statusLabel.text = "Starting screen capture..."
         // Start ScreenCaptureService + MediaProjection off the UI thread so latch wait never deadlocks!
+        // R3-H3: action == null means the request was superseded (probe refresh or a
+        // duplicate grant) — the hub session is already running from the first grant,
+        // and startSession's leading release() would tear down the LIVE cast's
+        // VirtualDisplay. Only (re)start capture when a concrete action will use it.
+        if (action == null) {
+            SessionTimeline.state("CAPTURE_RESULT_DROPPED", "superseded grant ignored (hub left running for the live cast)")
+            return
+        }
         Thread({
             val started = captureHub.startSession(perm)
             postUi {
@@ -1255,13 +1351,14 @@ class MainActivity : Activity() {
                     statusLabel.text = "Capture failed"
                     return@postUi
                 }
-                if (action != null) {
-                    if (probeGen != pendingCaptureGen) {
-                        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAPTURE", "Probe refreshed during consent — action cancelled"))
-                        Toast.makeText(this, "Probe refreshed during consent — action cancelled", Toast.LENGTH_SHORT).show()
-                    } else {
-                        dispatchLaunchAction(action)
-                    }
+                // R3-H3: action is non-null here (the superseded-grant path returned early
+                // before the session started), so only the probe-refresh staleness check
+                // remains between the live capture session and the dispatched cast.
+                if (probeGen != pendingCaptureGen) {
+                    appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAPTURE", "Probe refreshed during consent — action cancelled"))
+                    Toast.makeText(this, "Probe refreshed during consent — action cancelled", Toast.LENGTH_SHORT).show()
+                } else {
+                    dispatchLaunchAction(action)
                 }
             }
         }, "capture-hub-init").apply { isDaemon = true; start() }
@@ -1400,39 +1497,53 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "Probe a target first", Toast.LENGTH_SHORT).show()
                 return
             }
-            val snap = conduit.sealCurrentManual()
-            if (snap != null) {
-                lastConduitUi = snap
-                refreshWorkbench()
-                refreshHomeStage()
-                Toast.makeText(this@MainActivity, "Sealed adapter for ${snap.label}", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this@MainActivity, "Failed saving sealed adapter", Toast.LENGTH_SHORT).show()
-            }
+            // R3-M15: seal persists (atomic write + .prev rotation + chamber/glovebox
+            // merge) under the coordinator lock — never on the main thread.
+            Thread({
+                val snap = conduit.sealCurrentManual()
+                postUi {
+                    if (snap != null) {
+                        lastConduitUi = snap
+                        refreshWorkbench()
+                        refreshHomeStage()
+                        Toast.makeText(this@MainActivity, "Sealed adapter for ${snap.label}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "Failed saving sealed adapter", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }, "workbench-seal").apply { isDaemon = true; start() }
         }
 
         override fun onWorkbenchRollback() {
-            val snap = conduit.rollbackPrevious()
-            if (snap != null) {
-                lastConduitUi = snap
-                refreshWorkbench()
-                refreshHomeStage()
-                Toast.makeText(this@MainActivity, "Restored .prev adapter", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this@MainActivity, "No .prev rollback saved", Toast.LENGTH_SHORT).show()
-            }
+            Thread({
+                val snap = conduit.rollbackPrevious()
+                postUi {
+                    if (snap != null) {
+                        lastConduitUi = snap
+                        refreshWorkbench()
+                        refreshHomeStage()
+                        Toast.makeText(this@MainActivity, "Restored .prev adapter", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "No .prev rollback saved", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }, "workbench-rollback").apply { isDaemon = true; start() }
         }
 
         override fun onWorkbenchResetChamber() {
-            val snap = conduit.resetChamber()
-            if (snap != null) {
-                lastConduitUi = snap
-                refreshWorkbench()
-                refreshHomeStage()
-                Toast.makeText(this@MainActivity, "Cleared quarantines & self-heals", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this@MainActivity, "Probe a target first", Toast.LENGTH_SHORT).show()
-            }
+            Thread({
+                val snap = conduit.resetChamber()
+                postUi {
+                    if (snap != null) {
+                        lastConduitUi = snap
+                        refreshWorkbench()
+                        refreshHomeStage()
+                        Toast.makeText(this@MainActivity, "Cleared quarantines & self-heals", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "Probe a target first", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }, "workbench-reset").apply { isDaemon = true; start() }
         }
 
         override fun onSaveCustomCastAppId(appId: String) {
@@ -1440,14 +1551,27 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "Probe a Cast receiver first", Toast.LENGTH_SHORT).show()
                 return
             }
-            lastConduitUi = conduit.saveCustomCastAppId(appId)
-            refreshWorkbench()
-            refreshHomeStage()
-            Toast.makeText(
-                this@MainActivity,
-                if (appId.isBlank()) "Reset Cast App ID to DashCast (84912283)" else "Cast App ID set: $appId",
-                Toast.LENGTH_SHORT
-            ).show()
+            // R3-Low17: the App ID travels inside the Cast v2 receiver-launch message —
+            // a typo'd value silently breaks every later Cast launch, so validate the
+            // 8-hex-character form (or the blank reset) before persisting it.
+            val trimmed = appId.trim()
+            if (trimmed.isNotEmpty() && !trimmed.matches(Regex("^[0-9A-Fa-f]{8}$"))) {
+                Toast.makeText(this@MainActivity, "App ID must be 8 hex characters (e.g. 84912283)", Toast.LENGTH_SHORT).show()
+                return
+            }
+            Thread({
+                val snap = conduit.saveCustomCastAppId(trimmed)
+                postUi {
+                    lastConduitUi = snap
+                    refreshWorkbench()
+                    refreshHomeStage()
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (trimmed.isBlank()) "Reset Cast App ID to DashCast (84912283)" else "Cast App ID set: $trimmed",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }, "workbench-appid").apply { isDaemon = true; start() }
         }
 
         override fun onTvMarkerLog(entry: ProbeLogEntry) {
@@ -1506,9 +1630,19 @@ class MainActivity : Activity() {
             return
         }
         activeLaunch = null
-        val dlnaUrl = if (mode == CastStreamHandler.Mode.HLS || mode == CastStreamHandler.Mode.MPEGTS) {
+        // R3-M12: AUDIT polls the same AVTransport control endpoints as the HLS/TS lanes —
+        // without the probe-resolved URL it falls back to the Andowl-default :60099 and
+        // misreports every non-Andowl receiver (the M-17 fix ended one gate short of here).
+        val dlnaUrl = if (
+            mode == CastStreamHandler.Mode.HLS || mode == CastStreamHandler.Mode.MPEGTS ||
+            mode == CastStreamHandler.Mode.AUDIT
+        ) {
             probedVec?.avTransportControlUrl?.takeIf { it.isNotBlank() }
         } else null
+        // R3-M6: manual lanes claim the single-cast arbiter too — a manual UI cast and a
+        // bridge cast must cleanly preempt each other instead of colliding on the capture
+        // foreground service and the fixed local ports.
+        claimUiCastArbiter()
         val accepted = castLauncher.startCast(mode, host, settingsPane.getLinkInfoText().toString(), dlnaControlUrl = dlnaUrl)
         Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start refused", Toast.LENGTH_SHORT).show()
     }
