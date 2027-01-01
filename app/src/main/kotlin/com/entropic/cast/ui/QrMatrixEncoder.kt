@@ -324,7 +324,7 @@ object QrMatrixEncoder {
         val darkCount = m.count { it }
         val total = size * size
         // R3-Low1: ISO specifies k = floor(|dark*20 - total*10| / total), penalty k*10.
-        // (dark*20 - total*10) is |darkRatio% - 50%| scaled by total/10, so integer
+        // (dark*20 - total*10) is |darkRatio% - 50%| scaled by total/5, so integer
         // division here is exactly the spec's floor. The previous ceil-1 form diverged
         // at exact 5 %-quantum boundaries (e.g. diff == 2*total -> floor 2, ceil-1 1).
         val darkRatioDiff = kotlin.math.abs(darkCount * 20L - total * 10L)

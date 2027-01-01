@@ -179,7 +179,10 @@ class MainActivity : Activity() {
         castLauncher = CastLauncher(
             castHandler, rtspClient, airPlayStreamer, testStreamServer, audit,
             onMasterLog = { tag, msg -> autoAppendToMasterLog(tag, msg) },
-            onProbeLog = { entry -> postUi { appendLog(entry) } }
+            onProbeLog = { entry -> postUi { appendLog(entry) } },
+            // R4-10: bound-Wi-Fi provider for the Roku launch lane (mirrors the
+            // wifiNetworkProvider already plumbed into the scanner/probe lanes).
+            wifiNetworkProvider = { wifiManager.findActiveWifiNetwork() }
         )
         conduit = CastConduitCoordinator(this) { entry -> postUi { appendLog(entry) } }
         lanScanner = LanReceiverScanner(
@@ -1175,11 +1178,16 @@ class MainActivity : Activity() {
             },
             onStartOutcome = { startedOk, detail ->
                 postUi {
-                    // R3-Low15: a Stop that landed during the 1-3 s driver open cleared
-                    // activeLaunch and set "Stopped" — a late success must not overwrite
-                    // it with "Casting: ..." while every button already shows idle.
-                    if (startedOk && activeLaunch == null) {
-                        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "CAST", "Start outcome after stop ignored: ${launch.adapter.displayTitle()}"))
+                    // R3-Low15 / R4-6: identity-gate the outcome against the CURRENT
+                    // launch. A Stop that landed during the 1-3 s driver open cleared
+                    // activeLaunch (null !== launch -> drop, the R3-Low15 case), and a
+                    // candidate switch A->B replaced it (B !== A -> drop) — under the old
+                    // `activeLaunch == null` success-only check, the abandoned candidate
+                    // A's late SUCCESS overwrote B's live status with "Casting: A", and
+                    // A's late FAILURE was not gated at all, leaving "Start issue: ..."
+                    // stuck while B streamed happily.
+                    if (activeLaunch !== launch) {
+                        appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "CAST", "Start outcome for superseded/stopped launch ignored: ${launch.adapter.displayTitle()}"))
                         return@postUi
                     }
                     if (!startedOk) {
