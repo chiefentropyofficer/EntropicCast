@@ -112,8 +112,9 @@ class RtspH264LiveServer(
      * Starts the RTSP listener and hardware H.264 encoder, returning the live `rtsp://`
      * URL together with the generation token this start acquired (R3-M1), or null on
      * bind failure. The token is acquired under [lifecycleLock] and RETURNED — callers
-     * must consume it from the return value, never re-read [currentGen] afterwards
-     * (a rival start landing in that gap would hand back its token instead).
+     * must consume it from the return value and never re-read any live-generation
+     * surface afterwards (a rival start landing in that gap would hand back its token
+     * instead; the public read-back was removed in R4-15 for exactly this reason).
      */
     fun start(
         serverIp: String,

@@ -435,16 +435,23 @@ class TestStreamServer(
                     headers.append(x).append(" | ")
                     if (x.startsWith("Range:", ignoreCase = true)) {
                         val rangeValue = x.substringAfter(':').trim()
+                        // R5-8: reset ALL range state on entry to EVERY Range header, so
+                        // successive headers cannot leave mixed state. The old per-branch
+                        // clears (R3-Low2 multi, R4-14 unparseable) missed the two parseable
+                        // branches: `Range: bytes=5-99` then `Range: bytes=-500` kept the
+                        // stale byte start (416 on a live stream), and `Range: bytes=-500`
+                        // then `Range: bytes=100000-` kept the stale suffix — which is
+                        // checked FIRST at serving and hijacked the resume into a bogus 206
+                        // synthetic EOF tail.
+                        rangeStart = -1L
+                        rangeEnd = -1L
+                        suffixRangeLen = -1L
                         if (rangeValue.contains(',')) {
                             // Low-9: multi-range requests are not supported — ignore the
                             // Range entirely and answer 200 full (RFC 7233-lenient).
-                            // R3-Low2: "ignore" must also CLEAR any state an earlier
-                            // single-Range header already set, so `Range: bytes=5-99`
-                            // followed by a multi-Range header cannot be served as a
-                            // stale resume from byte 5.
-                            rangeStart = -1L
-                            rangeEnd = -1L
-                            suffixRangeLen = -1L
+                            // R3-Low2: "ignore" now also means the entry reset above, so
+                            // `Range: bytes=5-99` followed by a multi-Range header cannot
+                            // be served as a stale resume from byte 5.
                         } else {
                             val m = RANGE_START_RX.find(rangeValue)
                             val suffix = RANGE_SUFFIX_RX.find(rangeValue)
@@ -458,13 +465,8 @@ class TestStreamServer(
                                 suffixRangeLen = suffix.groupValues[1].toLongOrNull() ?: -1L
                             } else {
                                 // R4-14: an unparseable single-Range header (no comma, matches
-                                // neither regex) must clear any state an EARLIER Range header
-                                // set — the sibling hole of R3-Low2: `Range: bytes=5-99`
-                                // followed by `Range: bytes=xyz` used to serve as a stale
-                                // resume from byte 5.
-                                rangeStart = -1L
-                                rangeEnd = -1L
-                                suffixRangeLen = -1L
+                                // neither regex) leaves the entry reset in place — the
+                                // sibling hole of R3-Low2 stays closed.
                             }
                         }
                     } else if (x.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
