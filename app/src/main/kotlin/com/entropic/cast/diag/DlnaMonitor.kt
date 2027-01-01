@@ -17,6 +17,12 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Full-fidelity DLNA/UPnP receiver monitor (EntropicCast Spec v5 Section 10.2):
+ *  - GENA SUBSCRIBE/RENEW/UNSUBSCRIBE against the receiver's AVTransport event URL,
+ *    with fresh-subscribe on 412 (expired SID) at 80% of the granted timeout.
+ *  - Inbound NOTIFY bodies are captured as RAW event log lines (`UPNP_NOTIFY` in the
+ *    SessionTimeline) — the LastChange AVT event XML is intentionally NOT decoded into
+ *    transport/state variables; authoritative playback state comes from the explicit
+ *    GetTransportInfo / GetPositionInfo / GetMediaInfo polling instead.
  */
 class DlnaMonitor(
     private val onLog: (ProbeLogEntry) -> Unit

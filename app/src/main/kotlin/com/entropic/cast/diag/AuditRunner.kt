@@ -39,18 +39,30 @@ class AuditRunner(
     @Volatile private var busy = false
     @Volatile private var stopRequested = false
 
+    /**
+     * Probe-resolved AVTransport control URL for the DLNA steps. When blank the audit
+     * falls back to the legacy Andowl default `http://<host>:60099/AVTransport/control`
+     * and says so once — receivers with non-default ports/paths (Samsung :9197, Cling
+     * ephemeral ports, custom control paths) then poll their real control URL instead
+     * of a dead one.
+     */
+    @Volatile private var avtControlUrl: String? = null
+    @Volatile private var warnedDefaultControlUrl = false
+
     @Synchronized
     fun record(line: String) {
         if (!busy || trace.length >= MAX_TRACE_CHARS) return
         trace.appendLine(line)
     }
 
-    fun run(host: String, linkInfo: String) {
+    fun run(host: String, linkInfo: String, avTransportControlUrl: String? = null) {
         if (host.isBlank()) return
         synchronized(this) {
             if (busy) return
             trace.setLength(0)
             stopRequested = false
+            avtControlUrl = avTransportControlUrl?.takeIf { it.isNotBlank() }
+            warnedDefaultControlUrl = false
             busy = true
         }
         thread(name = "audit-runner", isDaemon = true) {
@@ -158,7 +170,15 @@ class AuditRunner(
             val body = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" " +
                 "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>" +
                 "<u:$action xmlns:u=\"$ns\"><InstanceID>0</InstanceID></u:$action></s:Body></s:Envelope>"
-            val conn = (URL("http://$host:60099/AVTransport/control").openConnection() as HttpURLConnection).apply {
+            val controlUrl = avtControlUrl?.takeIf { it.isNotBlank() }
+                ?: "http://$host:60099/AVTransport/control".also {
+                    if (!warnedDefaultControlUrl) {
+                        warnedDefaultControlUrl = true
+                        log("DLNA", "no probe-resolved AVTransport control URL — falling back to $it " +
+                            "(receivers with non-default ports/paths will show connect failures)", ProbeLevel.WARN)
+                    }
+                }
+            val conn = (URL(controlUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2000; readTimeout = 2000; doOutput = true; requestMethod = "POST"
                 setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
                 setRequestProperty("SOAPAction", "\"$ns#$action\"")

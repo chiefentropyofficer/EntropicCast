@@ -244,10 +244,26 @@ object LogManager {
     private fun appendViaMediaStore(context: Context, fileName: String, text: String): Boolean =
         appendViaMediaStore(context, fileName, text.toByteArray(Charsets.UTF_8))
 
-    private fun appendToInternalFile(context: Context, fileName: String, text: String): Boolean {
-        val file = File(context.filesDir, fileName)
+    private fun appendToInternalFile(context: Context, fileName: String, text: String): Boolean =
+        appendInternalRotating(File(context.filesDir, fileName), text.toByteArray(Charsets.UTF_8))
+
+    /**
+     * Appends [bytes] to [file], first rotating the existing file to `<file>.1` once it
+     * exceeds [maxBytes] — the internal-storage fallback obeys the same ~2 MiB cap as the
+     * MediaStore lane instead of growing without bound (the fallback is most used exactly
+     * when something is failing and log volume peaks). Rotation keeps exactly one prior
+     * generation, so worst-case disk use is bounded at ~2x the cap.
+     */
+    internal fun appendInternalRotating(file: File, bytes: ByteArray, maxBytes: Long = MASTER_LOG_MAX_BYTES): Boolean {
+        if (file.exists() && file.length() > maxBytes) {
+            val prev = File(file.parentFile, file.name + ".1")
+            runCatching { if (prev.exists()) prev.delete() }
+            // If the rename fails (e.g. fs quirk), start fresh rather than keep growing.
+            runCatching { if (!file.renameTo(prev)) file.delete() }
+            runCatching { SessionTimeline.state("LOG_ROTATION", "internal master log rotated at ~${maxBytes shr 20} MiB") }
+        }
         FileOutputStream(file, true).use { out ->
-            out.write(text.toByteArray(Charsets.UTF_8))
+            out.write(bytes)
             out.flush()
         }
         return true
