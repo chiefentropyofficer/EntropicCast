@@ -124,6 +124,36 @@ fun main() {
             VpnHeuristics.BROAD_FOOTPRINT_PROBED_PORTS == 10
     )
 
+    // R5-13: the deciding-basis query. Corroboration (probed below the breadth bar +
+    // CGNAT link) is the classifier's least-certain path — callers must be able to say
+    // so in their logs/badges instead of asserting interception with full confidence.
+    assertVpn(
+        "R5-13: a below-breadth all-dead sample with a CGNAT link IS corroboration-decided",
+        VpnHeuristics.decidedByCgnatCorroboration(6, "100.64.0.1") &&
+            VpnHeuristics.decidedByCgnatCorroboration(9, "100.100.1.7")
+    )
+    assertVpn(
+        "R5-13: breadth-decided verdicts (>=10 probed) are NOT corroboration-decided even on a CGNAT link",
+        !VpnHeuristics.decidedByCgnatCorroboration(10, "100.100.1.7") &&
+            !VpnHeuristics.decidedByCgnatCorroboration(35, "100.127.255.255")
+    )
+    assertVpn(
+        "R5-13: no CGNAT link -> never corroboration-decided",
+        !VpnHeuristics.decidedByCgnatCorroboration(7, "192.168.1.20") &&
+            !VpnHeuristics.decidedByCgnatCorroboration(7, "")
+    )
+    assertVpn(
+        "R5-13: below the minimum sample -> never corroboration-decided (no verdict is possible at all)",
+        !VpnHeuristics.decidedByCgnatCorroboration(5, "100.64.0.1")
+    )
+    assertVpn(
+        "R5-13: consistency with classify — every corroboration-decided case that shows the all-dead+reset pattern yields VPN_BLOCKED, and the basis flag matches the (6..9)-probed CGNAT corroboration assertions above",
+        VpnHeuristics.classify(8, 6, 6, 6, phoneIp = "100.100.1.7") == VpnVerdict.VPN_BLOCKED &&
+            VpnHeuristics.decidedByCgnatCorroboration(6, "100.100.1.7") &&
+            VpnHeuristics.classify(8, 9, 9, 4, phoneIp = "100.64.0.1") == VpnVerdict.VPN_BLOCKED &&
+            VpnHeuristics.decidedByCgnatCorroboration(9, "100.64.0.1")
+    )
+
     println(if (vpnFailures == 0) "VPN_HEURISTICS G0: ALL PASS" else "VPN_HEURISTICS G0: $vpnFailures FAILURE(S)")
     if (vpnFailures > 0) kotlin.system.exitProcess(1)
 }

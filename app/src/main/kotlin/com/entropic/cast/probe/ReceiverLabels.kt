@@ -7,9 +7,11 @@ package com.entropic.cast.probe
  * Keeping the emitters and the open-lane classifier on ONE shared registry guarantees
  * the allowlist can never drift from the labels the scanner actually emits: the old
  * hardcoded list in `classifyEarlyMdnsWarning` omitted DIAL, MS-MICE, AndroidTV,
- * Vizio, VIDAA and RAOP, so e.g. a FairPlay-only AirPlay device that also advertised
+ * Vizio and VIDAA, so e.g. a FairPlay-only AirPlay device that also advertised
  * Miracast + DIAL still got a premature `⚠ Encrypted / DRM` BLOCKED badge despite two
- * open lanes.
+ * open lanes. R3-M14/R5-12: `RAOP` is deliberately NOT an open lane (see [OPEN_LANES])
+ * — it is audio-only and commonly FairPlay-gated itself, so an AirPlay speaker
+ * advertising `_raop._tcp` alongside FairPlay `_airplay._tcp` has no open VIDEO lane.
  */
 object ReceiverLabels {
     const val CAST = "Cast"

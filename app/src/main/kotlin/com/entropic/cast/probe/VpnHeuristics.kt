@@ -85,4 +85,18 @@ object VpnHeuristics {
         // sample (6) instead of the breadth bar (10).
         return if (broadProbed || linkCgnat) VpnVerdict.VPN_BLOCKED else VpnVerdict.OK
     }
+
+    /**
+     * R5-13: true when a VPN_BLOCKED verdict for these inputs was decided by CGNAT link
+     * CORROBORATION rather than probed breadth — i.e. the all-dead+reset pattern held,
+     * the probed sample sits below the breadth bar, and the phone's link address is
+     * inside 100.64.0.0/10. Callers log/qualify the verdict with this basis:
+     * corroboration is the classifier's least-certain path, because consumer CPE
+     * (Starlink bypass, 5G-home IP-passthrough) assigns this range with no VPN at all.
+     */
+    fun decidedByCgnatCorroboration(httpProbedCount: Int, phoneIp: String): Boolean =
+        httpProbedCount >= MIN_INTERCEPT_SAMPLE &&
+            httpProbedCount < BROAD_FOOTPRINT_PROBED_PORTS &&
+            phoneIp.isNotBlank() &&
+            LanPrefix.isCgnat(phoneIp)
 }

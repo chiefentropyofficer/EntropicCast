@@ -162,6 +162,11 @@ class CastProbeEngine(
                     var airPlayFacts = AirPlayProbeFacts()
                     var port7100DirectXmlOk = false
                     var proxyIntercepted = false
+                    // R5-13: whether a VPN_BLOCKED verdict was decided by CGNAT link
+                    // corroboration (below-breadth all-dead sample) rather than probed
+                    // breadth — captured once at the classify site so both the WARN log
+                    // and the stack archetype can state the deciding basis honestly.
+                    var vpnVerdictCgnatCorroborated = false
                     var hostUnreachable = false
                     var dlnaProtoInfo = UpnpProtocolInfoResult()
                     var tizenInfo = TizenInfo()
@@ -242,24 +247,43 @@ class CastProbeEngine(
                             }
                             // Audit M-14: pure dead-HTTP-pattern classifier replaces the old
                             // >=15-probed-ports gate that selective VPN interceptors slipped under.
+                            // R3-M13b, revised in R4-1: the phone's OWN link address —
+                            // a 100.64.0.0/10 (CGNAT/overlay) renumbering CORROBORATES
+                            // an all-dead+reset probe pattern at the minimum sample; it
+                            // is never a sufficient VPN signal on its own (consumer CPE
+                            // assigns CGNAT space with no VPN anywhere). Never a TV IP.
+                            val phoneLinkIp = currentPhoneIpForVpnCheck()
                             proxyIntercepted = VpnHeuristics.classify(
                                 openPortCount = openPorts.size,
                                 httpProbedCount = probedHttp.size,
                                 httpDeadCount = deadCount,
                                 httpResetCount = resetCount,
-                                // R3-M13b, revised in R4-1: the phone's OWN link address —
-                                // a 100.64.0.0/10 (CGNAT/overlay) renumbering CORROBORATES
-                                // an all-dead+reset probe pattern at the minimum sample; it
-                                // is never a sufficient VPN signal on its own (consumer CPE
-                                // assigns CGNAT space with no VPN anywhere). Never a TV IP.
-                                phoneIp = currentPhoneIpForVpnCheck()
+                                phoneIp = phoneLinkIp
                             ) == VpnVerdict.VPN_BLOCKED
+                            // R5-13: capture the deciding basis once (both the log below
+                            // and the stack archetype read this).
+                            vpnVerdictCgnatCorroborated = proxyIntercepted &&
+                                VpnHeuristics.decidedByCgnatCorroboration(probedHttp.size, phoneLinkIp)
                             if (proxyIntercepted) {
-                                log(
-                                    ProbeLevel.WARN,
-                                    "SCAN",
-                                    "All ${probedHttp.size} HTTP-probed open ports failed on GET (reset=$resetCount, timeout=${deadCount - resetCount}) — local VPN/firewall proxy is intercepting LAN probes"
-                                )
+                                // R5-13: state the DECIDING BASIS. When the CGNAT link
+                                // corroborated an all-dead pattern below the probed-breadth
+                                // bar, that is the classifier's least-certain path (consumer
+                                // CPE assigns 100.64.0.0/10 with no VPN) — the log must not
+                                // assert interception with full confidence there.
+                                val cgnatCorroborated = vpnVerdictCgnatCorroborated
+                                if (cgnatCorroborated) {
+                                    log(
+                                        ProbeLevel.WARN,
+                                        "SCAN",
+                                        "All ${probedHttp.size} HTTP-probed open ports failed on GET (reset=$resetCount, timeout=${deadCount - resetCount}) — classified as VPN/proxy interception from the all-dead+reset pattern CORROBORATED by a CGNAT-range link address; some ISP routers assign 100.64.0.0/10 with no VPN at all — if this display is known healthy, re-check its network before trusting the verdict"
+                                    )
+                                } else {
+                                    log(
+                                        ProbeLevel.WARN,
+                                        "SCAN",
+                                        "All ${probedHttp.size} HTTP-probed open ports failed on GET (reset=$resetCount, timeout=${deadCount - resetCount}) — local VPN/firewall proxy is intercepting LAN probes"
+                                    )
+                                }
                             } else {
                                 val bannerAirPlayPort = portResults.entries.firstOrNull { (port, res) ->
                                     port != 7100 &&
@@ -385,7 +409,14 @@ class CastProbeEngine(
                         hostUnreachable = hostUnreachable
                     )
                     val archetype = if (proxyIntercepted) {
-                        "Blocked by local VPN / firewall proxy"
+                        // R5-13: carry the corroboration basis into the archetype the
+                        // chooser/report renders — the blanket assertion overstated
+                        // certainty exactly where the classifier is least sure.
+                        if (vpnVerdictCgnatCorroborated) {
+                            "Blocked by local VPN / firewall proxy (all probes dead, CGNAT link corroborating)"
+                        } else {
+                            "Blocked by local VPN / firewall proxy"
+                        }
                     } else {
                         StackProbeEnrichers.classifyArchetype(preSnap)
                     }
