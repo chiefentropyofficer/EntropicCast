@@ -311,31 +311,33 @@ class AuditRunner(
 
     private fun sendVideo(out: OutputStream) {
         val w = 1280; val h = 720
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val supportsBaseline31 = runCatching {
-            val caps = codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            caps.profileLevels.any {
-                it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline &&
-                    it.level >= MediaCodecInfo.CodecProfileLevel.AVCLevel31
-            }
-        }.getOrDefault(false)
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            if (supportsBaseline31) {
-                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31)
-            }
-            setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            setInteger(MediaFormat.KEY_LATENCY, 1)
-        }
+        var codec: MediaCodec? = null
         var surface: Surface? = null
         try {
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val inputSurface = codec.createInputSurface()
+            val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec = enc
+            val supportsBaseline31 = runCatching {
+                val caps = enc.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                caps.profileLevels.any {
+                    it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline &&
+                        it.level >= MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                }
+            }.getOrDefault(false)
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                if (supportsBaseline31) {
+                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                    setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31)
+                }
+                setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
+                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_LATENCY, 1)
+            }
+            enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val inputSurface = enc.createInputSurface()
             surface = inputSurface
-            codec.start()
+            enc.start()
             val info = MediaCodec.BufferInfo()
             val paint = Paint().apply { color = Color.WHITE; textSize = 90f }
             var sent = 0; var bytes = 0L; var maxIdr = 0; var maxWrite = 0L
@@ -353,9 +355,9 @@ class AuditRunner(
                 c.drawText("AUDIT 7100  frame $frame  ms ${start % 100000}", 80f, 380f, paint)
                 inputSurface.unlockCanvasAndPost(c)
                 while (!stopRequested) {
-                    val i = codec.dequeueOutputBuffer(info, 10_000)
+                    val i = enc.dequeueOutputBuffer(info, 10_000)
                     if (i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        val f = codec.outputFormat
+                        val f = enc.outputFormat
                         val sps = AirPlayPacketFramer.extractNalFromCsd(f, "csd-0")
                         val pps = AirPlayPacketFramer.extractNalFromCsd(f, "csd-1")
                         if (sps != null && pps != null) {
@@ -373,7 +375,7 @@ class AuditRunner(
                     }
                     if (i < 0) break
                     if (info.size > 0) {
-                        val buf = codec.getOutputBuffer(i)
+                        val buf = enc.getOutputBuffer(i)
                         if (buf != null) {
                             buf.position(info.offset); buf.limit(info.offset + info.size)
                             val rawAu = ByteArray(info.size).also { buf.get(it) }
@@ -406,7 +408,7 @@ class AuditRunner(
                             }
                         }
                     }
-                    codec.releaseOutputBuffer(i, false)
+                    enc.releaseOutputBuffer(i, false)
                 }
                 if (start >= nextBeat) {
                     out.write(AirPlayPacketFramer.buildPacket(ByteArray(0), AirPlayPacketFramer.PAYLOAD_TYPE_HEARTBEAT, start * 1000))
@@ -421,8 +423,8 @@ class AuditRunner(
                 log("MIRROR", "all writes completed. This does NOT prove decoding: check the TV for red/blue.")
             }
         } finally {
-            runCatching { codec.stop() }
-            runCatching { codec.release() }
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
             runCatching { surface?.release() }
         }
     }

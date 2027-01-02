@@ -158,8 +158,8 @@ object DirectFrameProtocol {
         height: Int,
         strideStep: Int = 4
     ): DirtyRect? {
-        val total = width * height
-        if (width <= 0 || height <= 0 || prev.size < total || curr.size < total) {
+        val total = width.toLong() * height.toLong()
+        if (width <= 0 || height <= 0 || prev.size.toLong() < total || curr.size.toLong() < total) {
             return DirtyRect(0, 0, width.coerceAtLeast(0), height.coerceAtLeast(0), isFullFrame = true)
         }
         val step = strideStep.coerceIn(1, 8)

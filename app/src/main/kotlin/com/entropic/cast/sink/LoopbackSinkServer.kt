@@ -153,13 +153,13 @@ class LoopbackSinkServer(
                                 val inIndex = dec.dequeueInputBuffer(5000)
                                 if (inIndex >= 0) {
                                     val inBuf = dec.getInputBuffer(inIndex)
-                                    if (inBuf != null && payloadLen > 0 && payloadLen <= inBuf.remaining()) {
+                                    if (inBuf != null && payloadLen > 0 && payloadLen <= inBuf.capacity()) {
                                         inBuf.clear()
                                         inBuf.put(buf, payloadOff, payloadLen)
                                         dec.queueInputBuffer(inIndex, 0, payloadLen, SystemClock.elapsedRealtime() * 1000, 0)
                                     } else {
-                                        if (inBuf != null && payloadLen > inBuf.remaining()) {
-                                            log(ProbeLevel.WARN, "SINK", "Dropped oversized UDP payload (${payloadLen}B > ${inBuf.remaining()}B)")
+                                        if (inBuf != null && payloadLen > inBuf.capacity()) {
+                                            log(ProbeLevel.WARN, "SINK", "Dropped oversized UDP payload (${payloadLen}B > ${inBuf.capacity()}B)")
                                         }
                                         dec.queueInputBuffer(inIndex, 0, 0, 0, 0)
                                     }

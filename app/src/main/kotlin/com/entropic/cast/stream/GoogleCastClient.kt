@@ -127,6 +127,7 @@ class GoogleCastClient(
             // Small settle delay so receiver JS registers its custom message bus before we push the URL
             runCatching { Thread.sleep(450L) }
             if (!isStillValid() || !isConnected()) {
+                disconnect(stopApp = true)
                 return LaunchOutcome(false, "Cast disconnected before URL push", appId = appId)
             }
             val ns = CastV2Protocol.pickWebReceiverNamespace(app.namespaces)
@@ -170,6 +171,10 @@ class GoogleCastClient(
         return try {
             sendJson(CastV2Protocol.NS_CONNECTION, app.transportId, CastV2Protocol.connectJson(), connId)
             runCatching { Thread.sleep(250L) }
+            if (!isStillValid() || !isConnected()) {
+                disconnect(stopApp = true)
+                return LaunchOutcome(false, "Cast disconnected before media LOAD", appId = appId)
+            }
             val mLatch = CountDownLatch(1)
             mediaOutcomeRef.set(null)
             mediaLatch.set(mLatch)
@@ -188,6 +193,7 @@ class GoogleCastClient(
             val res = mediaOutcomeRef.get()
             if (res != null && !res.first) {
                 log(ProbeLevel.FAIL, "CAST_V2", "Default Media Receiver rejected LOAD: ${res.second}")
+                disconnect(stopApp = true)
                 return LaunchOutcome(false, res.second, appId = appId, sessionId = app.sessionId, transportId = app.transportId)
             }
             val msg = res?.second
@@ -233,6 +239,7 @@ class GoogleCastClient(
             sendJson(CastV2Protocol.NS_CONNECTION, app.transportId, CastV2Protocol.connectJson(), connId)
             runCatching { Thread.sleep(250L) }
             if (!isStillValid() || !isConnected()) {
+                disconnect(stopApp = true)
                 return StreamingAnswerOutcome(false, "Cast Streaming disconnected before OFFER")
             }
             val aLatch = CountDownLatch(1)

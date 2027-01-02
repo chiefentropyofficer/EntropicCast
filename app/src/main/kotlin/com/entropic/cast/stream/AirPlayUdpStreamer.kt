@@ -210,6 +210,7 @@ class AirPlayUdpStreamer(
             synchronized(startLock) {
                 if (activeRun === run) activeRun = null
             }
+            run.onCloseTransport?.invoke()
             run.onStopped?.invoke("projection_revoked")
             return
         }

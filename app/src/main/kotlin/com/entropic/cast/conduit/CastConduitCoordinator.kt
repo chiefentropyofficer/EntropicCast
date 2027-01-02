@@ -1570,11 +1570,13 @@ class CastConduitCoordinator(
         // at entry, saved to disk OUTSIDE the lock, then committed memory guarded only by
         // targetGen — a pre-heal snapshot committed post-heal erased the heal's quarantines
         // from memory AND disk). Memory commits FIRST, then the merge-aware persist.
+        var droppedForReset = false
         synchronized(lock) {
             val activeFp = lastVector?.fingerprint
             val targetFp = targetFingerprint?.takeIf { it.isNotBlank() } ?: activeFp ?: return
             fp = targetFp
             val resetDuringTransient = chamberResetCount != resetCountAtTransientStart && targetFp == activeFp
+            droppedForReset = resetDuringTransient
             if (resetDuringTransient) {
                 // R8-M4: a Reset for THIS fingerprint landed while the transient was in
                 // flight — its cooldown counters would resurrect onto the freshly cleared
@@ -1595,7 +1597,7 @@ class CastConduitCoordinator(
         }
         SessionTimeline.state(
             "CONDUIT_TRANSIENT",
-            "fp=$fp reason=$reason detail=$detail" + if (resetCountAtTransientStart != chamberResetCount) " (cooldown dropped — chamber reset won, R8-M4)" else ""
+            "fp=$fp reason=$reason detail=$detail" + if (droppedForReset) " (cooldown dropped — chamber reset won, R8-M4)" else ""
         )
     }
 

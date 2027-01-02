@@ -175,10 +175,13 @@ class DlnaControl(
                 val path = ir.pack.streamPath
                 val mime = ir.pack.mimeType
                 val mux = ir.pack.muxProfile
+                val isTsMime = mime.equals("video/mpeg", ignoreCase = true) ||
+                    mime.equals("video/mp2t", ignoreCase = true) ||
+                    mime.equals("video/vnd.dlna.mpeg-tts", ignoreCase = true)
                 val protocolInfo = when {
                     isRtsp -> "rtsp-rtp-udp:*:video/H264:*"
                     mux != null -> mux.didlProtocolInfo()
-                    ir.pack.didlMode == DidlMode.LIVE_NO_PN ->
+                    ir.pack.didlMode == DidlMode.LIVE_NO_PN || !isTsMime ->
                         "http-get:*:$mime:DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
                     else ->
                         "http-get:*:$mime:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000"
@@ -493,6 +496,7 @@ class DlnaControl(
                     hls.ensureStarted(segmentDurationSec = 2, startSegments = 4, windowSize = 6)
                     hls.waitForLiveStartWindow()
                     if (!isMine()) {
+                        stopServerIfGen(ownedGen)
                         onDone(false, "Cast stopped during HLS warm-up")
                         return@execute
                     }
@@ -513,11 +517,12 @@ class DlnaControl(
                     tsProfile != null -> tsProfile.mimeType
                     else -> "image/jpeg"
                 }
-                val itemClass = if (mode == "photo") "object.item.imageItem.photo" else "object.item.videoItem"
+                val isPhotoFallback = mode != "hls" && tsProfile == null
+                val itemClass = if (isPhotoFallback) "object.item.imageItem.photo" else "object.item.videoItem"
                 val dlnaProfile = when {
                     tsProfile != null -> tsProfile.didlProtocolInfo()
-                    mode == "photo" -> "http-get:*:$mime:DLNA.ORG_PN=JPEG_LARGE;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
-                    else -> "http-get:*:$mime:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000"
+                    isPhotoFallback -> "http-get:*:$mime:DLNA.ORG_PN=JPEG_LARGE;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+                    else -> "http-get:*:$mime:DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
                 }
                 val resExtraAttrs = tsProfile?.didlResSizeAndDurationAttrs().orEmpty()
                 val port = getLocalPort()

@@ -487,7 +487,9 @@ class TestStreamServer(
                         wsVersion = x.substringAfter(':').trim()
                     } else if (x.startsWith("Upgrade:", ignoreCase = true) && x.contains("websocket", ignoreCase = true)) {
                         isWsUpgrade = true
-                    } else if (x.startsWith("Connection:", ignoreCase = true) && x.contains("upgrade", ignoreCase = true)) {
+                    } else if (x.startsWith("Connection:", ignoreCase = true) &&
+                        x.substringAfter(':').split(',').any { it.trim().equals("upgrade", ignoreCase = true) }
+                    ) {
                         // R6: RFC 6455 §4.2.1 requires BOTH `Upgrade: websocket` AND a
                         // `Connection` header carrying the `Upgrade` token — the old gate
                         // checked only the Upgrade header.

@@ -762,20 +762,20 @@ class AirPlayDynamicClient(
                 headers[line.substring(0, idx).trim().lowercase(Locale.ROOT)] = line.substring(idx + 1).trim()
             }
         }
-        val declaredLen = headers["content-length"]?.toIntOrNull() ?: 0
-        if (declaredLen > MAX_BODY_BYTES) {
+        val declaredLen = headers["content-length"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        if (declaredLen > MAX_BODY_BYTES.toLong()) {
             // L-13: cap raised to 1 MiB (matches AirPlayRtspClient) and truncation is loud.
             log(ProbeLevel.WARN, "AIRPLAY_DYN", "Response Content-Length $declaredLen exceeds ${MAX_BODY_BYTES}B cap; truncating body")
         }
-        val contentLen = declaredLen.coerceIn(0, MAX_BODY_BYTES)
+        val contentLen = declaredLen.coerceAtMost(MAX_BODY_BYTES.toLong()).toInt()
         val body = if (contentLen > 0) wire.readExact(contentLen) ?: return null else ByteArray(0)
         // R6 (L-4): drain the REMAINDER beyond the cap — the old truncation left the
         // overflow on the socket, so the next exchange's status line was parsed from
         // body leftovers and the whole control channel desynchronized.
-        var drainLeft = declaredLen - contentLen
-        while (drainLeft > 0) {
-            val chunk = wire.readExact(minOf(drainLeft, 8192)) ?: return null
-            drainLeft -= chunk.size
+        var drainLeft = declaredLen - contentLen.toLong()
+        while (drainLeft > 0L) {
+            val chunk = wire.readExact(minOf(drainLeft, 8192L).toInt()) ?: return null
+            drainLeft -= chunk.size.toLong()
         }
         // M-5: SETUP establishes the RTSP session id echoed on RECORD/feedback/SET_PARAMETER/TEARDOWN.
         // Only adopt a NON-BLANK id: a re-SETUP reply that omits the Session header (or an

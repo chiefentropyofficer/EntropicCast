@@ -368,7 +368,12 @@ object CastAdapterStore {
         }
         // M-6 retire AFTER the primary write succeeded (R3-Low13 ordering).
         retireBlueprintForPrimaryLocked(storeRoot, prevPrimaryText)
-        if (prevPrimaryText != null) atomicWriteText(prev, prevPrimaryText)
+        if (prevPrimaryText != null && !atomicWriteText(prev, prevPrimaryText)) {
+            SessionTimeline.err(
+                "CONDUIT_ROLLBACK",
+                "fp=$fingerprint rolled back primary, but failed to rotate old primary to .prev"
+            )
+        }
         updateIndexLocked(storeRoot, updated)
         RollbackAttempt(updated, "")
         }

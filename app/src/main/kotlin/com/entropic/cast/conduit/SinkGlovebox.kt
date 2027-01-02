@@ -99,7 +99,7 @@ data class SinkGlovebox(
         fun fromJson(o: JSONObject, fallbackFp: String): SinkGlovebox {
             val fp = o.optString("fingerprint", fallbackFp).ifBlank { fallbackFp }
             if (o.optInt("schema_version", 1) < CURRENT_SCHEMA_VERSION) {
-                // Reset stale pre-v2 self-heal bitrate/baseline overrides while preserving discovered URLs & pairing keys
+                // Reset stale pre-v3 self-heal bitrate/baseline overrides while preserving discovered URLs & pairing keys
                 return SinkGlovebox(
                     fingerprint = fp,
                     avTransportControlUrl = o.optString("av_transport_control_url", ""),

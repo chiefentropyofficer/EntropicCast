@@ -117,6 +117,10 @@ object CastBridgeRuntime {
     @Volatile
     private var pendingStartLabel: String = ""
 
+    /** Claim token returned by [ActiveCastArbiter.PROCESS.claim] for the current bridge cast. */
+    @Volatile
+    private var activeArbiterClaimToken: Long = -1L
+
     /** Epoch token captured by the start intent currently in flight (M-22). */
     @Volatile
     private var pendingStartToken: Long = 0L
@@ -168,8 +172,8 @@ object CastBridgeRuntime {
                 val ctx2 = appCtx
                 if (ctx2 != null && state.phase == CastBridgeContract.PHASE_CASTING) {
                     // The bridge's own cast ended (TV off, socket death, teardown): the
-                    // single-cast claim goes back to the pool (M-24, idempotent release).
-                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG)
+                    // single-cast claim goes back to the pool (M-24, token-checked release).
+                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
                     updateState(ctx2) { it.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false) }
                 } else if (ctx2 != null && state.phase == CastBridgeContract.PHASE_PROBING) {
                     // R5-10: a start that dies mid-startup (TV off mid-handshake,
@@ -196,7 +200,7 @@ object CastBridgeRuntime {
             handler.onActiveModeChanged = { active ->
                 val ctx2 = appCtx
                 if (ctx2 != null && active == null && state.phase == CastBridgeContract.PHASE_CASTING) {
-                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG)
+                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
                     updateState(ctx2) { it.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false) }
                 } else if (ctx2 != null && active == null && state.phase == CastBridgeContract.PHASE_PROBING) {
                     // R5-10: same PROBING correction as onCastStopped — the mode cleared
@@ -259,8 +263,8 @@ object CastBridgeRuntime {
                 cachedPermission = null
                 cancelVerify()
                 // The projection (and with it the bridge cast) is gone: hand the
-                // single-cast claim back (M-24, idempotent release).
-                ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG)
+                // single-cast claim back (M-24, token-checked release).
+                ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
                 updateState(ctx) {
                     it.copy(
                         phase = CastBridgeContract.PHASE_IDLE,
@@ -810,7 +814,7 @@ object CastBridgeRuntime {
                 // the permission a healthy live start had just cached when a duplicate
                 // grant of the same PI arrived. When the current start already cached
                 // the same grant this is a value no-op.
-                if (perm != null) {
+                if (perm != null && epochGate.isCurrent(startTokenExtra)) {
                     cachedPermission = perm
                 }
                 SessionTimeline.state("BRIDGE_START", "consent result ignored — its start intent was superseded, already consumed, or stopped mid-consent")
@@ -878,6 +882,7 @@ object CastBridgeRuntime {
                 stopBridgeCast(hookCtx, "preempted by another cast owner")
             }
         }
+        activeArbiterClaimToken = arbiterClaimToken
         // R3-M10: the preemption hook above can run for up to ~1.5 s (stopAll + pacer
         // join). A stop that landed during that window bumped the epoch and published
         // IDLE — re-check before publishing PROBING so the stale start cannot wedge the
@@ -928,6 +933,7 @@ object CastBridgeRuntime {
                 if (!hubStarted) {
                     cachedPermission = null
                     cancelVerify()
+                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, arbiterClaimToken)
                     updateState(context) {
                         it.copy(
                             phase = CastBridgeContract.PHASE_ERROR,
@@ -987,6 +993,7 @@ object CastBridgeRuntime {
                         // next startCast re-opens the trampoline instead of reusing a dead token.
                         cachedPermission = null
                         cancelVerify()
+                        ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, arbiterClaimToken)
                         updateState(context) {
                             it.copy(
                                 phase = CastBridgeContract.PHASE_ERROR,
@@ -1010,6 +1017,7 @@ object CastBridgeRuntime {
                     // an Intent that may already have been consumed or gone stale.
                     cachedPermission = null
                     cancelVerify()
+                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, arbiterClaimToken)
                     updateState(context) {
                         it.copy(
                             phase = CastBridgeContract.PHASE_ERROR,

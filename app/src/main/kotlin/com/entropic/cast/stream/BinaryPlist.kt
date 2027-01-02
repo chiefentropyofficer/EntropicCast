@@ -94,7 +94,7 @@ object BinaryPlist {
         var payload = 8 // "bplist00"
         for (e in encoded) payload += e.size
         var offsetSize = 1
-        while (offsetSize < 8 && payload + objects.size * offsetSize >= (1L shl (8 * offsetSize))) offsetSize = offsetSize shl 1
+        while (offsetSize < 8 && payload.toLong() + objects.size.toLong() * offsetSize >= (1L shl (8 * offsetSize))) offsetSize = offsetSize shl 1
 
         val out = ByteArrayOutputStream(payload + objects.size * offsetSize + 32)
         out.write("bplist00".toByteArray(Charsets.US_ASCII))

@@ -45,7 +45,7 @@ object QrMatrixEncoder {
 
     fun encode(text: String): QrMatrix? {
         val dataBytes = text.toByteArray(Charsets.UTF_8)
-        // Byte mode: 4-bit mode (0100) + 8-bit length + 8*N bits + 4-bit terminator
+        // Byte mode: 4-bit mode (0100) + 8-bit length + 8*N bits (+ up to 4-bit terminator, truncated if at capacity)
         val requiredBits = 4 + 8 + dataBytes.size * 8
         val spec = SPECS.firstOrNull { (it.totalCodewords - it.ecCodewords * it.numBlocks) * 8 >= requiredBits }
             ?: return null

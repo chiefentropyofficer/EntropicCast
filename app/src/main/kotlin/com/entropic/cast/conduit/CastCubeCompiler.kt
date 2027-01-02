@@ -323,7 +323,8 @@ object CastCubeCompiler {
     /**
      * Silent build-time micro-kernels (`W0..W3`): validate measured host/wire facts
      * without sending intrusive TV pairing dialogs or stealing the screen.
-     * Fully declarative over slot tokens, [TalkProtocol], and [PackContainer] (zero hardcoded recipe IDs).
+     * Mostly declarative over slot tokens, [TalkProtocol], and [PackContainer]
+     * (with one explicit check for `CTRL_CAST_WEB_RECEIVER`).
      * Returns `null` on pass, or an explicit elimination reason string on rejection.
      */
     internal fun runSilentBuildKernel(recipe: CastRecipe, vec: SinkVector): String? {

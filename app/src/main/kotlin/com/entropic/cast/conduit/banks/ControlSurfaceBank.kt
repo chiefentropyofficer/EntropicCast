@@ -128,7 +128,7 @@ object ControlSurfaceBank : FeatureConstructorBank {
                 probeKernel = CastProbeKernelId.W1_PROTOCOL_FEATURE
             )
         }
-        if (vec.hasDlnaPort || vec.verifiedRokuChannelId.isNotBlank() || !vec.drmWallDetected) {
+        if (!vec.drmWallDetected) {
             out += CastRecipe(
                 id = "AUTH_OPEN_LAN",
                 slot = CastSlot.TRUST,

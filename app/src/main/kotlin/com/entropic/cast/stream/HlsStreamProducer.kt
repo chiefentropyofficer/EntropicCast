@@ -217,7 +217,7 @@ class HlsStreamProducer(
         }
         var waited = 0
         var seg = hlsSegments[num]
-        while (seg == null && num >= hlsSeq - 30 && isServerRunning() && waited++ < 30) {
+        while (seg == null && num >= timelineFirstSeq && num >= hlsSeq - 30 && isServerRunning() && waited++ < 30) {
             runCatching { Thread.sleep(100) }
             seg = hlsSegments[num]
         }

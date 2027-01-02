@@ -197,6 +197,7 @@ object DirectFrameWsRunner {
                                 // A new data message while another is still fragmented is
                                 // illegal per RFC 6455 §5.4 (no interleaving).
                                 protocolError()
+                                break
                             } else {
                                 fragOpcode = frame.opcode
                                 fragBuf = ByteArrayOutputStream().apply { write(frame.payload) }
@@ -209,12 +210,12 @@ object DirectFrameWsRunner {
                                 protocolError()
                                 break
                             }
-                            pending.write(frame.payload)
-                            if (pending.size() > MAX_RX_ASSEMBLY_BYTES) {
+                            if (pending.size() + frame.payload.size > MAX_RX_ASSEMBLY_BYTES) {
                                 oversizedFrame.set(true)
                                 stopped.set(true)
                                 break
                             }
+                            pending.write(frame.payload)
                             if (frame.fin) {
                                 val complete = pending.toByteArray()
                                 fragBuf = null

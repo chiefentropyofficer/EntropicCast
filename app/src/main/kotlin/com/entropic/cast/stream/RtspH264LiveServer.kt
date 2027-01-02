@@ -212,18 +212,27 @@ class RtspH264LiveServer(
     private fun stopInternal(decideUnderLock: () -> Boolean) {
         val wasRunning: Boolean
         val ss: ServerSocket?
+        val oldEnc: Thread?
+        val oldAcc: Thread?
         synchronized(lifecycleLock) {
             if (!decideUnderLock()) return
             gen.incrementAndGet()
             wasRunning = running.getAndSet(false)
             ss = serverSocket
             serverSocket = null
+            oldEnc = encoderThread
+            encoderThread = null
+            oldAcc = acceptThread
+            acceptThread = null
         }
         syncFrameRequested.set(false)
         runCatching { ss?.close() }
         for (c in clients) c.closeQuietly()
         clients.clear()
         csdLatch.countDown()
+        val me = Thread.currentThread()
+        if (oldEnc != null && oldEnc !== me) runCatching { oldEnc.join(1_000L) }
+        if (oldAcc != null && oldAcc !== me) runCatching { oldAcc.join(500L) }
         if (wasRunning) {
             SessionTimeline.state("RTSP_SRV", "Stopped RTSP/RTP H.264 server", 0)
             log(ProbeLevel.INFO, "RTSP_SRV", "RTSP/RTP server stopped")
@@ -617,6 +626,10 @@ class RtspH264LiveServer(
                         val tr = RtpH264Packetizer.parseRtspTransport(headers["transport"].orEmpty())
                         val ssrcHex = "%08X".format(Locale.US, cli.ssrc)
                         val transportReply = if (tr.isTcpInterleaved) {
+                            runCatching { cli.udpRtpSocket?.close() }
+                            runCatching { cli.udpRtcpSocket?.close() }
+                            cli.udpRtpSocket = null
+                            cli.udpRtcpSocket = null
                             cli.isTcpInterleaved = true
                             cli.rtpChannel = tr.interleavedRtpChannel
                             cli.rtcpChannel = tr.interleavedRtcpChannel

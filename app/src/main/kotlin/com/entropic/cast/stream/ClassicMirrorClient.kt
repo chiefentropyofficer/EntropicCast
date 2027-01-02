@@ -265,29 +265,32 @@ class ClassicMirrorClient(
             val text = head.toString("ISO-8859-1")
             val lines = text.split("\r\n")
             val status = lines.firstOrNull { it.isNotBlank() } ?: return null
-            val contentLength = lines.drop(1)
+            val declaredLen = lines.drop(1)
                 .firstOrNull { it.regionMatches(0, "Content-Length:", 0, 15, ignoreCase = true) }
                 ?.substringAfter(':')
                 ?.trim()
-                ?.toIntOrNull()
-                ?.coerceIn(0, MAX_BODY_BYTES)
-                ?: 0
+                ?.toLongOrNull()
+                ?.coerceAtLeast(0L)
+                ?: 0L
             val chunked = lines.drop(1).any { line ->
                 line.regionMatches(0, "Transfer-Encoding:", 0, 18, ignoreCase = true) &&
                     line.substringAfter(':').trim().equals("chunked", ignoreCase = true)
             }
-            var consumed = 0
+            var consumed = 0L
             var body = ByteArray(0)
-            if (contentLength > 0) {
+            if (declaredLen > 0L) {
+                val captureCap = declaredLen.coerceAtMost(MAX_BODY_BYTES.toLong()).toInt()
                 // The POST /stream reply body is a binary plist with the negotiated
-                // mirroring version - capture it (bounded as before) instead of skipping.
-                val sink = ByteArrayOutputStream(contentLength)
-                val readBuf = ByteArray(minOf(contentLength, 1024))
-                while (consumed < contentLength) {
-                    val toRead = minOf(readBuf.size, contentLength - consumed)
+                // mirroring version - capture it (bounded as before) and drain any remainder.
+                val sink = ByteArrayOutputStream(captureCap)
+                val readBuf = ByteArray(minOf(declaredLen, 1024L).toInt())
+                while (consumed < declaredLen) {
+                    val toRead = minOf(readBuf.size.toLong(), declaredLen - consumed).toInt()
                     val n = input.read(readBuf, 0, toRead)
                     if (n < 0) break
-                    sink.write(readBuf, 0, n)
+                    if (sink.size() < captureCap) {
+                        sink.write(readBuf, 0, minOf(n, captureCap - sink.size()))
+                    }
                     consumed += n
                 }
                 body = sink.toByteArray()
