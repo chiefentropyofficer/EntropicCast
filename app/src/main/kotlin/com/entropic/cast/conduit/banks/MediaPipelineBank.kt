@@ -345,7 +345,7 @@ object MediaPipelineBank : FeatureConstructorBank {
             bankId = bankId,
             title = "EntropicDirect v2 Canvas Push",
             shortLabelTag = "EntropicDirect HD (~80ms)",
-            description = "12B binary header + adaptive WebP/JPEG dirty-rect tiles + crisp settle into <canvas>.",
+            description = "12B binary header + JPEG dirty-rect tiles + crisp settle into <canvas>.",
             orderHint = 100,
             requires = { _, caps ->
                 CastCapToken.SURFACE_BROWSER_DOM in caps && CastCapToken.ENC_DIRECT_BITMAP in caps

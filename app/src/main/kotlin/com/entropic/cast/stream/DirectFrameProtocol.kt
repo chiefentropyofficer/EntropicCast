@@ -11,7 +11,7 @@ import kotlin.math.sqrt
  *
  * Binary Frame (Phone -> TV, 12-byte big-endian header + JPEG bytes):
  *   [0]      magic = 0x45 ('E')
- *   [1]      type  = 0x01 (full frame JPEG) | 0x02 (dirty-rect JPEG tile)
+ *   [1]      type  = 0x01 (full frame JPEG) | 0x02 (dirty-rect JPEG tile) | 0x03/0x04 (WebP, disabled)
  *   [2..3]   frameId (uint16)
  *   [4..5]   x (uint16)
  *   [6..7]   y (uint16)

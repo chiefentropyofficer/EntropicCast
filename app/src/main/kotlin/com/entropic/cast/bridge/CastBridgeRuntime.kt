@@ -194,7 +194,7 @@ object CastBridgeRuntime {
                         }
                     }
                     if (transitionedFrom != null) {
-                        if (transitionedFrom == CastBridgeContract.PHASE_PROBING) cancelVerify()
+                        cancelVerify()
                         ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
                     }
                 }
@@ -225,7 +225,7 @@ object CastBridgeRuntime {
                         }
                     }
                     if (transitionedFrom != null) {
-                        if (transitionedFrom == CastBridgeContract.PHASE_PROBING) cancelVerify()
+                        cancelVerify()
                         ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
                     }
                 }
