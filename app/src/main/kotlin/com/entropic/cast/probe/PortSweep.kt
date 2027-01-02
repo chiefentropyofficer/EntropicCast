@@ -44,14 +44,14 @@ object PortSweep {
         }
         try {
             val futures = ports.map { p -> pool.submit { runCatching { results[p] = prober(p) } } }
-            val deadline = System.currentTimeMillis() + deadlineMs
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(deadlineMs)
             for (f in futures) {
-                val remaining = deadline - System.currentTimeMillis()
-                if (remaining <= 0) {
+                val remainingNs = deadlineNs - System.nanoTime()
+                if (remainingNs <= 0L) {
                     futures.forEach { it.cancel(true) }
                     break
                 }
-                runCatching { f.get(remaining, TimeUnit.MILLISECONDS) }
+                runCatching { f.get(remainingNs, TimeUnit.NANOSECONDS) }
             }
         } finally {
             pool.shutdownNow()

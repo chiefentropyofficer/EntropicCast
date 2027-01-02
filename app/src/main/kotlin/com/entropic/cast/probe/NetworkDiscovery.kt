@@ -140,8 +140,8 @@ object NetworkDiscovery {
                 )
 
                 val buf = ByteArray(4096)
-                val deadline = System.currentTimeMillis() + timeoutMs
-                while (System.currentTimeMillis() < deadline) {
+                val deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+                while (System.nanoTime() - deadlineNs < 0L) {
                     val pkt = DatagramPacket(buf, buf.size)
                     try {
                         sock.receive(pkt)
@@ -339,7 +339,7 @@ object NetworkDiscovery {
             val qmQueries = MDNS_SERVICE_QUERIES.map { buildDnsPtrQuery(it, unicastResponse = false) }
             val quQueries = MDNS_SERVICE_QUERIES.map { buildDnsPtrQuery(it, unicastResponse = true) }
 
-            val deadline = System.currentTimeMillis() + timeoutMs
+            val deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs)
             val msRef = mcastSock
             if (msRef != null) {
                 msRef.soTimeout = 350
@@ -379,7 +379,7 @@ object NetworkDiscovery {
             if (msRef != null && uni != null) {
                 val t = Thread({
                     val qBuf = ByteArray(4096)
-                    while (System.currentTimeMillis() < deadline && !uni.isClosed) {
+                    while (System.nanoTime() - deadlineNs < 0L && !uni.isClosed) {
                         val pkt = DatagramPacket(qBuf, qBuf.size)
                         try {
                             uni.receive(pkt)
@@ -398,7 +398,7 @@ object NetworkDiscovery {
             val primarySock: DatagramSocket? = msRef ?: uni
             if (primarySock != null) {
                 val buf = ByteArray(4096)
-                while (System.currentTimeMillis() < deadline && !primarySock.isClosed) {
+                while (System.nanoTime() - deadlineNs < 0L && !primarySock.isClosed) {
                     val pkt = DatagramPacket(buf, buf.size)
                     try {
                         primarySock.receive(pkt)

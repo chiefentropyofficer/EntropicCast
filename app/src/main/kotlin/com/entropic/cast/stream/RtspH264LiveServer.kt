@@ -649,7 +649,12 @@ class RtspH264LiveServer(
                             // Assign-first guarantees the field never holds a closed
                             // socket, so the TX catch can detect the swap by identity.
                             val rtpSock = DatagramSocket()
-                            val rtcpSock = DatagramSocket()
+                            val rtcpSock = try {
+                                DatagramSocket()
+                            } catch (t: Throwable) {
+                                runCatching { rtpSock.close() }
+                                throw t
+                            }
                             val oldRtp = cli.udpRtpSocket
                             val oldRtcp = cli.udpRtcpSocket
                             cli.udpRtpSocket = rtpSock
@@ -743,7 +748,7 @@ class RtspH264LiveServer(
 
     private fun sendRtspReply(cli: RtspClientSession, text: String) {
         synchronized(cli.writeLock) {
-            cli.tcpOut.write(text.toByteArray(Charsets.US_ASCII))
+            cli.tcpOut.write(text.toByteArray(Charsets.UTF_8))
             cli.tcpOut.flush()
         }
     }

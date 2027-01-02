@@ -1651,8 +1651,7 @@ class MainActivity : Activity() {
             Thread({
                 val ui = conduit.onVisualFeedback(stateName, detail, expectedFingerprint = fp, expectedAdapterKey = adapterKey)
                 if (ui != null) {
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
+                    postUi {
                         lastConduitUi = ui
                         refreshWorkbench()
                         refreshHomeStage()

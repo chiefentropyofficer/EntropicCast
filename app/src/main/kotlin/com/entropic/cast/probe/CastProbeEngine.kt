@@ -461,6 +461,7 @@ class CastProbeEngine(
             if (probeGen.get() == myGen) probing.set(false)
         } else {
             probeFuture = fut
+            if (probeGen.get() != myGen) fut.cancel(true)
         }
     }
 

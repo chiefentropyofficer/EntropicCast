@@ -107,6 +107,7 @@ object WireMicroKernels {
         if (bytes.size < 4) return VidaaMqttState.UNREACHABLE
         val pktType = (bytes[0].toInt() and 0xF0) ushr 4
         if (pktType != 2) return VidaaMqttState.UNREACHABLE // 2 = CONNACK
+        if ((bytes[1].toInt() and 0xFF) != 0x02) return VidaaMqttState.UNREACHABLE
         val rc = bytes[3].toInt() and 0xFF
         return when (rc) {
             0 -> if (isTls) VidaaMqttState.OPEN_TLS else VidaaMqttState.OPEN_PLAIN
@@ -333,9 +334,9 @@ object WireMicroKernels {
                     )
                     // Overall read deadline (below) plus the socket read timeout keep a chatty
                     // receiver from hanging the probe past ~2.2s.
-                    val deadline = System.currentTimeMillis() + 2200L
+                    val deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(2200L)
                     var parsed = emptyMap<String, Boolean>()
-                    while (System.currentTimeMillis() < deadline) {
+                    while (System.nanoTime() - deadlineNs < 0L) {
                         val msg = runCatching { CastV2Protocol.readFramed(inp) }.getOrNull() ?: break
                         val payload = msg.payloadUtf8.orEmpty()
                         if (msg.namespace == CastV2Protocol.NS_HEARTBEAT && payload.contains("\"PING\"")) {

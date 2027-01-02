@@ -397,7 +397,10 @@ class GoogleCastClient(
                     log(ProbeLevel.STEP, "CAST_V2", "DeviceAuth SHA256 challenge rejected; retrying once with SHA1")
                     authExchange = sendDeviceAuthChallenge(connId, CastV2Protocol.HASH_ALG_SHA1)
                 }
-                if (!isStillValid() || !isConnected()) return null
+                if (!isStillValid() || !isConnected()) {
+                    disconnect(stopApp = false)
+                    return null
+                }
                 val authReply = authExchange.second
                 if (authReply != null && authReply.hasError) {
                     val err = "Cast DeviceAuth rejected challenge (errorType=${authReply.errorType})"
@@ -429,7 +432,10 @@ class GoogleCastClient(
             // Virtual connect to receiver-0 platform
             sendJson(CastV2Protocol.NS_CONNECTION, CastV2Protocol.RECEIVER_DEFAULT_ID, CastV2Protocol.connectJson(), connId)
             runCatching { Thread.sleep(100L) }
-            if (!isStillValid()) return null
+            if (!isStillValid()) {
+                disconnect(stopApp = false)
+                return null
+            }
 
             val latch = CountDownLatch(1)
             pendingLaunchAppId.set(appId)

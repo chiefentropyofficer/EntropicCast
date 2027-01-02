@@ -136,27 +136,34 @@ object SavedCastStore {
         ) {
             return false
         }
-        val list = loadAllLocked(context).toMutableList()
-        val idx = list.indexOfFirst { it.compositeKey == cleaned.compositeKey }
-        if (idx >= 0) {
-            list[idx] = cleaned
-        } else {
-            list.add(cleaned)
+        return CastAdapterStore.withStateFileLock(storeFile(context)) {
+            val list = loadAllLocked(context).toMutableList()
+            val idx = list.indexOfFirst { it.compositeKey == cleaned.compositeKey }
+            if (idx >= 0) {
+                list[idx] = cleaned
+            } else {
+                list.add(cleaned)
+            }
+            val arr = JSONArray()
+            list.sortedByDescending { it.savedAtMs }.forEach { arr.put(it.toJson()) }
+            CastAdapterStore.atomicWriteText(storeFile(context), arr.toString(2))
         }
-        val arr = JSONArray()
-        list.sortedByDescending { it.savedAtMs }.forEach { arr.put(it.toJson()) }
-        return CastAdapterStore.atomicWriteText(storeFile(context), arr.toString(2))
     }
 
     fun remove(context: Context, ssid: String, deviceFingerprint: String, adapterKey: String): Boolean =
         synchronized(lock) {
             val targetKey = SavedCastProfile.buildKey(ssid, deviceFingerprint, adapterKey)
-            val list = loadAllLocked(context)
-            val filtered = list.filterNot { it.compositeKey == targetKey }
-            if (filtered.size == list.size) return false
-            val arr = JSONArray()
-            filtered.forEach { arr.put(it.toJson()) }
-            return CastAdapterStore.atomicWriteText(storeFile(context), arr.toString(2))
+            return CastAdapterStore.withStateFileLock(storeFile(context)) {
+                val list = loadAllLocked(context)
+                val filtered = list.filterNot { it.compositeKey == targetKey }
+                if (filtered.size == list.size) {
+                    false
+                } else {
+                    val arr = JSONArray()
+                    filtered.forEach { arr.put(it.toJson()) }
+                    CastAdapterStore.atomicWriteText(storeFile(context), arr.toString(2))
+                }
+            }
         }
 
     private fun loadAllLocked(context: Context): List<SavedCastProfile> {

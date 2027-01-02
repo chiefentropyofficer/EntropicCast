@@ -905,11 +905,6 @@ object CastBridgeRuntime {
                 stopBridgeCast(hookCtx, "preempted by another cast owner")
             }
         }
-        activeArbiterClaimToken = arbiterClaimToken
-        // R3-M10: the preemption hook above can run for up to ~1.5 s (stopAll + pacer
-        // join). A stop that landed during that window bumped the epoch and published
-        // IDLE — re-check before publishing PROBING so the stale start cannot wedge the
-        // dropdown at "starting" with nothing left to correct it.
         if (!epochGate.isCurrent(startToken)) {
             // R4-8: this stale start claimed the arbiter a moment ago and now brings
             // nothing live — release OUR claim (token-checked) instead of stranding it
@@ -918,6 +913,15 @@ object CastBridgeRuntime {
             // stale, and dropping ITS registration would leave its live cast unarbitrated.
             ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, arbiterClaimToken)
             return
+        }
+        synchronized(lock) {
+            if (!epochGate.isCurrent(startToken)) {
+                ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, arbiterClaimToken)
+                return
+            }
+            if (arbiterClaimToken > activeArbiterClaimToken) {
+                activeArbiterClaimToken = arbiterClaimToken
+            }
         }
         updateState(context) {
             it.copy(

@@ -82,11 +82,12 @@ class LoopbackSinkServer(
                         }
                         datagramSocket = bound
                     }
-                    val modeText = if (surface != null) "decoder active" else "monitor-only (no Surface)"
+                    val hasValidSurface = surface != null && surface.isValid
+                    val modeText = if (hasValidSurface) "decoder active" else "monitor-only (no valid Surface)"
                     log(ProbeLevel.OK, "SINK", "UDP Receiver active on port $localPort ($modeText)")
                     onStateChanged?.invoke(true)
 
-                    if (surface != null) {
+                    if (hasValidSurface) {
                         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720)
                         format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                         codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)

@@ -89,8 +89,8 @@ class ActiveCastArbiter {
      * over (preemption replaces the registration) or when [ownerTag] never held it.
      * With [claimToken] (R4-8): clears the registration only when that exact claim still
      * holds the tag — a stale same-tag start cannot drop the newer claim that replaced
-     * it. The token-less form stays for stop paths, which by then have torn down
-     * everything the tag could own.
+     * it. Per R5-2, stop paths must snapshot [currentClaimTokenOf] and pass it here;
+     * the token-less form is reserved for process teardown.
      */
     fun release(ownerTag: String, claimToken: Long = -1L) {
         synchronized(lock) {

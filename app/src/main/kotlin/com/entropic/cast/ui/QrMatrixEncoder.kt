@@ -4,6 +4,9 @@ package com.entropic.cast.ui
  * Pure-Kotlin ISO/IEC 18004 QR Code encoder (Byte mode, ECC Level L, Versions 1..6)
  * with zero third-party or Android dependencies so Universal Browser Mirror URLs
  * (`http://<phoneIp>:8088/direct`) can render crisp scannable QR codes offline.
+ *
+ * Note: Currently exercised by `UniversalLaunchersAndQrTest` and `QrDecodabilityTest`
+ * while `ProbeFlowDialogs` renders the mirror URL as selectable text with a Copy button.
  */
 object QrMatrixEncoder {
 

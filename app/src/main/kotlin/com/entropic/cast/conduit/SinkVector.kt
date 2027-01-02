@@ -67,6 +67,7 @@ enum class CastCapToken {
     AUTH_TIZEN_REMOTE,
     AUTH_WEBOS_SSAP,
     AUTH_VIDAA_OPEN_MQTT,
+    // Declarative marker emitted by TRUST_REFUSE_DRM_WALL (intercepted before entering activeCaps).
     AUTH_BLOCKED_DRM,
 
     // Slot 2: CONTROL PROTOCOL
@@ -111,7 +112,6 @@ enum class CastCapToken {
     ENC_PASSTHROUGH_OS,
     ENC_1080P,
     ENC_720P,
-    ENC_540P,
     ENC_BASELINE,
 
     // Slot 5: CONTAINER / FRAMING (brand-blind)

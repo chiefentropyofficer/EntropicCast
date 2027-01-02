@@ -146,9 +146,9 @@ class HlsStreamProducer(
     }
 
     fun servePlaylist(out: OutputStream, connId: Int = 0, isHeadOnly: Boolean = false) {
-        val cur = hlsSeq
+        val (cur, firstSeq) = synchronized(startLock) { hlsSeq to timelineFirstSeq }
         val minStart = activeStartSegments.coerceIn(1, 6)
-        val produced = producedThisTimeline()
+        val produced = if (firstSeq <= 0 || cur < firstSeq) 0 else cur - firstSeq + 1
         if (produced < minStart) {
             val header = "HTTP/1.1 503 Service Unavailable\r\n" +
                 "Content-Type: application/vnd.apple.mpegurl\r\n" +
@@ -168,10 +168,10 @@ class HlsStreamProducer(
         // was cleared, so those numbers 404. The window floors at the timeline's first
         // segment and the break is signaled with a leading EXT-X-DISCONTINUITY while the
         // window still touches it.
-        val startSeq = maxOf(cur - windowSize + 1, timelineFirstSeq)
+        val startSeq = maxOf(cur - windowSize + 1, firstSeq)
         val segSec = activeSegmentSec.coerceIn(1, 4)
         val targetDur = segSec + 1
-        val timelineBreakInWindow = timelineFirstSeq > 1 && startSeq <= timelineFirstSeq && cur >= timelineFirstSeq
+        val timelineBreakInWindow = firstSeq > 1 && startSeq <= firstSeq && cur >= firstSeq
         val playlist = buildString {
             appendLine("#EXTM3U")
             appendLine("#EXT-X-VERSION:3")

@@ -73,7 +73,8 @@
             android:name=".bridge.CastBridgeProvider"
             android:authorities="com.entropic.cast.provider"
             android:exported="true"
-            android:readPermission="com.entropic.cast.permission.CONTROL_CAST" />
+            android:readPermission="com.entropic.cast.permission.CONTROL_CAST"
+            android:writePermission="com.entropic.cast.permission.CONTROL_CAST" />
 
         <receiver
             android:name=".bridge.CastStopReceiver"
