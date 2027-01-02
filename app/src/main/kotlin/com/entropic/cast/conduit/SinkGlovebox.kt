@@ -7,6 +7,9 @@ import java.io.File
 /**
  * Empirically learned per-receiver quirks and self-heal parameter overrides persisted in private app storage.
  * Keyed solely by hashed SinkFingerprint (never alters another receiver's working baseline).
+ *
+ * When adding a new mutable field here, also add its line to [ConduitRevisionGate.gloveboxDelta]
+ * so concurrent conduit merges do not silently drop it.
  */
 data class SinkGlovebox(
     val fingerprint: String,

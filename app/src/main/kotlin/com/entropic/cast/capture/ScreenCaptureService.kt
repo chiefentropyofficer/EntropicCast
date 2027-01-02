@@ -193,7 +193,14 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        fun stop(context: Context) {
+        /**
+         * Stops the foreground service when no capture sessions remain active.
+         *
+         * Precondition: callers MUST hold [CaptureOwnership.PROCESS]'s `transitionLock` across
+         * the `(release -> stop)` pair so a concurrent [startAndAwait] fast path cannot observe
+         * stale foreground state in between.
+         */
+        internal fun stop(context: Context) {
             val activeSessions = CaptureOwnership.PROCESS.activeCount
             if (activeSessions > 0) {
                 // H-5 defense in depth: another live capture session still requires this
