@@ -627,7 +627,7 @@ class CastProbeEngine(
                 sock.connect(InetSocketAddress(host, port), 1300)
                 sock.soTimeout = 1500
                 val out = OutputStreamWriter(sock.getOutputStream(), Charsets.US_ASCII)
-                out.write("GET $path HTTP/1.1\r\nHost: ${hostHeader(host, port)}\r\nConnection: close\r\nUser-Agent: EntropicCast/0.2.0-probe\r\n\r\n")
+                out.write("GET $path HTTP/1.1\r\nHost: ${hostHeader(host, port)}\r\nConnection: close\r\nUser-Agent: EntropicCast/0.1.0-probe\r\n\r\n")
                 out.flush()
 
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))

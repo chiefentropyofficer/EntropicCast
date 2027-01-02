@@ -28,7 +28,7 @@ data class MdnsServiceRecord(
 
 /** `Host:` header value with correct IPv6 bracketing: `[fe80::1]:7000` vs `192.0.2.5:7000`. */
 internal fun hostHeader(host: String, port: Int): String =
-    if (host.contains(':')) "[$host]:$port" else "$host:$port"
+    if (host.contains(':') && !host.startsWith('[')) "[$host]:$port" else "$host:$port"
 
 /**
  * Multi-protocol local discovery for casting receivers:

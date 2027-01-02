@@ -109,7 +109,7 @@ class DlnaMonitor(
             monitoring.set(true)
         }
 
-        val avUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/control"
+        val avUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://${com.entropic.cast.probe.hostHeader(targetHost, targetPort)}/AVTransport/control"
         val ctrlPort = runCatching {
             val u = URL(avUrl)
             when {
@@ -119,7 +119,7 @@ class DlnaMonitor(
             }
         }.getOrDefault(targetPort)
         val cmUrl = connectionManagerUrlOverride?.takeIf { it.isNotBlank() }
-            ?: if (controlUrlOverride.isNullOrBlank()) "http://$targetHost:$ctrlPort/ConnectionManager/control" else ""
+            ?: if (controlUrlOverride.isNullOrBlank()) "http://${com.entropic.cast.probe.hostHeader(targetHost, ctrlPort)}/ConnectionManager/control" else ""
 
         runCatching {
             executor.execute {
@@ -221,7 +221,7 @@ class DlnaMonitor(
                 sock.soTimeout = 1500
                 val cleanPath = if (eventPath.startsWith("/")) eventPath else "/$eventPath"
                 val req = "UNSUBSCRIBE $cleanPath HTTP/1.1\r\n" +
-                    "HOST: $targetHost:$targetPort\r\n" +
+                    "HOST: ${com.entropic.cast.probe.hostHeader(targetHost, targetPort)}\r\n" +
                     "SID: $sid\r\n\r\n"
                 sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
                 sock.getOutputStream().flush()
@@ -238,7 +238,7 @@ class DlnaMonitor(
         eventSubUrlOverride: String? = null
     ) {
         if (localIp.isBlank()) return
-        val resolvedUrl = eventSubUrlOverride?.takeIf { it.isNotBlank() } ?: "http://$targetHost:$targetPort/AVTransport/event"
+        val resolvedUrl = eventSubUrlOverride?.takeIf { it.isNotBlank() } ?: "http://${com.entropic.cast.probe.hostHeader(targetHost, targetPort)}/AVTransport/event"
         val parsed = runCatching { URL(resolvedUrl) }.getOrNull()
         val subHost = parsed?.host?.takeIf { it.isNotBlank() } ?: targetHost
         val subPort = parsed?.let { u ->
@@ -278,14 +278,14 @@ class DlnaMonitor(
         runCatching {
             executor.execute {
                 runCatching {
-                    val callback = "<http://$localIp:$callbackPort/notify>"
+                    val callback = "<http://${com.entropic.cast.probe.hostHeader(localIp, callbackPort)}/notify>"
                     SessionTimeline.tx("UPNP_SUB", "SUBSCRIBE $resolvedUrl CALLBACK=$callback", connId)
                     Socket().use { sock ->
                         ProbeNet.bindTo(wifiNetwork(), sock) // R6: keep GENA off the VPN tunnel
                         sock.connect(InetSocketAddress(subHost, subPort), 2500)
                         sock.soTimeout = 3000
                         val req = "SUBSCRIBE $subPath HTTP/1.1\r\n" +
-                            "HOST: $subHost:$subPort\r\n" +
+                            "HOST: ${com.entropic.cast.probe.hostHeader(subHost, subPort)}\r\n" +
                             "CALLBACK: $callback\r\n" +
                             "NT: upnp:event\r\n" +
                             "TIMEOUT: Second-300\r\n\r\n"
@@ -372,7 +372,7 @@ class DlnaMonitor(
                 sock.connect(InetSocketAddress(subHost, subPort), 2500)
                 sock.soTimeout = 3000
                 val req = "SUBSCRIBE $subPath HTTP/1.1\r\n" +
-                    "HOST: $subHost:$subPort\r\n" +
+                    "HOST: ${com.entropic.cast.probe.hostHeader(subHost, subPort)}\r\n" +
                     "SID: $sid\r\n" +
                     "TIMEOUT: Second-300\r\n\r\n"
                 sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))

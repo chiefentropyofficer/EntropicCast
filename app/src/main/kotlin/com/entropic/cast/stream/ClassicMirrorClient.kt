@@ -180,14 +180,14 @@ class ClassicMirrorClient(
     /** GET /stream.xml request bytes (spec example shows only Content-Length). */
     internal fun buildGetStreamXmlRequest(host: String, port: Int): ByteArray =
         ("GET /stream.xml HTTP/1.1\r\n" +
-            "Host: $host:$port\r\n" +
+            "Host: ${com.entropic.cast.probe.hostHeader(host, port)}\r\n" +
             "Content-Length: 0\r\n" +
             "\r\n").toByteArray(Charsets.US_ASCII)
 
     /** POST /stream request: headers + binary plist body, exactly [plist] appended. */
     internal fun buildPostStreamRequest(host: String, port: Int, deviceId: String, plist: ByteArray): ByteArray {
         val head = ("POST /stream HTTP/1.1\r\n" +
-            "Host: $host:$port\r\n" +
+            "Host: ${com.entropic.cast.probe.hostHeader(host, port)}\r\n" +
             "User-Agent: $USER_AGENT\r\n" +
             "X-Apple-Device-ID: 0x$deviceId\r\n" +
             "Content-Type: application/x-apple-binary-plist\r\n" +

@@ -169,7 +169,7 @@ class RtspH264LiveServer(
             running.set(true)
         }
 
-        val url = "rtsp://$serverIp:$boundPort/live"
+        val url = "rtsp://${com.entropic.cast.probe.hostHeader(serverIp, boundPort)}/live"
         SessionTimeline.state("RTSP_SRV", "Listening on $url (${activeWidth}x${activeHeight}@${activeFps})", 0)
         log(ProbeLevel.OK, "RTSP_SRV", "Real-time RTSP/RTP H.264 server listening on $url")
 
@@ -616,7 +616,7 @@ class RtspH264LiveServer(
                             SessionTimeline.tx("RTSP_SDP", "CSD not ready - replied 503 Service Unavailable (Retry-After: 1)", connId)
                         } else {
                             val sdp = RtpH264Packetizer.buildSdp(advertisedIp, sps, pps, activeWidth, activeHeight, activeFps)
-                            val base = "rtsp://$advertisedIp:$boundPort/live/"
+                            val base = "rtsp://${com.entropic.cast.probe.hostHeader(advertisedIp, boundPort)}/live/"
                             val sdpBytes = sdp.toByteArray(Charsets.UTF_8)
                             val reply = "RTSP/1.0 200 OK\r\n" +
                                 "CSeq: $cseq\r\n" +
@@ -707,7 +707,7 @@ class RtspH264LiveServer(
                         ) {
                             runCatching { Thread.sleep(20L) }
                         }
-                        val trackUrl = "rtsp://$advertisedIp:$boundPort/live/trackID=0"
+                        val trackUrl = "rtsp://${com.entropic.cast.probe.hostHeader(advertisedIp, boundPort)}/live/trackID=0"
                         val reply = if (cli.firstRtpTsSent >= 0L) {
                             "RTSP/1.0 200 OK\r\n" +
                                 "CSeq: $cseq\r\n" +

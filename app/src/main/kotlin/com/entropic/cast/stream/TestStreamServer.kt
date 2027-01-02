@@ -331,7 +331,7 @@ class TestStreamServer(
         activePipelineIr = ir
         activeCaptureHub = captureHub
         val path = ir.pack.streamPath.takeIf { it == "/direct" || it == "/cast" || it == "/live.mjpeg" } ?: "/direct"
-        val url = "http://$phoneIp:$localPort$path"
+        val url = "http://${com.entropic.cast.probe.hostHeader(phoneIp, localPort)}$path"
         return url to startGen
     }
 
@@ -363,7 +363,7 @@ class TestStreamServer(
             if (!running.get()) return null
         }
         val path = ir.pack.streamPath.ifBlank { "/live.m3u8" }
-        return "http://$phoneIp:$localPort$path" to startGen
+        return "http://${com.entropic.cast.probe.hostHeader(phoneIp, localPort)}$path" to startGen
     }
 
     fun pushPipelineCast(

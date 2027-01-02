@@ -171,7 +171,7 @@ class AuditRunner(
                 "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>" +
                 "<u:$action xmlns:u=\"$ns\"><InstanceID>0</InstanceID></u:$action></s:Body></s:Envelope>"
             val controlUrl = avtControlUrl?.takeIf { it.isNotBlank() }
-                ?: "http://$host:60099/AVTransport/control".also {
+                ?: "http://${com.entropic.cast.probe.hostHeader(host, 60099)}/AVTransport/control".also {
                     if (!warnedDefaultControlUrl) {
                         warnedDefaultControlUrl = true
                         log("DLNA", "no probe-resolved AVTransport control URL — falling back to $it " +
