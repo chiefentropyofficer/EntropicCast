@@ -329,7 +329,7 @@ class AuditRunner(
             val info = MediaCodec.BufferInfo()
             val paint = Paint().apply { color = Color.WHITE; textSize = 90f }
             var sent = 0; var bytes = 0L; var maxIdr = 0; var maxWrite = 0L
-            var encSum = 0L; var encMax = 0L
+            var encSum = 0L; var encMax = 0L; var encSamples = 0
             var nextBeat = SystemClock.elapsedRealtime() + 1000
             var codecDataSent = false
             for (frame in 0 until 300) {
@@ -386,7 +386,7 @@ class AuditRunner(
                                 if (nal.isNotEmpty()) {
                                     val encUs = (System.nanoTime() / 1000L) - info.presentationTimeUs
                                     if (encUs in 0L..10_000_000L) {
-                                        encSum += encUs; encMax = maxOf(encMax, encUs)
+                                        encSum += encUs; encMax = maxOf(encMax, encUs); encSamples++
                                     }
                                     if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0) maxIdr = maxOf(maxIdr, nal.size)
                                     val t0 = SystemClock.elapsedRealtime()
@@ -406,7 +406,7 @@ class AuditRunner(
                     nextBeat += 1000
                 }
                 if (frame % 30 == 29) log("MIRROR", "frames=$sent bytes=$bytes maxIDR=$maxIdr " +
-                    "encAvgUs=${if (sent > 0) encSum / sent else -1} encMaxUs=$encMax maxWriteMs=$maxWrite")
+                    "encAvgUs=${if (encSamples > 0) encSum / encSamples else -1} encMaxUs=$encMax maxWriteMs=$maxWrite")
                 sleepCheckingStop((33 - (SystemClock.elapsedRealtime() - start)).coerceAtLeast(0))
             }
             if (!stopRequested) {

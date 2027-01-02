@@ -233,7 +233,7 @@ object LgWebOsLauncher {
         val nonce = ByteArray(16).also { rng.nextBytes(it) }
         val key = Base64.getEncoder().encodeToString(nonce)
         val req = "GET / HTTP/1.1\r\n" +
-            "Host: ${com.entropic.cast.probe.NetworkDiscovery.hostHeader(host, port)}\r\n" +
+            "Host: ${com.entropic.cast.probe.hostHeader(host, port)}\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Key: $key\r\n" +

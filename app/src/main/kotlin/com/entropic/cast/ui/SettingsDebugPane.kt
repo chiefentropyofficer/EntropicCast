@@ -649,7 +649,7 @@ internal class SettingsDebugPane(
             val warnColor = when (rx.warningSeverity) {
                 com.entropic.cast.probe.WarningSeverity.BLOCKED -> DatumTokens.STOP
                 com.entropic.cast.probe.WarningSeverity.CAUTION -> DatumTokens.CAUTION
-                com.entropic.cast.probe.WarningSeverity.NONE -> DatumTokens.PROVEN
+                com.entropic.cast.probe.WarningSeverity.NONE -> DatumTokens.RULE
             }
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -700,7 +700,7 @@ internal class SettingsDebugPane(
             row.addView(textCol)
             row.addView(TextView(context).apply {
                 text = if (rx.warningSeverity == com.entropic.cast.probe.WarningSeverity.BLOCKED) "Inspect" else "Probe"
-                setTextColor(if (rx.hasWarning) warnColor else DatumTokens.PROVEN)
+                setTextColor(if (rx.hasWarning) warnColor else DatumTokens.SIGNAL)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = EntropicCastTheme.FONT_MEDIUM
                 setPadding(context.dp(8), 0, 0, 0)

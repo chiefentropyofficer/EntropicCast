@@ -77,7 +77,7 @@ object HandshakeTester {
             return
         }
         val effDlnaPort = if (dlnaPort in 1..65535) dlnaPort else 60099
-        emit("--- [1] DLNA / UPnP (http://${NetworkDiscovery.hostHeader(host, effDlnaPort)}/) ---")
+        emit("--- [1] DLNA / UPnP (http://${hostHeader(host, effDlnaPort)}/) ---")
         val dlnaServices = probeDlnaAndSoap(host, effDlnaPort, ::emit)
         if (dlnaServices.isEmpty()) {
             emit("[INFO] No UPnP services parsed from port $effDlnaPort.")
@@ -89,7 +89,7 @@ object HandshakeTester {
             onComplete("CANCELLED", buf.toString())
             return
         }
-        val host7000 = NetworkDiscovery.hostHeader(host, 7000)
+        val host7000 = hostHeader(host, 7000)
         emit("--- [2] AirPlay Control (port 7000) ---")
         rawRequest(host, 7000, "GET /server-info HTTP/1.1\r\nHost: $host7000\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n", "GET /server-info", ::emit)
         rawRequest(host, 7000, "GET /playback-info HTTP/1.1\r\nHost: $host7000\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n", "GET /playback-info", ::emit)
@@ -102,7 +102,7 @@ object HandshakeTester {
             onComplete("CANCELLED", buf.toString())
             return
         }
-        val host7100 = NetworkDiscovery.hostHeader(host, 7100)
+        val host7100 = hostHeader(host, 7100)
         emit("--- [3] AirPlay Mirroring (port 7100) ---")
         rawRequest(host, 7100, "GET /stream.xml HTTP/1.1\r\nHost: $host7100\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n", "GET /stream.xml", ::emit)
         rawRequest(host, 7100, "GET /server-info HTTP/1.1\r\nHost: $host7100\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n", "GET /server-info", ::emit)
@@ -115,7 +115,7 @@ object HandshakeTester {
             return
         }
         emit("--- [4] Dongle Portal (port 80) ---")
-        rawRequest(host, 80, "GET / HTTP/1.1\r\nHost: ${NetworkDiscovery.hostHeader(host, 80)}\r\nConnection: close\r\n\r\n", "GET /", ::emit, maxBytes = 600)
+        rawRequest(host, 80, "GET / HTTP/1.1\r\nHost: ${hostHeader(host, 80)}\r\nConnection: close\r\n\r\n", "GET /", ::emit, maxBytes = 600)
         emit("")
         emit("=== END HANDSHAKE DIAGNOSTIC ===")
 
@@ -137,7 +137,7 @@ object HandshakeTester {
     private data class UpnpService(val type: String, val controlUrl: String, val scpdUrl: String)
 
     private fun probeDlnaAndSoap(host: String, port: Int, emit: (String) -> Unit): List<UpnpService> {
-        val baseUrl = "http://${NetworkDiscovery.hostHeader(host, port)}"
+        val baseUrl = "http://${hostHeader(host, port)}"
         val xml = httpGetText("$baseUrl/", emit, "GET $baseUrl/") ?: return emptyList()
         emit("[XML] length=${xml.length}B | friendlyName=${tag(xml, "friendlyName") ?: "?"} | model=${tag(xml, "modelName") ?: "?"}")
 

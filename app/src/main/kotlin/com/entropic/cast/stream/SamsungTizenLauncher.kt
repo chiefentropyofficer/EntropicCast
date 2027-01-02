@@ -429,7 +429,7 @@ object SamsungTizenLauncher {
         val tokenParam = if (token.isNotBlank()) "&token=" + java.net.URLEncoder.encode(token, "UTF-8") else ""
         val path = "/api/v2/channels/samsung.remote.control?name=$nameB64$tokenParam"
         val req = "GET $path HTTP/1.1\r\n" +
-            "Host: ${com.entropic.cast.probe.NetworkDiscovery.hostHeader(host, port)}\r\n" +
+            "Host: ${com.entropic.cast.probe.hostHeader(host, port)}\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Key: $wsKey\r\n" +

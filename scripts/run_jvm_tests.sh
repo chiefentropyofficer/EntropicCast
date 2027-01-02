@@ -50,7 +50,7 @@ if [ -z "$AJAR" ] || [ ! -f "$AJAR" ]; then
   exit 2
 fi
 
-mkdir -p "$BUILD/stubs/com/entropic/cast" "$BUILD/main" "$BUILD/test"
+mkdir -p "$BUILD/stubs/com/entropic/cast"
 
 # --- generate the R stand-in from the real res/ inventory ---------------------
 gen_r() {

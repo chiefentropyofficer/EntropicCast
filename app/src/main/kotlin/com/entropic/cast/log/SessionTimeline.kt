@@ -329,6 +329,10 @@ object SessionTimeline {
                 }
                 batch.clear()
             } catch (_: InterruptedException) {
+                if (batch.isNotEmpty() || pendingDropped > 0L) {
+                    droppedEvents.addAndGet(batch.size.toLong() + pendingDropped)
+                    batch.clear()
+                }
                 return
             } catch (_: Throwable) {
                 // R6: the honest-accounting contract (Low-25) counts EVERY lost event —

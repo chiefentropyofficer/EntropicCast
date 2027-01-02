@@ -1256,11 +1256,13 @@ class MainActivity : Activity() {
         SessionTimeline.user("HOME_FEEDBACK", "feedback=${feedback.wireName} ir=${launch.ir.irHash}")
 
         if (feedback != VisualFeedback.CRISP) {
-            castHandler.stopAll("feedback:${feedback.wireName}")
             activeBrowserQrUrl = null
         }
 
         Thread({
+            if (feedback != VisualFeedback.CRISP) {
+                castHandler.stopAll("feedback:${feedback.wireName}")
+            }
             // R3-M16: the reset lives in postUi only — one throwable inside the huge
             // coordinator path killed this daemon thread BEFORE the reset ran, wedging
             // feedbackProcessing=true for the whole session (every later feedback tap
@@ -1428,6 +1430,7 @@ class MainActivity : Activity() {
                 // before the session started), so only the probe-refresh staleness check
                 // remains between the live capture session and the dispatched cast.
                 if (probeGen != pendingCaptureGen) {
+                    Thread({ runCatching { captureHub.release() } }, "capture-hub-cancel").apply { isDaemon = true; start() }
                     appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAPTURE", "Probe refreshed during consent — action cancelled"))
                     Toast.makeText(this, "Probe refreshed during consent — action cancelled", Toast.LENGTH_SHORT).show()
                 } else {

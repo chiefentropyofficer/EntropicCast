@@ -441,7 +441,13 @@ class LanReceiverScanner(
                 }
                 sb.toString()
             }.orEmpty()
-            FRIENDLY_NAME_RX.find(body)?.groupValues?.get(1)?.trim().orEmpty()
+            FRIENDLY_NAME_RX.find(body)?.groupValues?.get(1)?.trim()
+                ?.replace("&amp;", "&")
+                ?.replace("&lt;", "<")
+                ?.replace("&gt;", ">")
+                ?.replace("&quot;", "\"")
+                ?.replace("&apos;", "'")
+                .orEmpty()
         } catch (_: Throwable) {
             ""
         } finally {
@@ -483,6 +489,6 @@ class LanReceiverScanner(
     }
 
     companion object {
-        private val FRIENDLY_NAME_RX = Regex("<friendlyName>([^<]+)</friendlyName>", RegexOption.IGNORE_CASE)
+        private val FRIENDLY_NAME_RX = Regex("<(?:[\\w.-]+:)?friendlyName(?:\\s[^>]*)?>([^<]+)</(?:[\\w.-]+:)?friendlyName>", RegexOption.IGNORE_CASE)
     }
 }

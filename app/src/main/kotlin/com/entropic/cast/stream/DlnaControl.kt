@@ -52,7 +52,7 @@ class DlnaControl(
         val liveResolved = if (lastResolvedHost == targetHost) lastResolvedControlUrl else null
         val ctrlUrl = liveResolved?.takeIf { it.isNotBlank() }
             ?: controlUrlOverride?.takeIf { it.isNotBlank() }
-            ?: "http://${com.entropic.cast.probe.NetworkDiscovery.hostHeader(targetHost, targetPort)}/AVTransport/control"
+            ?: "http://${com.entropic.cast.probe.hostHeader(targetHost, targetPort)}/AVTransport/control"
         dlnaMonitor.postSoapLogged(
             ctrlUrl,
             "urn:schemas-upnp-org:service:AVTransport:1#Stop",
@@ -67,7 +67,7 @@ class DlnaControl(
         val liveResolved = if (lastResolvedHost == targetHost) lastResolvedControlUrl else null
         val ctrlUrl = liveResolved?.takeIf { it.isNotBlank() }
             ?: controlUrlOverride?.takeIf { it.isNotBlank() }
-            ?: "http://${com.entropic.cast.probe.NetworkDiscovery.hostHeader(targetHost, targetPort)}/AVTransport/control"
+            ?: "http://${com.entropic.cast.probe.hostHeader(targetHost, targetPort)}/AVTransport/control"
         Thread({
             dlnaMonitor.postSoapLogged(
                 ctrlUrl,
@@ -192,11 +192,11 @@ class DlnaControl(
                     ""
                 }
                 val port = getLocalPort()
-                val streamUrl = if (isRtsp) rtspUrl!! else "http://${com.entropic.cast.probe.NetworkDiscovery.hostHeader(phoneIp, port)}$path"
+                val streamUrl = if (isRtsp) rtspUrl!! else "http://${com.entropic.cast.probe.hostHeader(phoneIp, port)}$path"
                 val safeStreamUrl = xmlEscape(streamUrl)
                 val didlStreamUrl = xmlEscape(safeStreamUrl)
                 var ctrlUrl = ir.talk.avTransportControlUrl.takeIf { it.isNotBlank() }
-                    ?: "http://${com.entropic.cast.probe.NetworkDiscovery.hostHeader(targetHost, 60099)}/AVTransport/control"
+                    ?: "http://${com.entropic.cast.probe.hostHeader(targetHost, 60099)}/AVTransport/control"
                 lastResolvedHost = targetHost
                 lastResolvedControlUrl = ctrlUrl
 
@@ -527,10 +527,10 @@ class DlnaControl(
                 }
                 val resExtraAttrs = tsProfile?.didlResSizeAndDurationAttrs().orEmpty()
                 val port = getLocalPort()
-                val streamUrl = "http://${com.entropic.cast.probe.NetworkDiscovery.hostHeader(phoneIp, port)}$path"
+                val streamUrl = "http://${com.entropic.cast.probe.hostHeader(phoneIp, port)}$path"
                 val safeStreamUrl = xmlEscape(streamUrl)
                 val didlStreamUrl = xmlEscape(safeStreamUrl)
-                var ctrlUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://${com.entropic.cast.probe.NetworkDiscovery.hostHeader(targetHost, targetPort)}/AVTransport/control"
+                var ctrlUrl = controlUrlOverride?.takeIf { it.isNotBlank() } ?: "http://${com.entropic.cast.probe.hostHeader(targetHost, targetPort)}/AVTransport/control"
                 lastResolvedHost = targetHost
                 lastResolvedControlUrl = ctrlUrl
 

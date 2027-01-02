@@ -111,8 +111,9 @@ class AirPlayRtspClient(
             val respXml = readResponse(wire, "GET /stream.xml") ?: return@synchronized failSession(sock, "GET /stream.xml: no response")
             log(if (respXml.isOk) ProbeLevel.OK else ProbeLevel.WARN, "RTSP_XML", "GET /stream.xml -> ${respXml.statusLine}")
 
+            val uriHost = if (':' in host && !host.startsWith("[")) "[$host]" else host
             // --- STAGE 3: SETUP ---
-            wire.send("SETUP rtsp://$host/stream/video RTSP/1.0\r\n" +
+            wire.send("SETUP rtsp://$uriHost/stream/video RTSP/1.0\r\n" +
                 "CSeq: ${nextCseq()}\r\n" +
                 "Transport: RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=${AirPlayPorts.CONTROL};timing_port=${AirPlayPorts.TIMING}\r\n" +
                 "User-Agent: AirPlay/220.68\r\n\r\n")
@@ -126,7 +127,7 @@ class AirPlayRtspClient(
             synchronized(stateLock) { currentSessionId = sessionId }
 
             // --- STAGE 4: RECORD ---
-            wire.send("RECORD rtsp://$host/stream RTSP/1.0\r\n" +
+            wire.send("RECORD rtsp://$uriHost/stream RTSP/1.0\r\n" +
                 "CSeq: ${nextCseq()}\r\n" +
                 "Range: ntp=0.000000-\r\n" +
                 (if (sessionId.isNotEmpty()) "Session: $sessionId\r\n" else "") +
@@ -229,7 +230,8 @@ class AirPlayRtspClient(
                 try {
                     runCatching {
                         sock.soTimeout = 400
-                        wire.send("TEARDOWN rtsp://$host/stream RTSP/1.0\r\n" +
+                        val uriHost = if (':' in host && !host.startsWith("[")) "[$host]" else host
+                        wire.send("TEARDOWN rtsp://$uriHost/stream RTSP/1.0\r\n" +
                             "CSeq: $teardownCseq\r\n" +
                             (if (session.isNotEmpty()) "Session: $session\r\n" else "") +
                             "User-Agent: AirPlay/220.68\r\n\r\n")
