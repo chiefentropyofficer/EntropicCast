@@ -345,7 +345,24 @@ object LgWebOsLauncher {
         }
     }
 
-    private fun escapeJson(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    private fun escapeJson(s: String): String = buildString(s.length) {
+        for (ch in s) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                else -> if (ch.code < 0x20) {
+                    append("\\u%04x".format(ch.code))
+                } else {
+                    append(ch)
+                }
+            }
+        }
+    }
 
     private object TrustAllLgCert : X509TrustManager {
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}

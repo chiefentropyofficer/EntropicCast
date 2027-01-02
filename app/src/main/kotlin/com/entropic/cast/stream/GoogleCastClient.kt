@@ -354,7 +354,13 @@ class GoogleCastClient(
             plain.connect(InetSocketAddress(host, port), 5_000)
             plain.soTimeout = 0
             plain.tcpNoDelay = true
-            val tls = sslCtx.socketFactory.createSocket(plain, host, port, true) as SSLSocket
+            val tls = try {
+                sslCtx.socketFactory.createSocket(plain, host, port, true) as SSLSocket
+            } catch (t: Throwable) {
+                runCatching { plain.close() }
+                throw t
+            }
+            sslSocket = tls
             tls.startHandshake()
             // Bounded read timeout (delegated to the plain socket) so a silently-dead receiver that
             // stops PONGing becomes detectable; the reader thread treats the resulting
@@ -364,7 +370,6 @@ class GoogleCastClient(
             // of total silence. This matches Chromium's policy, but it IS a behavior change from
             // the pre-M-1 silent-forever socket.
             tls.soTimeout = HEARTBEAT_TIMEOUT_MS.toInt()
-            sslSocket = tls
             outStream = BufferedOutputStream(tls.outputStream, 8192)
             alive.set(true)
             SessionTimeline.state("CASTV2_TLS", "Connected TLS $host:$port cipher=${tls.session?.cipherSuite}", connId)

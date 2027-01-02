@@ -24,16 +24,21 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object WifiP2pMiracastScanner {
 
+    private data class SinkSnapshot(val names: List<String>, val foundAtMs: Long) {
+        fun isFresh(nowMs: Long, maxAgeMs: Long): Boolean = names.isNotEmpty() && (nowMs - foundAtMs) <= maxAgeMs
+    }
+
     private val scanning = AtomicBoolean(false)
-    @Volatile private var lastSinkNames: List<String> = emptyList()
-    @Volatile private var lastSinkFoundAtMs: Long = 0L
+    @Volatile private var lastSink: SinkSnapshot = SinkSnapshot(emptyList(), 0L)
 
     /** Returns true if a read-only Wi-Fi Direct / Miracast display sink was observed within [maxAgeMs]. */
     fun hasRecentWfdSink(maxAgeMs: Long = 60_000L): Boolean =
-        lastSinkNames.isNotEmpty() && (System.currentTimeMillis() - lastSinkFoundAtMs) <= maxAgeMs
+        lastSink.isFresh(System.currentTimeMillis(), maxAgeMs)
 
-    fun recentWfdSinkNames(maxAgeMs: Long = 60_000L): List<String> =
-        if (hasRecentWfdSink(maxAgeMs)) lastSinkNames else emptyList()
+    fun recentWfdSinkNames(maxAgeMs: Long = 60_000L): List<String> {
+        val snap = lastSink
+        return if (snap.isFresh(System.currentTimeMillis(), maxAgeMs)) snap.names else emptyList()
+    }
 
     /**
      * Clears remembered Wi-Fi Direct / Miracast sink peers (audit Low-25). Peer state is
@@ -43,8 +48,7 @@ object WifiP2pMiracastScanner {
      * Safe to call any time, including while a scan is in flight.
      */
     fun clearPeers() {
-        lastSinkNames = emptyList()
-        lastSinkFoundAtMs = 0L
+        lastSink = SinkSnapshot(emptyList(), 0L)
     }
 
     @SuppressLint("MissingPermission")
@@ -101,8 +105,7 @@ object WifiP2pMiracastScanner {
                                 val sinks = devices.filter { isLikelyDisplaySink(it) }
                                 val names = sinks.map { it.deviceName.ifBlank { "Unnamed" } }
                                 if (names.isNotEmpty()) {
-                                    lastSinkNames = names
-                                    lastSinkFoundAtMs = System.currentTimeMillis()
+                                    lastSink = SinkSnapshot(names, System.currentTimeMillis())
                                     runCatching { onSinksFound?.invoke(names) }
                                 }
                                 for (d in sinks) {

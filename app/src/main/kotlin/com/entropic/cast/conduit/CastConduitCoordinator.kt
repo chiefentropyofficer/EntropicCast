@@ -1151,7 +1151,8 @@ class CastConduitCoordinator(
             val finalReason = when (commitStatus) {
                 HealCommitStatus.RESET_DROPPED -> "Reset cleared the previous self-heal state — re-run probe to continue."
                 HealCommitStatus.TARGET_SWITCHED -> "Target switched during self-heal — ignoring stale result."
-                HealCommitStatus.COMMITTED -> reason
+                HealCommitStatus.ADOPTED,
+                HealCommitStatus.RE_MERGED -> reason
             }
             SessionTimeline.state("SELF_HEAL", "STOP status=${healResult.status.name} commit=$commitStatus reason=$finalReason")
             log(ProbeLevel.FAIL, "SELF_HEAL", finalReason)

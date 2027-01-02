@@ -77,7 +77,6 @@ object QrMatrixEncoder {
         placeDataBits(size, finalCodewords, baseModules, isFunction)
 
         // Pick mask (0..7) with lowest penalty score per ISO/IEC 18004
-        var bestMask = 0
         var bestPenalty = Int.MAX_VALUE
         var bestModules = baseModules
         for (mask in 0..7) {
@@ -87,7 +86,6 @@ object QrMatrixEncoder {
             val pen = computePenalty(size, masked)
             if (pen < bestPenalty) {
                 bestPenalty = pen
-                bestMask = mask
                 bestModules = masked
             }
         }

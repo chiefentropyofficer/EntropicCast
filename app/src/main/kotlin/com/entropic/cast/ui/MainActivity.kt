@@ -974,6 +974,8 @@ class MainActivity : Activity() {
     ) {
         val clean = host.trim()
         if (clean.isEmpty() || clean == "0.0.0.0" || clean == "255.255.255.255" || clean.any { it.isWhitespace() }) {
+            probingNow = false
+            refreshPrimaryButton()
             Toast.makeText(this, "Enter or pick a valid display IP first", Toast.LENGTH_SHORT).show()
             return
         }
@@ -1389,7 +1391,6 @@ class MainActivity : Activity() {
             return
         }
         val perm = ScreenCapturePermission(resultCode, data)
-        statusLabel.text = "Starting screen capture..."
         // Start ScreenCaptureService + MediaProjection off the UI thread so latch wait never deadlocks!
         // R3-H3: action == null means the request was superseded (probe refresh or a
         // duplicate grant) — the hub session is already running from the first grant,
@@ -1399,6 +1400,7 @@ class MainActivity : Activity() {
             SessionTimeline.state("CAPTURE_RESULT_DROPPED", "superseded grant ignored (hub left running for the live cast)")
             return
         }
+        statusLabel.text = "Starting screen capture..."
         Thread({
             val started = captureHub.startSession(perm)
             postUi {
@@ -1679,9 +1681,11 @@ class MainActivity : Activity() {
         onOsWifiLinkSynced(wifiManager.inspectActiveWifiLink(), fromCallback = false)
         if (castHandler.isRunning(mode) || castHandler.pendingMode() == mode) {
             SessionTimeline.setButton("${mode.label}:STOP")
-            castHandler.stopMode(mode, "${mode.label} manual stop")
-            captureHub.release()
             Toast.makeText(this, "Stopping ${mode.label}...", Toast.LENGTH_SHORT).show()
+            Thread({
+                castHandler.stopMode(mode, "${mode.label} manual stop")
+                captureHub.release()
+            }, "manual-lane-stop").apply { isDaemon = true; start() }
             return
         }
         val host = settingsPane.getHostText()

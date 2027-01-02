@@ -466,6 +466,7 @@ class CastLauncher(
             var responder: AirPlayTimingResponder? = null
             var mirrorNtp: AirPlayTimingResponder? = null
             var mirror: ClassicMirrorClient.MirrorLink? = null
+            val sessionRef = java.util.concurrent.atomic.AtomicReference<AirPlaySession?>(null)
             try {
                 Thread.sleep(350)
                 if (!ticket.stillValid) return@Thread
@@ -537,7 +538,6 @@ class CastLauncher(
                     r.stop(); mn.stop()
                     return@Thread
                 }
-                val sessionRef = java.util.concurrent.atomic.AtomicReference<AirPlaySession?>(null)
                 val link = mirrorClient.start(host, port = mirrorPort, latencyMs = mirrorLatencyMs) { reason ->
                     sessionRef.get()?.onTransportLost(reason)
                 }
@@ -611,6 +611,7 @@ class CastLauncher(
         Thread({
             var mirrorNtp: AirPlayTimingResponder? = null
             var mirrorLink: ClassicMirrorClient.MirrorLink? = null
+            val sessionRef = java.util.concurrent.atomic.AtomicReference<DynamicAirPlaySession?>(null)
             try {
                 Thread.sleep(250)
                 if (!ticket.stillValid) return@Thread
@@ -629,7 +630,6 @@ class CastLauncher(
                 }
 
                 val localIp = streamServer.getLocalIpAddressForTarget(host)
-                val sessionRef = java.util.concurrent.atomic.AtomicReference<DynamicAirPlaySession?>(null)
                 val res = dynClient.connectAndNegotiate(
                     host = host,
                     rtspPort = ir.talk.rtspPort,

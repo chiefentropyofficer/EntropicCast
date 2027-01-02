@@ -114,6 +114,7 @@ object SamsungTizenLauncher {
                         // R6: reassemble fragmented text messages (RFC 6455 §5.4) — the
                         // old reader matched on the first TEXT fragment only.
                         if (frame.opcode == WebSocketServerUtil.OPCODE_TEXT) {
+                            if (pendingText != null) break // RFC 6455 §5.4: interleaved TEXT frame
                             pendingText = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
                             pendingTextBytes = frame.payload.size
                         } else {
@@ -214,6 +215,10 @@ object SamsungTizenLauncher {
                             // TV that split its ms.channel.connect reply yielded partial
                             // JSON and the pairing timed out.
                             if (frame.opcode == WebSocketServerUtil.OPCODE_TEXT) {
+                                if (pendingText != null) {
+                                    SessionTimeline.rx("TIZEN_WS", "interleaved TEXT frame during fragmentation — closing channel", connId)
+                                    break
+                                }
                                 pendingText = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
                                 pendingTextBytes = frame.payload.size
                             } else {
@@ -317,7 +322,7 @@ object SamsungTizenLauncher {
                             val txt = if (frame.fin) {
                                 String(frame.payload, Charsets.UTF_8)
                             } else {
-                                if (frame.payload.size > 262_144) break
+                                if (frame.payload.size > MAX_WS_MESSAGE_BYTES) break
                                 ackPending = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
                                 continue
                             }
@@ -329,7 +334,7 @@ object SamsungTizenLauncher {
                         }
                         WebSocketServerUtil.OPCODE_CONTINUATION -> {
                             val buf = ackPending ?: break
-                            if (buf.size() + frame.payload.size > 262_144) break
+                            if (buf.size() + frame.payload.size > MAX_WS_MESSAGE_BYTES) break
                             buf.write(frame.payload)
                             if (frame.fin) {
                                 val txt = buf.toString("UTF-8")

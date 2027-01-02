@@ -554,8 +554,14 @@ class AirPlayUdpStreamer(
             runCatching { codec?.release() }
             runCatching { inputSurface?.release() }
             // D5: drain/join writer BEFORE closing TCP 7100; force-close only if kernel write wedges past grace period.
-            writer?.closeAndJoin(graceMs = 800L) { run.onCloseTransport?.invoke() }
-            run.onCloseTransport?.invoke()
+            val transportClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+            val closeTransportOnce = {
+                if (transportClosed.compareAndSet(false, true)) {
+                    run.onCloseTransport?.invoke()
+                }
+            }
+            writer?.closeAndJoin(graceMs = 800L, onForceClose = closeTransportOnce)
+            closeTransportOnce()
             runCatching { socket?.close() }
             pool.clear()
             synchronized(startLock) {

@@ -376,7 +376,7 @@ class AirPlayRtspClient(
             if (activeSocket === sock) {
                 activeSocket = null
                 activeWire = null
-                connected = false
+                connected.set(false)
             }
         }
         runCatching { sock?.close() }

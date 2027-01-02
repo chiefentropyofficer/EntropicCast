@@ -259,10 +259,10 @@ class DlnaMonitor(
                 runCatching {
                     while (monitoring.get() && sessionGen.get() == myGen && !ss.isClosed) {
                         val sock = runCatching { ss.accept() }.getOrNull() ?: break
-                        Thread({ handleNotify(sock, connId) }, "dlna-notify").apply {
-                            isDaemon = true
-                            start()
-                        }
+                        val dispatched = runCatching {
+                            executor.execute { handleNotify(sock, connId) }
+                        }.isSuccess
+                        if (!dispatched) runCatching { sock.close() }
                     }
                 }
             }

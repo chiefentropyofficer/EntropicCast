@@ -160,7 +160,7 @@ object HandshakeTester {
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body><u:GetProtocolInfo xmlns:u="$safeType"/></s:Body>
 </s:Envelope>"""
-            soapPost(url, "${cm.type}#GetProtocolInfo", body, "SOAP ConnectionManager#GetProtocolInfo", emit, maxBytes = 2400)
+            soapPost(url, "${cm.type}#GetProtocolInfo", body, "SOAP ConnectionManager#GetProtocolInfo", emit, maxChars = 2400)
         }
 
         services.firstOrNull { it.type.contains("AVTransport", ignoreCase = true) }?.let { avt ->
@@ -170,7 +170,7 @@ object HandshakeTester {
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body><u:GetTransportInfo xmlns:u="$safeType"><InstanceID>0</InstanceID></u:GetTransportInfo></s:Body>
 </s:Envelope>"""
-            soapPost(url, "${avt.type}#GetTransportInfo", body, "SOAP AVTransport#GetTransportInfo", emit, maxBytes = 1200)
+            soapPost(url, "${avt.type}#GetTransportInfo", body, "SOAP AVTransport#GetTransportInfo", emit, maxChars = 1200)
         }
         return services
     }

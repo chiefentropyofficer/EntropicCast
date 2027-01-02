@@ -888,8 +888,10 @@ object CastBridgeRuntime {
         // flag ONLY while this start's token still owns the slot: a stop (or a newer
         // start that took over) may have replaced the slot since, and an unconditional
         // clear would open the NEWER start's consent window to a third start.
-        if (pendingStartToken == startToken) {
-            startIntentInFlight.set(false)
+        synchronized(lock) {
+            if (pendingStartToken == startToken) {
+                startIntentInFlight.set(false)
+            }
         }
         // M-22: a stop that already landed cancels this start before it touches the
         // arbiter or publishes PROBING — the stop path owns the state from here on.
@@ -1063,20 +1065,30 @@ object CastBridgeRuntime {
     }
 
     private fun scheduleTransmissionVerification(context: Context) {
-        cancelVerify()
-        val r = Runnable {
-            val alive = castHandler?.activeMode() != null
-            if (alive && state.phase == CastBridgeContract.PHASE_CASTING) {
-                updateState(context) {
-                    it.copy(verifiedLive = true)
+        val myEpoch = epochGate.current()
+        synchronized(lock) {
+            cancelVerifyLocked()
+            val r = Runnable {
+                if (!epochGate.isCurrent(myEpoch)) return@Runnable
+                val alive = castHandler?.activeMode() != null
+                if (alive && state.phase == CastBridgeContract.PHASE_CASTING) {
+                    updateState(context) {
+                        it.copy(verifiedLive = true)
+                    }
                 }
             }
+            verifyRunnable = r
+            mainHandler.postDelayed(r, 2200L)
         }
-        verifyRunnable = r
-        mainHandler.postDelayed(r, 2200L)
     }
 
     private fun cancelVerify() {
+        synchronized(lock) {
+            cancelVerifyLocked()
+        }
+    }
+
+    private fun cancelVerifyLocked() {
         verifyRunnable?.let { mainHandler.removeCallbacks(it) }
         verifyRunnable = null
     }
@@ -1110,8 +1122,10 @@ object CastBridgeRuntime {
         // R4-4: a stop consumes any start intent still awaiting its consent grant —
         // the in-flight refusal must not outlive the cast it was guarding, and a late
         // grant for the stopped intent is dropped by the M-22 gate below anyway.
-        startIntentInFlight.set(false)
-        pendingStartToken = 0L
+        synchronized(lock) {
+            startIntentInFlight.set(false)
+            pendingStartToken = 0L
+        }
         cancelVerify()
         runCatching { castHandler?.stopAll(reason) }
         runCatching { captureHub?.release() }

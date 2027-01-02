@@ -781,33 +781,17 @@ class AirPlayDynamicClient(
         return RtspResp(code, statusLine, headers, body)
     }
 
-    /** Transparently switches between clear TCP and HAP ChaCha20-Poly1305 framed RTSP I/O. */
+    /** Clear-TCP RTSP control-channel I/O wrapper. */
     private class ControlWire(sock: Socket) {
         private val rawIn: InputStream = BufferedInputStream(sock.getInputStream(), 4096)
         private val rawOut: OutputStream = sock.getOutputStream()
-        private var hap: AirPlayOpenCrypto.HapChannel? = null
-        private var decBuf: ByteArray = ByteArray(0)
-        private var decPos: Int = 0
 
         fun write(bytes: ByteArray) {
-            val ch = hap
-            if (ch != null) {
-                ch.writeEncrypted(rawOut, bytes)
-            } else {
-                rawOut.write(bytes)
-                rawOut.flush()
-            }
+            rawOut.write(bytes)
+            rawOut.flush()
         }
 
-        private fun readByte(): Int {
-            val ch = hap ?: return rawIn.read()
-            if (decPos >= decBuf.size) {
-                val block = ch.readEncryptedBlock(rawIn) ?: return -1
-                decBuf = block
-                decPos = 0
-            }
-            return decBuf[decPos++].toInt() and 0xFF
-        }
+        private fun readByte(): Int = rawIn.read()
 
         fun readLine(maxBytes: Int = 65_536): ByteArray? {
             val buf = ByteArrayOutputStream(128)
