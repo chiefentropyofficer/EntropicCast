@@ -127,6 +127,7 @@ object MediaPipelineBank : FeatureConstructorBank {
         ),
 
         // --- Surface S3 (Browser DOM): EntropicDirect v2 HD Bitmap & Ultra-Compat MJPEG ---
+        // Recipe ID retains "_WEBP_" for persisted chamber/blueprint compatibility; v2 runner sends JPEG only.
         CastRecipe(
             id = "ENC_DIRECT_HD_WEBP_SETTLE",
             slot = CastSlot.VIDEO,

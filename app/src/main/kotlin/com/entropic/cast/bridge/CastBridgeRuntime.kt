@@ -744,18 +744,8 @@ object CastBridgeRuntime {
                         fixLabel = "Retry"
                     )
                 }
-                // TTL takeover: force-clear the abandoned intent's flag, then re-CAS so two
-                // racing takeovers still resolve to exactly one winner.
-                startIntentInFlight.set(false)
-                if (!startIntentInFlight.compareAndSet(false, true)) {
-                    return errorBundle(
-                        code = "START_ALREADY_PENDING",
-                        title = "Cast Start Already In Progress",
-                        explanation = "A cast start is still waiting for the screen-capture prompt. Answer or dismiss the prompt (or stop the cast), then tap Cast again.",
-                        fixAction = CastBridgeContract.FIX_RETRY,
-                        fixLabel = "Retry"
-                    )
-                }
+                // TTL takeover: lock is already held, so we directly claim the abandoned
+                // intent's consent window and update pendingStartAtMs below.
                 startTakenOver = true
             } else {
                 startTakenOver = false
