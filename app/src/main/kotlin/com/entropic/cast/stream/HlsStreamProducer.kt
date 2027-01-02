@@ -420,7 +420,7 @@ class HlsStreamProducer(
                         // path; the normal in-window IDR cut keeps every segment inside the
                         // declared window, and audio never exceeds target by more than a frame.
                         val cutPolicy = SegmentCutPolicy(segTargetMs, holdBoundFrames = fps * 2)
-                        val overtimeHold = ArrayList<Triple<ByteArray, Long, Boolean>>()
+                        var overtimeHoldCount = 0
 
                         fun finalizeSegment() {
                             if (segFrames <= 0) return
@@ -529,7 +529,7 @@ class HlsStreamProducer(
                                                 SegmentCutPolicy.Plan.MUX -> {}
                                                 SegmentCutPolicy.Plan.HOLD -> {
                                                     muxThisAu = false
-                                                    overtimeHold.add(Triple(nalData, explicitPts, isKey))
+                                                    overtimeHoldCount++
                                                 }
                                                 SegmentCutPolicy.Plan.CUT_THEN_MUX -> finalizeSegment()
                                                 SegmentCutPolicy.Plan.CUT_DROP_HELD_THEN_MUX -> {
@@ -539,28 +539,28 @@ class HlsStreamProducer(
                                                     // any position) yields undecodable AUs and, ahead of the
                                                     // anchor, starts the segment with non-key AUs. This IDR
                                                     // anchors the new segment.
-                                                    if (overtimeHold.isNotEmpty()) {
+                                                    if (overtimeHoldCount > 0) {
                                                         SessionTimeline.state(
                                                             "HLS_CUT",
-                                                            "forced cut: dropped ${overtimeHold.size} held pre-IDR AUs at segment boundary"
+                                                            "forced cut: dropped $overtimeHoldCount held pre-IDR AUs at segment boundary"
                                                         )
-                                                        overtimeHold.clear()
+                                                        overtimeHoldCount = 0
                                                     }
                                                     finalizeSegment()
                                                 }
                                                 SegmentCutPolicy.Plan.DROP_HELD_THEN_MUX -> {
                                                     // Segment already cut at the hold bound: these pre-IDR
                                                     // AUs are orphaned mid-GOP frames — drop.
-                                                    overtimeHold.clear()
+                                                    overtimeHoldCount = 0
                                                 }
                                                 SegmentCutPolicy.Plan.CUT_DROP_HELD_KEEP_HOLDING -> {
                                                     // No IDR within the ~2s bound: drop held mid-GOP frames,
                                                     // cut, and keep holding so the next segment stays empty
                                                     // until a keyframe starts it.
-                                                    overtimeHold.clear()
+                                                    overtimeHoldCount = 0
                                                     finalizeSegment()
                                                 }
-                                                SegmentCutPolicy.Plan.DROP_HELD_KEEP_HOLDING -> overtimeHold.clear()
+                                                SegmentCutPolicy.Plan.DROP_HELD_KEEP_HOLDING -> overtimeHoldCount = 0
                                             }
                                             if (muxThisAu) {
                                                 if (isKey) muxer.writePatAndPmt()
@@ -596,7 +596,7 @@ class HlsStreamProducer(
                             putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
                         }
                         val cutPolicy = SegmentCutPolicy(segTargetMs, holdBoundFrames = fps * 2)
-                        val heldAus = ArrayList<Pair<ByteArray, Boolean>>()
+                        var heldAusCount = 0
 
                         fun finalizeSegment() {
                             if (segFrames <= 0) return
@@ -688,7 +688,7 @@ class HlsStreamProducer(
                                                     SegmentCutPolicy.Plan.MUX -> {}
                                                     SegmentCutPolicy.Plan.HOLD -> {
                                                         muxThisAu = false
-                                                        heldAus.add(nalData to isKey)
+                                                        heldAusCount++
                                                     }
                                                     SegmentCutPolicy.Plan.CUT_THEN_MUX -> finalizeSegment()
                                                     SegmentCutPolicy.Plan.CUT_DROP_HELD_THEN_MUX -> {
@@ -696,21 +696,21 @@ class HlsStreamProducer(
                                                         // held frames and DROP them (old-GOP P-frames are
                                                         // undecodable in the new segment); this IDR anchors
                                                         // the new segment.
-                                                        if (heldAus.isNotEmpty()) {
+                                                        if (heldAusCount > 0) {
                                                             SessionTimeline.state(
                                                                 "HLS_CUT",
-                                                                "forced cut: dropped ${heldAus.size} held pre-IDR AUs at segment boundary"
+                                                                "forced cut: dropped $heldAusCount held pre-IDR AUs at segment boundary"
                                                             )
-                                                            heldAus.clear()
+                                                            heldAusCount = 0
                                                         }
                                                         finalizeSegment()
                                                     }
-                                                    SegmentCutPolicy.Plan.DROP_HELD_THEN_MUX -> heldAus.clear()
+                                                    SegmentCutPolicy.Plan.DROP_HELD_THEN_MUX -> heldAusCount = 0
                                                     SegmentCutPolicy.Plan.CUT_DROP_HELD_KEEP_HOLDING -> {
-                                                        heldAus.clear()
+                                                        heldAusCount = 0
                                                         finalizeSegment()
                                                     }
-                                                    SegmentCutPolicy.Plan.DROP_HELD_KEEP_HOLDING -> heldAus.clear()
+                                                    SegmentCutPolicy.Plan.DROP_HELD_KEEP_HOLDING -> heldAusCount = 0
                                                 }
                                                 if (muxThisAu) {
                                                     if (isKey) muxer.writePatAndPmt()

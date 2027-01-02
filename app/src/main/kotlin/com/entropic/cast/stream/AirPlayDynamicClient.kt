@@ -514,7 +514,6 @@ class AirPlayDynamicClient(
     private data class PairingOutcome(
         val ok: Boolean,
         val sharedSecret: ByteArray? = null,
-        val hapChannel: AirPlayOpenCrypto.HapChannel? = null,
         val tryHapFallback: Boolean = false,
         val drmWall: Boolean = false,
         val detail: String = ""
@@ -667,14 +666,10 @@ class AirPlayDynamicClient(
             return PairingOutcome(false, detail = "HAP M4 server proof mismatch")
         }
 
-        val ctrlSalt = "Control-Salt".toByteArray(Charsets.US_ASCII)
-        val writeKey = AirPlayOpenCrypto.hkdfSha512(srp.sessionKeyK, ctrlSalt, "Control-Write-Encryption-Key".toByteArray(Charsets.US_ASCII), 32)
-        val readKey = AirPlayOpenCrypto.hkdfSha512(srp.sessionKeyK, ctrlSalt, "Control-Read-Encryption-Key".toByteArray(Charsets.US_ASCII), 32)
         val shared32 = srp.sessionKeyK.copyOf(32)
         return PairingOutcome(
             ok = true,
             sharedSecret = shared32,
-            hapChannel = AirPlayOpenCrypto.HapChannel(writeKey, readKey),
             detail = "hap_ok"
         )
     }
@@ -793,12 +788,6 @@ class AirPlayDynamicClient(
         private var hap: AirPlayOpenCrypto.HapChannel? = null
         private var decBuf: ByteArray = ByteArray(0)
         private var decPos: Int = 0
-
-        fun upgradeToHap(channel: AirPlayOpenCrypto.HapChannel) {
-            hap = channel
-            decBuf = ByteArray(0)
-            decPos = 0
-        }
 
         fun write(bytes: ByteArray) {
             val ch = hap
