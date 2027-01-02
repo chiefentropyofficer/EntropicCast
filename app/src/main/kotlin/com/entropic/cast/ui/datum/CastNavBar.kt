@@ -86,7 +86,7 @@ object CastNavBar {
 
             cell.addView(TextView(context).apply {
                 text = slot.label
-                textSize = 10f
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10f)
                 maxLines = 1
                 setTextColor(tint)
                 gravity = Gravity.CENTER

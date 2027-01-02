@@ -646,7 +646,7 @@ object DirectFrameWsRunner {
                     SessionTimeline.tx(
                         "WS_DIRECT_STAT",
                         "fps=${"%.1f".format(Locale.US, fps)} full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames skip=$skippedStaticFrames " +
-                            "codec=${if ((PREFER_WEBP_ENCODING && clientSupportsWebp.get())) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} " +
+                            "codec=${if (PREFER_WEBP_ENCODING && clientSupportsWebp.get()) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} " +
                             "tvDecMs=${pacing.lastTvDecodeMs} q=${pacing.quality} inFlight=${pacing.currentInFlight()}/${pacing.maxInFlight} " +
                             "mbps=${"%.2f".format(Locale.US, mbps)} dim=${capW}x${capH}",
                         connId
@@ -685,7 +685,7 @@ object DirectFrameWsRunner {
             val totalSent = txFullFrames + txTileFrames
             SessionTimeline.state(
                 "WS_DIRECT_CLOSE",
-                "remote=$remote frames=$totalSent (full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames) codec=${if ((PREFER_WEBP_ENCODING && clientSupportsWebp.get())) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} bytes=$txBytesTotal",
+                "remote=$remote frames=$totalSent (full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames) codec=${if (PREFER_WEBP_ENCODING && clientSupportsWebp.get()) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} bytes=$txBytesTotal",
                 connId
             )
             onLog(

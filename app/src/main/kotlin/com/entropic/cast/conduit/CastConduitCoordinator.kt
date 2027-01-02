@@ -993,8 +993,8 @@ class CastConduitCoordinator(
             }
             triedIrHashes += launch.ir.irHash
             attemptLedger += record
-            activeDeck = activeDeck.mapIndexed { idx, e ->
-                if (idx == launch.deckIndex || e.ir.irHash == launch.ir.irHash) {
+            activeDeck = activeDeck.map { e ->
+                if (e.adapter.adapterKey == launch.adapter.adapterKey || e.ir.irHash == launch.ir.irHash) {
                     e.copy(status = failedStatus, lastDiagnosis = analysis.summary)
                 } else e
             }
@@ -1625,7 +1625,9 @@ class CastConduitCoordinator(
         SessionTimeline.state("CONDUIT_ROLLBACK", msg)
         log(ProbeLevel.OK, "CONDUIT_ROLLBACK", msg)
         synchronized(lock) {
-            if (targetGen != myGen) return ConduitRollbackResult.Restored(uiSnapshotLocked())
+            if (targetGen != myGen) {
+                return ConduitRollbackResult.Refused("Target changed while rolling back previous adapter")
+            }
             conduitRev++
             lastSealed = restored
             lastHasPrev = CastAdapterStore.hasPrevious(context, fp)
@@ -1637,13 +1639,11 @@ class CastConduitCoordinator(
         val myGen: Long
         val fp: String
         val vec: SinkVector
-        val existingBox: SinkGlovebox
         synchronized(lock) {
             val v = lastVector ?: return null
             myGen = targetGen
             fp = v.fingerprint
             vec = v
-            existingBox = lastGlovebox ?: SinkGloveboxStore.load(context, v.fingerprint)
             // R5-17: bump the reset counter in the FIRST lock section, BEFORE the file
             // clears — a heal committing in the gap between the clears and the second
             // section used to see the old count, ADOPT, and persist pre-reset deltas
@@ -1651,29 +1651,27 @@ class CastConduitCoordinator(
             chamberResetCount++
         }
         val cleanChamber = CastEliminationChamber.clear(context, fp)
-        val cleanBox = SinkGlovebox(
-            fingerprint = fp,
-            avTransportControlUrl = vec.avTransportControlUrl,
-            connectionManagerControlUrl = vec.connectionManagerControlUrl,
-            avTransportEventSubUrl = vec.avTransportEventSubUrl,
-            tizenAuthToken = existingBox.tizenAuthToken,
-            webOsClientKey = existingBox.webOsClientKey,
-            castCustomAppId = existingBox.castCustomAppId,
-            updatedAtMs = System.currentTimeMillis()
-        )
-        // Intentional FULL-STATE reset (not a merge): the user explicitly asked to clear the
-        // chamber, so this single atomic write wins without wiping pairing keys on disk first.
-        val savedBox = SinkGloveboxStore.save(context, cleanBox)
-        if (!savedBox) {
-            log(ProbeLevel.WARN, "CONDUIT_CHAMBER", "Failed to persist reset glovebox for $fp")
+        // Intentional FULL-STATE reset (preserving any concurrently saved pairing keys):
+        // applyAndSave serializes under the sidecar file lock and reads the latest disk state.
+        val cleanBox = SinkGloveboxStore.applyAndSave(context, fp) { latest ->
+            SinkGlovebox(
+                fingerprint = fp,
+                avTransportControlUrl = vec.avTransportControlUrl,
+                connectionManagerControlUrl = vec.connectionManagerControlUrl,
+                avTransportEventSubUrl = vec.avTransportEventSubUrl,
+                tizenAuthToken = latest.tizenAuthToken,
+                webOsClientKey = latest.webOsClientKey,
+                castCustomAppId = latest.castCustomAppId,
+                updatedAtMs = System.currentTimeMillis()
+            )
         }
-        SessionTimeline.state("CONDUIT_CHAMBER", "fp=$fp reset=true gloveboxReset=$savedBox pairingPreserved=true")
+        SessionTimeline.state("CONDUIT_CHAMBER", "fp=$fp reset=true gloveboxReset=true pairingPreserved=true")
         log(ProbeLevel.INFO, "CONDUIT_CHAMBER", "Cleared chamber quarantines & self-heal overrides for $fp (kept TV pairing keys)")
         synchronized(lock) {
             if (targetGen != myGen) return uiSnapshotLocked()
             conduitRev++
             lastChamber = cleanChamber
-            if (savedBox) lastGlovebox = cleanBox
+            lastGlovebox = cleanBox
             triedIrHashes.clear()
             attemptLedger.clear()
             sessionHealPass = 0

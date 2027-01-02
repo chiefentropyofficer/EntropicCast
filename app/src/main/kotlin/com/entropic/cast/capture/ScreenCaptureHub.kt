@@ -436,10 +436,6 @@ class ScreenCaptureHub(private val context: Context) {
                 CaptureOwnership.PROCESS.release(sessionId)
                 ScreenCaptureService.stop(context)
             }
-        } else {
-            synchronized(CaptureOwnership.PROCESS.transitionLock) {
-                ScreenCaptureService.stop(context)
-            }
         }
         SessionTimeline.state("CAPTURE_HUB_STOP", "Shared MediaProjection released", connId)
     }

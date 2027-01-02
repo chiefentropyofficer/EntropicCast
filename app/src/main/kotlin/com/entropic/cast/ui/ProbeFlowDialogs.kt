@@ -697,7 +697,9 @@ object ProbeFlowDialogs {
                 setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
                 setTextIsSelectable(true)
             })
-            val mjpegUrl = "${shortUrl.substringBeforeLast('/')}/live.mjpeg"
+            val schemeEnd = shortUrl.indexOf("://").let { if (it >= 0) it + 3 else 0 }
+            val mjpegBase = if (shortUrl.indexOf('/', schemeEnd) >= 0) shortUrl.substringBeforeLast('/') else shortUrl.trimEnd('/')
+            val mjpegUrl = "$mjpegBase/live.mjpeg"
             urlCol.addView(TextView(context).apply {
                 text = "Zero-JS fallback: $mjpegUrl"
                 setTextColor(DatumTokens.INK_SECONDARY)

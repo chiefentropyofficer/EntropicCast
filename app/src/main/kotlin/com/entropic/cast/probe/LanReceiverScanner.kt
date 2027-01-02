@@ -130,7 +130,7 @@ class LanReceiverScanner(
                         entry.services += label
                         if (rec.port > 0) {
                             entry.ports += rec.port
-                            if ((rec.serviceType == "_airplay._tcp" || rec.serviceType == "_raop._tcp") && entry.airPlayPort == 0) {
+                            if (rec.serviceType == "_airplay._tcp" || (rec.serviceType == "_raop._tcp" && entry.airPlayPort == 0)) {
                                 entry.airPlayPort = rec.port
                             }
                         }
@@ -238,7 +238,7 @@ class LanReceiverScanner(
             entry.services += label
             if (info.port > 0) {
                 entry.ports += info.port
-                if ((label == ReceiverLabels.AIRPLAY || label == ReceiverLabels.RAOP) && entry.airPlayPort == 0) {
+                if (label == ReceiverLabels.AIRPLAY || (label == ReceiverLabels.RAOP && entry.airPlayPort == 0)) {
                     entry.airPlayPort = info.port
                 }
             }

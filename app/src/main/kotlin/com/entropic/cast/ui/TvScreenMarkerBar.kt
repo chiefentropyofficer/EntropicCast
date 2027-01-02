@@ -51,7 +51,7 @@ object TvScreenMarkerBar {
             fontFeatureSettings = "tnum"
             setSingleLine(true)
             background = DatumDrawables.recessedWell(context)
-            setPadding(context.dp(8), dp(context, 6), context.dp(8), dp(context, 6))
+            setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6))
             layoutParams = LinearLayout.LayoutParams(context.dp(88), LinearLayout.LayoutParams.WRAP_CONTENT)
         }
         headerRow.addView(kbInput)

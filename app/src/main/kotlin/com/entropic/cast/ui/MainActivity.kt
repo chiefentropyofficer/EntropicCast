@@ -1112,6 +1112,10 @@ class MainActivity : Activity() {
             is PendingCaptureAction.ManualAirPlay -> {
                 activeLaunch = null
                 activeBrowserQrUrl = null
+                if (homeStage == HomeStage.FEEDBACK || homeStage == HomeStage.SEALED_ACTIVE) {
+                    homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
+                    refreshHomeStage()
+                }
                 claimUiCastArbiter()
                 val claimToken = ActiveCastArbiter.PROCESS.currentClaimTokenOf("ui")
                 val ok = castLauncher.startCast(
@@ -1363,6 +1367,7 @@ class MainActivity : Activity() {
 
     private fun stopCastingCompletely(reason: String) {
         SessionTimeline.setButton("STOP_CAST")
+        probeGen++
         // R8-L14: stopAll/release join the EGL pacer teardown (up to ~1.5 s) and the Cast
         // engine stop threads (up to ~1.2 s) — run them on a worker exactly like the
         // bridge's CastStopReceiver lane does, instead of freezing the main thread for up
@@ -1722,6 +1727,11 @@ class MainActivity : Activity() {
             return
         }
         activeLaunch = null
+        activeBrowserQrUrl = null
+        if (homeStage == HomeStage.FEEDBACK || homeStage == HomeStage.SEALED_ACTIVE) {
+            homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
+            refreshHomeStage()
+        }
         // R3-M12: AUDIT polls the same AVTransport control endpoints as the HLS/TS lanes —
         // without the probe-resolved URL it falls back to the Andowl-default :60099 and
         // misreports every non-Andowl receiver (the M-17 fix ended one gate short of here).

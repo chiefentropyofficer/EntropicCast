@@ -201,9 +201,6 @@ class AuditRunner(
         }
     }
 
-    private fun readLimitedUtf8(stream: InputStream, maxChars: Int): String =
-        com.entropic.cast.diag.readLimitedUtf8(stream, maxChars)
-
     private fun mirror(host: String) {
         val bootClock = { SystemClock.elapsedRealtimeNanos() }
         val rtspResponder = AirPlayTimingResponder(

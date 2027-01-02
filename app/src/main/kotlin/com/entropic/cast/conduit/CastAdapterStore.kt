@@ -423,7 +423,10 @@ object CastAdapterStore {
             val dir = dst.parentFile ?: return false
             dir.mkdirs()
             tmp = File.createTempFile("${dst.name}.", ".tmp", dir)
-            tmp.writeText(content, Charsets.UTF_8)
+            java.io.FileOutputStream(tmp).use { fos ->
+                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.fd.sync()
+            }
             if (tmp.renameTo(dst)) {
                 tmp = null
                 true

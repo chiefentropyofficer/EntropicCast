@@ -1024,7 +1024,7 @@ object CastBridgeRuntime {
                                     verifiedLive = false
                                 )
                             }
-                            scheduleTransmissionVerification(context)
+                            scheduleTransmissionVerification(context, startToken)
                         }
                     } else {
                         // The consent Intent was consumed by this failed start; drop it so the
@@ -1077,8 +1077,7 @@ object CastBridgeRuntime {
         }
     }
 
-    private fun scheduleTransmissionVerification(context: Context) {
-        val myEpoch = epochGate.current()
+    private fun scheduleTransmissionVerification(context: Context, myEpoch: Long) {
         synchronized(lock) {
             cancelVerifyLocked()
             val r = Runnable {

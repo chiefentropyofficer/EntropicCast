@@ -115,7 +115,7 @@ object HandshakeTester {
             return
         }
         emit("--- [4] Dongle Portal (port 80) ---")
-        rawRequest(host, 80, "GET / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n", "GET /", ::emit, maxBytes = 600)
+        rawRequest(host, 80, "GET / HTTP/1.1\r\nHost: ${NetworkDiscovery.hostHeader(host, 80)}\r\nConnection: close\r\n\r\n", "GET /", ::emit, maxBytes = 600)
         emit("")
         emit("=== END HANDSHAKE DIAGNOSTIC ===")
 

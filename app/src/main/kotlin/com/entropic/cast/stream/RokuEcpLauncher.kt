@@ -37,11 +37,12 @@ object RokuEcpLauncher {
         return out
     }
 
-    /** Selects the best installed media-deeplink channel ID, or falls back to `15985` (legacy Play on Roku). */
+    /** Selects the best installed media-deeplink channel ID, honoring custom IDs before falling back to `15985` (legacy Play on Roku). */
     fun pickBestChannelId(installedIds: List<String>): String {
         for (preferred in KNOWN_MEDIA_CHANNELS) {
             if (preferred in installedIds) return preferred
         }
+        installedIds.firstOrNull { it.isNotBlank() }?.let { return it }
         return "15985"
     }
 

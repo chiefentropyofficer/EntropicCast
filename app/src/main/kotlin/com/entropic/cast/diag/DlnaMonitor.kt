@@ -528,9 +528,6 @@ class DlnaMonitor(
         }
     }
 
-    private fun readLimitedUtf8(stream: InputStream, maxChars: Int): String =
-        com.entropic.cast.diag.readLimitedUtf8(stream, maxChars)
-
     private fun log(level: ProbeLevel, tag: String, msg: String) {
         onLog(ProbeLogEntry(System.currentTimeMillis(), level, tag, msg))
     }

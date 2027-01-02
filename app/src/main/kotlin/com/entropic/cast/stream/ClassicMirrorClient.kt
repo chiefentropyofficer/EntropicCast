@@ -344,14 +344,14 @@ class ClassicMirrorClient(
                         still -= n
                         // R10-H1: saturate — a body whose chunks sum past 2^31 (possible
                         // only under garbage/oversize framing) must not wrap the counter.
-                        consumed = (consumed.toLong() + n).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        consumed = (consumed + n).coerceAtMost(Int.MAX_VALUE.toLong())
                     }
                     // Consume the CRLF that follows each chunk body.
                     readLineBounded(input)
                 }
                 body = sink.toByteArray()
             }
-            HttpReply(status, consumed, body)
+            HttpReply(status, consumed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), body)
         } catch (_: Throwable) {
             null
         }
