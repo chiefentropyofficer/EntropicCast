@@ -627,6 +627,7 @@ class CastConduitCoordinator(
 
     /** Prepares the sealed Primary adapter directly (1-tap "Cast Sealed" shortcut on Home; zero-DFS fast path). */
     fun prepareSealedLaunch(): PreparedLaunch? {
+        var liftedFingerprint: String? = null
         val fastDirect = synchronized(lock) {
             if (activeDeck.isNotEmpty()) return@synchronized null
             val vec = lastVector ?: return@synchronized null
@@ -641,12 +642,7 @@ class CastConduitCoordinator(
             if (chamber !== chamberRaw && lastChamber != null) {
                 conduitRev++
                 lastChamber = chamber
-                // R3-M5: merge-aware persist — a wholesale save of the (possibly stale vs
-                // disk) in-memory chamber here erased quarantines the OTHER coordinator
-                // instance had concurrently committed to the same fingerprint's file.
-                CastEliminationChamber.applyAndSave(context, vec.fingerprint) {
-                    CastEliminationChamber.liftExpiredSelfHealQuarantines(it, System.currentTimeMillis())
-                }
+                liftedFingerprint = vec.fingerprint
                 SessionTimeline.state("CONDUIT_CHAMBER", "fp=${vec.fingerprint} lifted ${chamberRaw.quarantined.size - chamber.quarantined.size} expired self_heal quarantine(s) (24h TTL)")
             }
             val sealedRecipeEliminated = sealed.chosenRecipeIds.any { (slot, id) ->
@@ -676,6 +672,12 @@ class CastConduitCoordinator(
             solvedForCurrentTarget = true
             deckFromSealedFastPath = true
             PreparedLaunch(0, cloned, ir, box, startSeq)
+        }
+        liftedFingerprint?.let { fp ->
+            // Persist TTL lift outside coordinator.lock to avoid nesting lock -> storeLock -> FileLock.
+            CastEliminationChamber.applyAndSave(context, fp) {
+                CastEliminationChamber.liftExpiredSelfHealQuarantines(it, System.currentTimeMillis())
+            }
         }
         if (fastDirect != null) {
             logLaunchIr(fastDirect)

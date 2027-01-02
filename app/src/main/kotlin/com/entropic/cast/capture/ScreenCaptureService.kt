@@ -40,9 +40,11 @@ class ScreenCaptureService : Service() {
             SessionTimeline.state("CAPTURE_SVC", "Foreground service active (mediaProjection, gen=$gen)")
             var minGen = 0L
             synchronized(stateLock) {
-                if (gen >= readyGen) readyGen = gen
-                if (gen >= minRequiredGen) isForeground = true
-                activeGen = gen
+                if (gen >= minRequiredGen) {
+                    if (gen >= readyGen) readyGen = gen
+                    isForeground = true
+                }
+                if (gen >= activeGen) activeGen = gen
                 minGen = minRequiredGen
                 releaseWaitersLocked(readyGen)
             }

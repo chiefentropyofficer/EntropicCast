@@ -66,16 +66,17 @@ class ScreenCaptureHub(private val context: Context) {
      */
     fun startSession(permission: ScreenCapturePermission, connId: Int = 0): Boolean {
         release(connId)
-        if (!ScreenCaptureService.startAndAwait(context)) {
-            SessionTimeline.err("CAPTURE_HUB", "Foreground service did not become ready", connId = connId)
-            return false
-        }
-        // H-5: register as a live capture owner BEFORE getMediaProjection(). A second
-        // consented projection auto-stops the first on Android 14+, and the dying
-        // session's onStop must not stop the one foreground service THIS projection
-        // requires — registration makes the shared stop below a no-op while we live.
+        // H-5: register as a live capture owner BEFORE startAndAwait() and getMediaProjection().
+        // ScreenCaptureService.startAndAwait requires the caller to already hold ownership so a
+        // dying sibling session's stop() sees our registration and no-ops instead of tearing down
+        // the foreground service before getMediaProjection() runs.
         CaptureOwnership.PROCESS.acquire(sessionId)
         synchronized(lock) { ownershipRegistered = true }
+        if (!ScreenCaptureService.startAndAwait(context)) {
+            SessionTimeline.err("CAPTURE_HUB", "Foreground service did not become ready", connId = connId)
+            abandonOwnershipAndStopService()
+            return false
+        }
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (mgr == null) {
             SessionTimeline.err("CAPTURE_HUB", "MediaProjectionManager unavailable", connId = connId)

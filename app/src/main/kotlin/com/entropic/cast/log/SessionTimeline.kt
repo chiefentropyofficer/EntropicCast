@@ -210,8 +210,9 @@ object SessionTimeline {
     }
 
     /** Compact hex + printable ASCII dump for AirPlay 7000/7100 RX inspection. */
-    fun formatHexAndText(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size, maxBytes: Int = 256): String {
-        val n = length.coerceAtMost(maxBytes).coerceAtLeast(0)
+    fun formatHexAndText(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset, maxBytes: Int = 256): String {
+        val available = (bytes.size - offset).coerceAtLeast(0)
+        val n = length.coerceAtMost(maxBytes).coerceAtMost(available).coerceAtLeast(0)
         val hex = StringBuilder(n * 3)
         val txt = StringBuilder(n)
         for (i in 0 until n) {
@@ -278,7 +279,9 @@ object SessionTimeline {
 
     private fun writerLoop() {
         val batch = ArrayList<String>(64)
+        var pendingDropped = 0L
         while (true) {
+            pendingDropped = 0L
             try {
                 val first = queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
                 batch.add(first)
@@ -287,6 +290,7 @@ object SessionTimeline {
                 val sink = fileSink
                 if (batch.isNotEmpty()) {
                     val dropped = droppedEvents.getAndSet(0L)
+                    pendingDropped = dropped
                     val text = buildString(batch.size * 128) {
                         if (dropped > 0L) {
                             val tMs = monotonicMs() - monoOriginMs
@@ -331,7 +335,7 @@ object SessionTimeline {
                 // a Throwable mid-batch used to clear up to 128 lines with
                 // droppedEvents unchanged, so a later heal audit sliced a causal window
                 // that silently omitted them.
-                droppedEvents.addAndGet(batch.size.toLong())
+                droppedEvents.addAndGet(batch.size.toLong() + pendingDropped)
                 batch.clear()
             }
         }

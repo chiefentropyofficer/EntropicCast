@@ -232,6 +232,8 @@ object DirectFrameProtocol {
                 // Recover cleanly if a TV browser tab briefly dropped an ACK
                 inFlightCount = 0
                 oldestSentMs = 0L
+                sentIds.fill(-1)
+                sentAtMs.fill(0L)
             }
             return inFlightCount < maxInFlight
         }

@@ -401,7 +401,7 @@ object CastPipelineIrCompiler {
             PackContainer.AIRPLAY_128_AVCC -> "video/avc"
             PackContainer.HLS_LIVE -> "application/vnd.apple.mpegurl"
             PackContainer.FMP4_HTTP_LIVE, PackContainer.FMP4_WS_MSE -> "video/mp4"
-            PackContainer.DIRECT_FRAME_WS -> "image/webp"
+            PackContainer.DIRECT_FRAME_WS -> "image/jpeg"
             PackContainer.RTSP_RTP_H264 -> "video/H264"
             PackContainer.MJPEG_LIVE -> "multipart/x-mixed-replace"
             PackContainer.MPEG_TS_SIZED_1H -> baseMux?.mimeType ?: "video/mp2t"

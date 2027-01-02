@@ -152,10 +152,21 @@ object BinaryPlist {
             offsets[i] = v.toInt()
         }
 
+        val memo = HashMap<Int, Value>()
+        val visiting = HashSet<Int>()
+        var totalVisits = 0
+        val maxTotalVisits = 100_000
+
         fun decodeAt(objIdx: Int, depth: Int): Value? {
             if (depth > 32 || objIdx !in offsets.indices) return null
+            if (++totalVisits > maxTotalVisits) return null
+            memo[objIdx]?.let { return it }
+            if (!visiting.add(objIdx)) return null
             var pos = offsets[objIdx]
-            if (pos >= offsetTableOffset.toInt()) return null
+            if (pos >= offsetTableOffset.toInt()) {
+                visiting.remove(objIdx)
+                return null
+            }
             val marker = bytes[pos++].toInt() and 0xFF
             val hi = marker ushr 4
             val lo = marker and 0x0F
@@ -176,7 +187,8 @@ object BinaryPlist {
                 return v.toInt()
             }
 
-            return when (hi) {
+            val decoded: Value? = try {
+                when (hi) {
                 0x0 -> when (lo) {
                     0x8 -> Value.Bool(false)
                     0x9 -> Value.Bool(true)
@@ -253,7 +265,12 @@ object BinaryPlist {
                     Value.Dict(entries)
                 }
                 else -> null
+                }
+            } finally {
+                visiting.remove(objIdx)
             }
+            if (decoded != null) memo[objIdx] = decoded
+            return decoded
         }
 
         return decodeAt(topObject.toInt(), 0)

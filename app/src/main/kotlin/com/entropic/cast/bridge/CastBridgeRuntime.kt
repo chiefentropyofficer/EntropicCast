@@ -170,55 +170,63 @@ object CastBridgeRuntime {
             // two callbacks.
             handler.onCastStopped = { _, _ ->
                 val ctx2 = appCtx
-                if (ctx2 != null && state.phase == CastBridgeContract.PHASE_CASTING) {
-                    // The bridge's own cast ended (TV off, socket death, teardown): the
-                    // single-cast claim goes back to the pool (M-24, token-checked release).
-                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
-                    updateState(ctx2) { it.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false) }
-                } else if (ctx2 != null && state.phase == CastBridgeContract.PHASE_PROBING) {
-                    // R5-10: a start that dies mid-startup (TV off mid-handshake,
-                    // projection revoked, receiver teardown) never produces an
-                    // onStartOutcome in the killed paths — the launcher's wasKilled gate
-                    // drops the ok — and the CASTING-only correction above left the
-                    // dropdown at "starting" forever. A stop callback while PROBING is
-                    // authoritative for "the startup died": publish the honest error.
-                    // (A user stop transiently lands here too — stopBridgeCast then
-                    // overwrites with IDLE, which is the correct final state.)
-                    cancelVerify()
-                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
-                    updateState(ctx2) {
-                        it.copy(
-                            phase = CastBridgeContract.PHASE_ERROR,
-                            verifiedLive = false,
-                            errorCode = "START_ABORTED",
-                            errorTitle = "Cast Stopped During Startup",
-                            errorExplanation = "The connection to the display dropped while the cast was starting. Tap Cast to retry.",
-                            errorFixAction = CastBridgeContract.FIX_RETRY,
-                            errorFixLabel = "Retry"
-                        )
+                if (ctx2 != null) {
+                    var transitionedFrom: String? = null
+                    updateState(ctx2) { cur ->
+                        when (cur.phase) {
+                            CastBridgeContract.PHASE_CASTING -> {
+                                transitionedFrom = CastBridgeContract.PHASE_CASTING
+                                cur.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false)
+                            }
+                            CastBridgeContract.PHASE_PROBING -> {
+                                transitionedFrom = CastBridgeContract.PHASE_PROBING
+                                cur.copy(
+                                    phase = CastBridgeContract.PHASE_ERROR,
+                                    verifiedLive = false,
+                                    errorCode = "START_ABORTED",
+                                    errorTitle = "Cast Stopped During Startup",
+                                    errorExplanation = "The connection to the display dropped while the cast was starting. Tap Cast to retry.",
+                                    errorFixAction = CastBridgeContract.FIX_RETRY,
+                                    errorFixLabel = "Retry"
+                                )
+                            }
+                            else -> cur
+                        }
+                    }
+                    if (transitionedFrom != null) {
+                        if (transitionedFrom == CastBridgeContract.PHASE_PROBING) cancelVerify()
+                        ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
                     }
                 }
             }
             handler.onActiveModeChanged = { active ->
                 val ctx2 = appCtx
-                if (ctx2 != null && active == null && state.phase == CastBridgeContract.PHASE_CASTING) {
-                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
-                    updateState(ctx2) { it.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false) }
-                } else if (ctx2 != null && active == null && state.phase == CastBridgeContract.PHASE_PROBING) {
-                    // R5-10: same PROBING correction as onCastStopped — the mode cleared
-                    // while a start was still probing means the startup died.
-                    cancelVerify()
-                    ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
-                    updateState(ctx2) {
-                        it.copy(
-                            phase = CastBridgeContract.PHASE_ERROR,
-                            verifiedLive = false,
-                            errorCode = "START_ABORTED",
-                            errorTitle = "Cast Stopped During Startup",
-                            errorExplanation = "The connection to the display dropped while the cast was starting. Tap Cast to retry.",
-                            errorFixAction = CastBridgeContract.FIX_RETRY,
-                            errorFixLabel = "Retry"
-                        )
+                if (ctx2 != null && active == null) {
+                    var transitionedFrom: String? = null
+                    updateState(ctx2) { cur ->
+                        when (cur.phase) {
+                            CastBridgeContract.PHASE_CASTING -> {
+                                transitionedFrom = CastBridgeContract.PHASE_CASTING
+                                cur.copy(phase = CastBridgeContract.PHASE_IDLE, verifiedLive = false)
+                            }
+                            CastBridgeContract.PHASE_PROBING -> {
+                                transitionedFrom = CastBridgeContract.PHASE_PROBING
+                                cur.copy(
+                                    phase = CastBridgeContract.PHASE_ERROR,
+                                    verifiedLive = false,
+                                    errorCode = "START_ABORTED",
+                                    errorTitle = "Cast Stopped During Startup",
+                                    errorExplanation = "The connection to the display dropped while the cast was starting. Tap Cast to retry.",
+                                    errorFixAction = CastBridgeContract.FIX_RETRY,
+                                    errorFixLabel = "Retry"
+                                )
+                            }
+                            else -> cur
+                        }
+                    }
+                    if (transitionedFrom != null) {
+                        if (transitionedFrom == CastBridgeContract.PHASE_PROBING) cancelVerify()
+                        ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, activeArbiterClaimToken)
                     }
                 }
             }
@@ -625,13 +633,13 @@ object CastBridgeRuntime {
                 )
                 val services = buildList {
                     if (snap.airPlayPort > 0) add("AirPlay")
-                    if (snap.avTransportControlUrl.isNotBlank()) add("DLNA")
-                    if (snap.tizenOs.isNotBlank()) add("Tizen")
-                    if (snap.castTls8009Open) add("Cast")
-                    if (snap.webOsDetected) add("webOS")
-                    if (snap.vidaaDetected) add("VIDAA")
+                    if (snap.avTransportControlUrl.isNotBlank() || 60099 in snap.openPorts) add("DLNA")
+                    if (snap.tizenOs.isNotBlank() || (8001 in snap.openPorts && 8002 in snap.openPorts)) add("Tizen")
+                    if (snap.castTls8009Open || 8009 in snap.openPorts) add("Cast")
+                    if (snap.webOsDetected || 3000 in snap.openPorts || 3001 in snap.openPorts) add("webOS")
+                    if (snap.vidaaDetected || 36669 in snap.openPorts) add("VIDAA")
                     if (snap.msMice7250Open) add("MS-MICE")
-                    if (snap.rokuModel.isNotBlank()) add("Roku")
+                    if (snap.rokuModel.isNotBlank() || 8060 in snap.openPorts) add("Roku")
                 }
 
                 val packLabel = prepared.adapter.recipes.values
@@ -825,7 +833,7 @@ object CastBridgeRuntime {
                 startTokenExtra == pendingStartToken -> startTokenExtra
                 else -> -1L
             }
-            if (matched == -1L) {
+            if (matched <= 0L) {
                 // R5-3a/R5-4: this result belongs to a superseded, already-consumed, or
                 // stopped intent — but a GRANT is still a fresh, unconsumed permission
                 // (its start never launched, so nothing consumed the Intent). Cache it

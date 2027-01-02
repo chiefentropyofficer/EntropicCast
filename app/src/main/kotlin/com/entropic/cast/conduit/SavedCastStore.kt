@@ -111,10 +111,10 @@ object SavedCastStore {
     fun findByHostOnSsid(context: Context, ssid: String, hostIp: String): SavedCastProfile? = synchronized(lock) {
         val normSsid = ssid.trim()
         val normIp = hostIp.trim()
-        if (normIp.isBlank()) return null
+        if (normSsid.isBlank() || normSsid == "(hidden/unknown)" || normIp.isBlank()) return null
         return loadAllLocked(context)
             .filter {
-                (normSsid.isBlank() || it.ssid.trim() == normSsid) &&
+                it.ssid.trim() == normSsid &&
                     it.hostIp.trim() == normIp
             }
             .maxByOrNull { it.savedAtMs }
@@ -129,9 +129,8 @@ object SavedCastStore {
             hostIp = profile.hostIp.trim(),
             savedAtMs = System.currentTimeMillis()
         )
-        // A blank ssid (bridge state before any probe) would create an entry no consumer
-        // can ever find — findForSsid guards blank the same way.
-        if (cleaned.ssid.isBlank() ||
+        // A blank or "(hidden/unknown)" ssid would create an entry no consumer can ever find.
+        if (cleaned.ssid.isBlank() || cleaned.ssid == "(hidden/unknown)" ||
             cleaned.deviceFingerprint.isBlank() || cleaned.adapterKey.isBlank() || cleaned.shortLabel.isBlank()
         ) {
             return false

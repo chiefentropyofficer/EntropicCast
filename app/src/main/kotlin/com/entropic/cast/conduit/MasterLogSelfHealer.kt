@@ -367,7 +367,7 @@ object LogCausalAnalyzer {
         ) {
             symptoms += WireSymptom.CONTROL_LAUNCH_FAILED
         }
-        val directBrowserSurfaceReached = httpReqCount > 0 || ir.talk.protocol == TalkProtocol.UNIVERSAL_BROWSER_QR
+        val directBrowserSurfaceReached = httpReqCount > 0
         if (sawBrowserDirectFailed ||
             (ir.pack.container == PackContainer.DIRECT_FRAME_WS &&
                 directBrowserSurfaceReached &&

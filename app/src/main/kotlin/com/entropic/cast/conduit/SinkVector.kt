@@ -266,6 +266,9 @@ object SinkFingerprint {
             "vidaa=${vec.hasVidaaOpenMqtt}",
             "roku=${vec.verifiedRokuChannelId.isNotBlank()}",
             "dlna=${vec.hasDlnaPort}",
+            "dlnaMp4=${vec.dlnaAdvertisesMp4}",
+            "castDash=${vec.hasCastDashcastConfirmed}",
+            "mice=${vec.msMice7250Open}",
             "micro=${vec.hasLegacyMicroStack}",
             "rtsp=${vec.dlnaAdvertisesRtsp}",
             "wfd=${vec.wfdMiracastPeerFound}"

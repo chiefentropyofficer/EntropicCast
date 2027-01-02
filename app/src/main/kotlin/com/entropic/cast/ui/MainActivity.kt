@@ -225,13 +225,13 @@ class MainActivity : Activity() {
                 if ((isGenuineReceiver || ui.warningSeverity == com.entropic.cast.probe.WarningSeverity.BLOCKED) && snap.targetHost.isNotBlank()) {
                     val svcs = LinkedHashSet<String>().apply {
                         if (snap.airPlayPort > 0) add("AirPlay")
-                        if (snap.avTransportControlUrl.isNotBlank()) add("DLNA")
-                        if (snap.tizenOs.isNotBlank()) add("Tizen")
-                        if (snap.castTls8009Open) add("Cast")
-                        if (snap.webOsDetected) add("webOS")
-                        if (snap.vidaaDetected) add("VIDAA")
+                        if (snap.avTransportControlUrl.isNotBlank() || 60099 in snap.openPorts) add("DLNA")
+                        if (snap.tizenOs.isNotBlank() || (8001 in snap.openPorts && 8002 in snap.openPorts)) add("Tizen")
+                        if (snap.castTls8009Open || 8009 in snap.openPorts) add("Cast")
+                        if (snap.webOsDetected || 3000 in snap.openPorts || 3001 in snap.openPorts) add("webOS")
+                        if (snap.vidaaDetected || 36669 in snap.openPorts) add("VIDAA")
                         if (snap.msMice7250Open) add("MS-MICE")
-                        if (snap.rokuModel.isNotBlank()) add("Roku")
+                        if (snap.rokuModel.isNotBlank() || 8060 in snap.openPorts) add("Roku")
                     }
                     knownDisplays.rememberHost(
                         hostIp = snap.targetHost,

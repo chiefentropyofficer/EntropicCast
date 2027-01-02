@@ -81,7 +81,7 @@ fun buildLinkInfoBlock(link: ActiveWifiLink, redactSsid: Boolean, permsLine: Str
     val wifiLabel = when {
         !link.connected -> "Not connected"
         !redactSsid -> link.ssid
-        link.ssid.isNotBlank() -> SSID_REDACTED
+        link.ssid.isNotBlank() && link.ssid != "(hidden/unknown)" -> SSID_REDACTED
         else -> "-"
     }
     appendLine("Wi-Fi: $wifiLabel · Internet=${link.hasInternet}")

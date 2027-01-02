@@ -60,7 +60,7 @@ internal class ConsoleLogController(
 
     /**
      * Mirrors select wire-level [SessionTimeline.TimelineEvent]s (HTTP, SOAP, TCP, AirPlay,
-     * CaptureHub, 7-slot IR) directly into the live Home console without duplicating ProbeLogEntry rows.
+     * CaptureHub, 8-slot IR) directly into the live Home console without duplicating ProbeLogEntry rows.
      */
     fun appendWireEvent(
         evt: SessionTimeline.TimelineEvent,
