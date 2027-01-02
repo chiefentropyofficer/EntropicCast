@@ -529,7 +529,7 @@ class AirPlayDynamicClient(
             ?: return PairingOutcome(false, detail = "pair-setup EOF")
         SessionTimeline.rx("AIRPLAY_PAIR", "legacy pair-setup -> ${setupResp.statusLine} (${setupResp.body.size}B)", connId)
 
-        if (setupResp.statusCode == 400 || setupResp.statusCode == 470 || setupResp.body.size != 32) {
+        if (setupResp.statusCode !in 200..299 || setupResp.body.size != 32) {
             val looksTlv = setupResp.body.size >= 2 && setupResp.body[0].toInt() == AirPlayOpenCrypto.TLV_STATE
             return PairingOutcome(
                 ok = false,

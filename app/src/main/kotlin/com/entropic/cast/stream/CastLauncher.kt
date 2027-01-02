@@ -93,7 +93,7 @@ class CastLauncher(
                 onStartOutcome = onStartOutcome
             )
             TalkProtocol.TIZEN_BROWSER_MSE -> {
-                var activeToken = ir.talk.tizenAuthToken
+                val activeToken = java.util.concurrent.atomic.AtomicReference(ir.talk.tizenAuthToken)
                 val driver = object : ControlDriver {
                     override val mode = CastStreamHandler.Mode.BROWSER_MSE
                     override val tag = "BROWSER_MSE"
@@ -102,10 +102,10 @@ class CastLauncher(
                             host = host,
                             castUrl = streamUrl,
                             useTls8002 = ir.talk.tizenTokenAuth,
-                            savedToken = activeToken,
+                            savedToken = activeToken.get(),
                             isStillValid = isStillValid,
                             onTokenReceived = { tok ->
-                                if (tok.isNotBlank()) activeToken = tok
+                                if (tok.isNotBlank()) activeToken.set(tok)
                                 onTizenTokenReceived?.invoke(tok)
                             },
                             onLog = onProbeLog
@@ -113,14 +113,14 @@ class CastLauncher(
                         return res.ok to res.detail
                     }
                     override fun close() {
-                        SamsungTizenLauncher.closeBrowser(host, ir.talk.tizenTokenAuth, activeToken, onProbeLog)
+                        SamsungTizenLauncher.closeBrowser(host, ir.talk.tizenTokenAuth, activeToken.get(), onProbeLog)
                     }
                 }
                 startUrlDrivenPipeline(ir, captureHub, isBrowserSurface = true, driver = driver, onStartOutcome = onStartOutcome)
             }
             TalkProtocol.LG_WEBOS_SSAP -> {
-                var activeKey = ir.talk.webOsClientKey
-                var usedTls = ir.talk.webOsPreferTls
+                val activeKey = java.util.concurrent.atomic.AtomicReference(ir.talk.webOsClientKey)
+                val usedTls = java.util.concurrent.atomic.AtomicBoolean(ir.talk.webOsPreferTls)
                 val driver = object : ControlDriver {
                     override val mode = CastStreamHandler.Mode.WEBOS
                     override val tag = "WEBOS"
@@ -128,20 +128,20 @@ class CastLauncher(
                         val res = LgWebOsLauncher.launchBrowser(
                             host = host,
                             castUrl = streamUrl,
-                            savedClientKey = activeKey,
-                            preferTls = usedTls,
+                            savedClientKey = activeKey.get(),
+                            preferTls = usedTls.get(),
                             isStillValid = isStillValid,
                             onClientKeyReceived = { key ->
-                                if (key.isNotBlank()) activeKey = key
+                                if (key.isNotBlank()) activeKey.set(key)
                                 onWebOsClientKeyReceived?.invoke(key)
                             },
                             onLog = onProbeLog
                         )
-                        usedTls = res.usedTls
+                        usedTls.set(res.usedTls)
                         return res.ok to res.detail
                     }
                     override fun close() {
-                        LgWebOsLauncher.closeBrowser(host, activeKey, usedTls, onProbeLog)
+                        LgWebOsLauncher.closeBrowser(host, activeKey.get(), usedTls.get(), onProbeLog)
                     }
                 }
                 startUrlDrivenPipeline(ir, captureHub, isBrowserSurface = true, driver = driver, onStartOutcome = onStartOutcome)
@@ -1146,7 +1146,7 @@ private class DlnaSession(
         val doStopSoap = abortSent.compareAndSet(false, true)
         Thread({
             if (doStopSoap) {
-                runCatching { server.sendDlnaStopSync(targetHost, controlUrlOverride = controlUrlOverride) }
+                runCatching { server.sendDlnaStopSync(targetHost, controlUrlOverride = controlUrlOverride, bumpGen = false) }
                 runCatching { Thread.sleep(120L) }
             }
             // C-1/H-2: stop ONLY what this session's tokens own, each read after the

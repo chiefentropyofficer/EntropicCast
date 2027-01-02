@@ -140,7 +140,7 @@ object NetworkDiscovery {
                 )
 
                 val buf = ByteArray(4096)
-                val deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+                val deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
                 while (System.nanoTime() - deadlineNs < 0L) {
                     val pkt = DatagramPacket(buf, buf.size)
                     try {
@@ -213,7 +213,7 @@ object NetworkDiscovery {
      */
     fun mergeMdnsRecord(existing: MdnsServiceRecord?, rec: MdnsServiceRecord): MdnsServiceRecord? {
         if (existing == null) return rec
-        val addsTxt = rec.txt.size > existing.txt.size
+        val addsTxt = rec.txt.any { (k, v) -> existing.txt[k] != v }
         val addsPort = existing.port == 0 && rec.port > 0
         val changesPort = rec.port > 0 && existing.port > 0 && rec.port != existing.port
         if (!addsTxt && !addsPort && !changesPort) return null
@@ -339,7 +339,7 @@ object NetworkDiscovery {
             val qmQueries = MDNS_SERVICE_QUERIES.map { buildDnsPtrQuery(it, unicastResponse = false) }
             val quQueries = MDNS_SERVICE_QUERIES.map { buildDnsPtrQuery(it, unicastResponse = true) }
 
-            val deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            val deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
             val msRef = mcastSock
             if (msRef != null) {
                 msRef.soTimeout = 350
@@ -442,7 +442,7 @@ object NetworkDiscovery {
         }
     }.getOrNull()
 
-    private fun parseDnsResponse(data: ByteArray, offset: Int, len: Int, srcIp: String): List<MdnsServiceRecord> {
+    internal fun parseDnsResponse(data: ByteArray, offset: Int, len: Int, srcIp: String): List<MdnsServiceRecord> {
         val end = offset + len
         if (len < 12) return emptyList()
         val qdCount = u16(data, offset + 4)
@@ -460,10 +460,11 @@ object NetworkDiscovery {
         val totalRrs = anCount + nsCount + arCount
         var resolvedIpv4 = srcIp
         val aRecordIps = LinkedHashMap<String, String>() // A owner name (lowercased) -> IPv4
-        val srvPorts = LinkedHashMap<String, Int>()
-        val srvTargets = LinkedHashMap<String, String>() // full service instance name -> SRV target host name
-        val txtMaps = LinkedHashMap<String, MutableMap<String, String>>()
-        val instanceTypes = LinkedHashMap<String, String>()
+        val srvPorts = LinkedHashMap<String, Int>() // lowercased fullName -> port
+        val srvTargets = LinkedHashMap<String, String>() // lowercased fullName -> SRV target host name
+        val txtMaps = LinkedHashMap<String, MutableMap<String, String>>() // lowercased fullName -> TXT
+        val instanceTypes = LinkedHashMap<String, String>() // lowercased fullName -> svcType
+        val displayNames = LinkedHashMap<String, String>() // lowercased fullName -> original-case fullName
 
         // A parse failure must terminate the record loop (break), not just the current iteration.
         var parsedRrs = 0
@@ -471,6 +472,7 @@ object NetworkDiscovery {
             if (pos >= end) break
             val namePair = readDnsName(data, offset, end, pos) ?: break
             val rrName = namePair.first
+            val rrKey = rrName.lowercase(Locale.ROOT)
             pos = namePair.second
             if (pos + 10 > end) break
             val rrType = u16(data, pos)
@@ -485,35 +487,43 @@ object NetworkDiscovery {
                         val ip = "${data[rdataStart].toInt() and 0xFF}.${data[rdataStart + 1].toInt() and 0xFF}.${data[rdataStart + 2].toInt() and 0xFF}.${data[rdataStart + 3].toInt() and 0xFF}"
                         if (!ip.startsWith("127.")) {
                             resolvedIpv4 = ip
-                            if (rrName.isNotBlank()) aRecordIps[rrName.lowercase(Locale.ROOT)] = ip
+                            if (rrKey.isNotBlank()) aRecordIps[rrKey] = ip
                         }
                     }
                 }
                 12 -> { // PTR
                     val target = readDnsName(data, offset, end, rdataStart)?.first.orEmpty()
-                    val svcType = detectServiceTypeInText(rrName.lowercase(Locale.ROOT))
-                        ?: detectServiceTypeInText(target.lowercase(Locale.ROOT))
-                    if (svcType != null && target.isNotBlank()) {
-                        instanceTypes[target] = svcType
+                    // Skip DNS-SD service-type enumeration meta-queries (_services._dns-sd._udp.local),
+                    // whose PTR targets are service types (e.g. _airplay._tcp.local), not instances.
+                    if (!rrKey.startsWith("_services._dns-sd.")) {
+                        val svcType = detectServiceTypeInText(rrKey)
+                            ?: detectServiceTypeInText(target.lowercase(Locale.ROOT))
+                        if (svcType != null && target.isNotBlank() && target.indexOf(".$svcType", ignoreCase = true) > 0) {
+                            val tKey = target.lowercase(Locale.ROOT)
+                            instanceTypes[tKey] = svcType
+                            displayNames.putIfAbsent(tKey, target)
+                        }
                     }
                 }
                 33 -> { // SRV: capture the target host so each service can find its own A record
                     if (rdLen >= 6) {
                         val port = u16(data, rdataStart + 4)
                         val target = readDnsName(data, offset, end, rdataStart + 6)?.first.orEmpty()
-                        val svcType = detectServiceTypeInText(rrName.lowercase(Locale.ROOT))
+                        val svcType = detectServiceTypeInText(rrKey)
                         if (svcType != null) {
-                            instanceTypes.putIfAbsent(rrName, svcType)
-                            srvPorts[rrName] = port
-                            if (target.isNotBlank()) srvTargets[rrName] = target
+                            instanceTypes.putIfAbsent(rrKey, svcType)
+                            displayNames.putIfAbsent(rrKey, rrName)
+                            srvPorts[rrKey] = port
+                            if (target.isNotBlank()) srvTargets[rrKey] = target
                         }
                     }
                 }
                 16 -> { // TXT
-                    val svcType = detectServiceTypeInText(rrName.lowercase(Locale.ROOT))
+                    val svcType = detectServiceTypeInText(rrKey)
                     if (svcType != null) {
-                        instanceTypes.putIfAbsent(rrName, svcType)
-                        val map = txtMaps.getOrPut(rrName) { LinkedHashMap() }
+                        instanceTypes.putIfAbsent(rrKey, svcType)
+                        displayNames.putIfAbsent(rrKey, rrName)
+                        val map = txtMaps.getOrPut(rrKey) { LinkedHashMap() }
                         var p = rdataStart
                         while (p < rdataEnd) {
                             val slen = data[p].toInt() and 0xFF
@@ -547,15 +557,16 @@ object NetworkDiscovery {
 
         if (instanceTypes.isEmpty()) return emptyList()
         val out = ArrayList<MdnsServiceRecord>(instanceTypes.size)
-        for ((fullName, svcType) in instanceTypes) {
+        for ((key, svcType) in instanceTypes) {
+            val fullName = displayNames[key] ?: key
             val suffixIdx = fullName.indexOf(".$svcType", ignoreCase = true)
             val inst = (if (suffixIdx >= 0) fullName.substring(0, suffixIdx) else fullName).ifBlank { fullName }
-            val port = srvPorts[fullName] ?: 0
-            val txt = txtMaps[fullName]?.toMap().orEmpty()
+            val port = srvPorts[key] ?: 0
+            val txt = txtMaps[key]?.toMap().orEmpty()
             // Correlate each service with the A record owned by its SRV target so a multi-A-record
             // packet no longer attributes every service to the last address seen; fall back to the
             // packet-level A record (or the packet source IP) when no owner-matched A record exists.
-            val ownerIp = srvTargets[fullName]?.let { aRecordIps[it.lowercase(Locale.ROOT)] }.orEmpty()
+            val ownerIp = srvTargets[key]?.let { aRecordIps[it.lowercase(Locale.ROOT)] }.orEmpty()
             val hostIp = ownerIp.ifBlank { resolvedIpv4 }
             val line = formatRecordLine(hostIp, svcType, inst, port, txt)
             out += MdnsServiceRecord(

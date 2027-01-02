@@ -213,6 +213,7 @@ internal class EglSurfacePacer(
         var inSurf: Surface? = null
         var frameCbThread: HandlerThread? = null
 
+        var eglInitialized = false
         try {
             eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
             if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
@@ -222,6 +223,7 @@ internal class EglSurfacePacer(
             if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
                 throw IllegalStateException("eglInitialize failed err=0x${Integer.toHexString(EGL14.eglGetError())}")
             }
+            eglInitialized = true
 
             eglConfig = chooseEglConfig(eglDisplay, recordable = true)
                 ?: chooseEglConfig(eglDisplay, recordable = false)
@@ -550,7 +552,7 @@ internal class EglSurfacePacer(
             if (eglContext != EGL14.EGL_NO_CONTEXT) {
                 runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
             }
-            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            if (eglInitialized && eglDisplay != EGL14.EGL_NO_DISPLAY) {
                 runCatching { EGL14.eglTerminate(eglDisplay) }
             }
             runCatching { inSurf?.release() }

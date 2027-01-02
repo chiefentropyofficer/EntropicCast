@@ -135,7 +135,11 @@ object SessionTimeline {
             if (e.seq > afterSeq && e.seq <= endSeq) out += e
         }
         val oldestRetained = ring.firstOrNull()?.seq ?: -1L
-        val lost = if (oldestRetained > afterSeq + 1L) oldestRetained - afterSeq - 1L else 0L
+        val lost = if (endSeq > afterSeq && oldestRetained > afterSeq + 1L) {
+            minOf(oldestRetained - 1L, endSeq) - afterSeq
+        } else {
+            0L
+        }
         AttemptSlice(out, lost > 0L, lost)
     }
 
@@ -211,12 +215,13 @@ object SessionTimeline {
 
     /** Compact hex + printable ASCII dump for AirPlay 7000/7100 RX inspection. */
     fun formatHexAndText(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset, maxBytes: Int = 256): String {
-        val available = (bytes.size - offset).coerceAtLeast(0)
+        val safeOffset = offset.coerceIn(0, bytes.size)
+        val available = (bytes.size - safeOffset).coerceAtLeast(0)
         val n = length.coerceAtMost(maxBytes).coerceAtMost(available).coerceAtLeast(0)
         val hex = StringBuilder(n * 3)
         val txt = StringBuilder(n)
         for (i in 0 until n) {
-            val b = bytes[offset + i].toInt() and 0xFF
+            val b = bytes[safeOffset + i].toInt() and 0xFF
             if (i > 0) hex.append(' ')
             hex.append("%02x".format(Locale.ROOT, b))
             txt.append(if (b in 32..126) b.toChar() else '.')

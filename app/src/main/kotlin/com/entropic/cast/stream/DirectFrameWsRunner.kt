@@ -103,7 +103,7 @@ object DirectFrameWsRunner {
         var txTileFrames = 0L
         var txSettleFrames = 0L
         var skippedStaticFrames = 0L
-        var acksReceived = 0L
+        val acksReceived = java.util.concurrent.atomic.AtomicLong(0L)
 
         fun sendTextFrame(text: String) {
             writeLock.withLock {
@@ -159,7 +159,7 @@ object DirectFrameWsRunner {
                     WebSocketServerUtil.OPCODE_BINARY -> {
                         val ack = DirectFrameProtocol.parsePaintAck(payload)
                         if (ack != null) {
-                            acksReceived++
+                            acksReceived.incrementAndGet()
                             pacing.onPaintAck(ack, SystemClock.elapsedRealtime())
                             wakeLock.withLock { wakeCond.signalAll() }
                         }
@@ -191,13 +191,13 @@ object DirectFrameWsRunner {
                             break
                         }
                         WebSocketServerUtil.OPCODE_TEXT, WebSocketServerUtil.OPCODE_BINARY -> {
-                            if (frame.fin) {
-                                dispatchDataMessage(frame.opcode, frame.payload)
-                            } else if (fragBuf != null) {
+                            if (fragBuf != null) {
                                 // A new data message while another is still fragmented is
                                 // illegal per RFC 6455 §5.4 (no interleaving).
                                 protocolError()
                                 break
+                            } else if (frame.fin) {
+                                dispatchDataMessage(frame.opcode, frame.payload)
                             } else {
                                 fragOpcode = frame.opcode
                                 fragBuf = ByteArrayOutputStream().apply { write(frame.payload) }
@@ -646,7 +646,7 @@ object DirectFrameWsRunner {
                     SessionTimeline.tx(
                         "WS_DIRECT_STAT",
                         "fps=${"%.1f".format(Locale.US, fps)} full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames skip=$skippedStaticFrames " +
-                            "codec=${if (PREFER_WEBP_ENCODING && clientSupportsWebp.get()) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} " +
+                            "codec=${if (PREFER_WEBP_ENCODING && clientSupportsWebp.get()) "webp" else "jpeg"} acks=${acksReceived.get()} rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} " +
                             "tvDecMs=${pacing.lastTvDecodeMs} q=${pacing.quality} inFlight=${pacing.currentInFlight()}/${pacing.maxInFlight} " +
                             "mbps=${"%.2f".format(Locale.US, mbps)} dim=${capW}x${capH}",
                         connId
@@ -685,7 +685,7 @@ object DirectFrameWsRunner {
             val totalSent = txFullFrames + txTileFrames
             SessionTimeline.state(
                 "WS_DIRECT_CLOSE",
-                "remote=$remote frames=$totalSent (full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames) codec=${if (PREFER_WEBP_ENCODING && clientSupportsWebp.get()) "webp" else "jpeg"} acks=$acksReceived rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} bytes=$txBytesTotal",
+                "remote=$remote frames=$totalSent (full=$txFullFrames tiles=$txTileFrames settle=$txSettleFrames) codec=${if (PREFER_WEBP_ENCODING && clientSupportsWebp.get()) "webp" else "jpeg"} acks=${acksReceived.get()} rttMs=${"%.0f".format(Locale.US, pacing.smoothedRttMs)} bytes=$txBytesTotal",
                 connId
             )
             onLog(

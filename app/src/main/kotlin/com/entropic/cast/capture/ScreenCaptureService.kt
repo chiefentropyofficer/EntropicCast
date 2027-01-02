@@ -51,10 +51,9 @@ class ScreenCaptureService : Service() {
             if (gen < minGen) {
                 // P-3: this start raced a stop()/timeout — minRequiredGen already moved past
                 // us, so no caller is waiting and no mirroring will ever attach to this
-                // instance. stopSelf() immediately or the "Mirroring screen" notification
-                // lingers forever with nothing behind it.
+                // instance. stopSelf(startId) stops only if no newer startId was dispatched.
                 SessionTimeline.state("CAPTURE_SVC", "Stopping orphaned foreground start (gen=$gen < min=$minGen)")
-                stopSelf()
+                stopSelf(startId)
             }
         } catch (t: Throwable) {
             SessionTimeline.err("CAPTURE_SVC", "startForeground failed", t)
@@ -62,7 +61,7 @@ class ScreenCaptureService : Service() {
                 if (gen >= minRequiredGen) isForeground = false
                 releaseWaitersLocked(gen)
             }
-            stopSelf()
+            stopSelf(startId)
         }
         return START_NOT_STICKY
     }

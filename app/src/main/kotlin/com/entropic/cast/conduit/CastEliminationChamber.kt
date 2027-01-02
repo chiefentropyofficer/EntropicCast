@@ -380,38 +380,39 @@ object CastEliminationChamber {
         for (slot in order) {
             val curRecipe = adapter.recipes[slot] ?: continue
             val curId = curRecipe.id
-            val priorSlots = CastSlot.ordered.filter { it.index < slot.index }
-            val activeCaps = LinkedHashSet<CastCapToken>()
-            val priorRecipes = ArrayList<CastRecipe>()
-            for (ps in priorSlots) {
-                adapter.recipes[ps]?.let { pr ->
-                    priorRecipes += pr
-                    activeCaps += pr.provides
+            if (CastRecipeRegistry.candidatesForSlot(slot, vec).none { it.id == curId }) continue
+            val now = System.currentTimeMillis()
+            val candidateEntry = QuarantineEntry(
+                slot = slot,
+                recipeId = curId,
+                reason = detail.ifBlank { feedback.wireName },
+                feedback = feedback.name,
+                recordedAtMs = now,
+                quarantinedAtMs = now
+            )
+            val hypotheticalChamber = state.copy(
+                quarantined = state.quarantined + ("${slot.name}:$curId" to candidateEntry),
+                failedAdapters = state.failedAdapters + adapter.adapterKey
+            )
+            val priorPins = LinkedHashMap<CastSlot, String>()
+            for (ps in CastSlot.ordered) {
+                if (ps.index < slot.index) {
+                    adapter.recipes[ps]?.id?.let { priorPins[ps] = it }
                 }
             }
-            val alts = CastRecipeRegistry.candidatesForSlot(slot, vec)
-                .filter { it.id != curId && it.id != "TRUST_REFUSE_DRM_WALL" }
-                .filter { !state.isQuarantined(slot, it.id) }
-                .filter { it.requires(vec, activeCaps) }
-                .filter { CastCubeCompiler.runSilentBuildKernel(it, vec) == null }
-                .filter { cand ->
-                    priorRecipes.all { prev -> cand.id !in prev.conflictsWith && prev.id !in cand.conflictsWith }
-                }
-                .filter { cand ->
-                    val hypothetical = LinkedHashMap(adapter.recipes)
-                    hypothetical[slot] = cand
-                    CastCubeCompiler.validateSelection(vec, hypothetical).valid
-                }
-            if (alts.isNotEmpty()) {
-                val now = System.currentTimeMillis()
-                chosenEntry = QuarantineEntry(
-                    slot = slot,
-                    recipeId = curId,
-                    reason = detail.ifBlank { feedback.wireName },
-                    feedback = feedback.name,
-                    recordedAtMs = now,
-                    quarantinedAtMs = now
+            val hasAlternative = CastCubeCompiler.compile(
+                CompileRequest(
+                    vector = vec,
+                    chamber = hypotheticalChamber,
+                    pinnedByUser = priorPins,
+                    maxCandidates = 4
                 )
+            ).candidates.any { cand ->
+                cand.adapterKey != adapter.adapterKey &&
+                    cand.recipes[CastSlot.TRUST]?.id != "TRUST_REFUSE_DRM_WALL"
+            }
+            if (hasAlternative) {
+                chosenEntry = candidateEntry
                 break
             }
         }

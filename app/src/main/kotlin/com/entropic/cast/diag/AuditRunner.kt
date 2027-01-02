@@ -66,16 +66,19 @@ class AuditRunner(
             busy = true
         }
         thread(name = "audit-runner", isDaemon = true) {
-            step("ENV") { log("ENV", "${Build.MODEL} API ${Build.VERSION.SDK_INT} audit=1 target=$host\n$linkInfo") }
-            step("SERVER") { selfTest() }
-            step("DLNA_TS") { dlna(host, "ts") }
-            step("DLNA_HLS") { dlna(host, "hls") }
-            step("MIRROR") { mirror(host) }
-            log("AUDIT", if (stopRequested) "END (stopped early on request)." else "END. Note what the TV showed during each step.")
-            sleepCheckingStop(1500)
-            mainHandler.post {
+            try {
+                step("ENV") { log("ENV", "${Build.MODEL} API ${Build.VERSION.SDK_INT} audit=1 target=$host\n$linkInfo") }
+                step("SERVER") { selfTest() }
+                step("DLNA_TS") { dlna(host, "ts") }
+                step("DLNA_HLS") { dlna(host, "hls") }
+                step("MIRROR") { mirror(host) }
+                runCatching {
+                    log("AUDIT", if (stopRequested) "END (stopped early on request)." else "END. Note what the TV showed during each step.")
+                }
+                sleepCheckingStop(1500)
+            } finally {
                 val text = synchronized(this) { busy = false; trace.toString() }
-                onDone(text)
+                mainHandler.post { onDone(text) }
             }
         }
     }
@@ -161,7 +164,8 @@ class AuditRunner(
     }
 
     private fun tag(xml: String, name: String) =
-        Regex("<$name>(.*?)</$name>").find(xml)?.groupValues?.get(1) ?: "?"
+        Regex("<(?:[A-Za-z0-9_-]+:)?$name(?:\\s[^>]*)?>(.*?)</(?:[A-Za-z0-9_-]+:)?$name>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(xml)?.groupValues?.get(1)?.trim() ?: "?"
 
     private fun soap(host: String, action: String): String {
         var c: HttpURLConnection? = null

@@ -146,14 +146,19 @@ object CastBridgeRuntime {
     private val probeInFlight = AtomicBoolean(false)
 
     @Volatile
+    private var initialized: Boolean = false
+
+    private val detachingForRestart = AtomicBoolean(false)
+
+    @Volatile
     private var verifyRunnable: Runnable? = null
 
     fun currentState(): CastBridgeState = state
 
     private fun ensureInitialized(context: Context) {
-        if (appCtx != null && castLauncher != null) return
+        if (initialized) return
         synchronized(lock) {
-            if (appCtx != null && castLauncher != null) return
+            if (initialized) return
             val ctx = context.applicationContext
             appCtx = ctx
             SessionTimeline.init(ctx)
@@ -170,7 +175,7 @@ object CastBridgeRuntime {
             // two callbacks.
             handler.onCastStopped = { _, _ ->
                 val ctx2 = appCtx
-                if (ctx2 != null) {
+                if (ctx2 != null && !detachingForRestart.get()) {
                     var transitionedFrom: String? = null
                     updateState(ctx2) { cur ->
                         when (cur.phase) {
@@ -201,7 +206,7 @@ object CastBridgeRuntime {
             }
             handler.onActiveModeChanged = { active ->
                 val ctx2 = appCtx
-                if (ctx2 != null && active == null) {
+                if (ctx2 != null && active == null && !detachingForRestart.get()) {
                     var transitionedFrom: String? = null
                     updateState(ctx2) { cur ->
                         when (cur.phase) {
@@ -297,6 +302,7 @@ object CastBridgeRuntime {
             castLauncher = launcher
             conduit = coord
             lanScanner = scanner
+            initialized = true
         }
     }
 
@@ -782,7 +788,7 @@ object CastBridgeRuntime {
             // from a foreground process is always allowed, and the trampoline's
             // onActivityResult flow back into onMediaProjectionResult() is unchanged.
             val intent = Intent(context, CastPermissionTrampolineActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
                 // R4-4: stamp THIS start intent's token into the trampoline so the grant
                 // resolves against the epoch it was captured under — not against whatever
                 // happens to sit in the shared pendingStartToken slot when the user
@@ -940,9 +946,7 @@ object CastBridgeRuntime {
             if (arbiterClaimToken > activeArbiterClaimToken) {
                 activeArbiterClaimToken = arbiterClaimToken
             }
-        }
-        updateState(context) {
-            it.copy(
+            state = state.copy(
                 phase = CastBridgeContract.PHASE_PROBING,
                 activeTarget = label,
                 activeShortLabel = label,
@@ -953,6 +957,9 @@ object CastBridgeRuntime {
                 errorFixAction = "",
                 errorFixLabel = ""
             )
+        }
+        runCatching {
+            context.contentResolver.notifyChange(CastBridgeContract.STATE_URI, null)
         }
         worker.execute {
             val launcher = castLauncher ?: return@execute
@@ -993,10 +1000,12 @@ object CastBridgeRuntime {
                     return@execute
                 }
             }
-            val started = launcher.startPipeline(
-                ir = prepared.ir,
-                captureHub = hub,
-                onStartOutcome = { ok, detail ->
+            detachingForRestart.set(true)
+            val started = try {
+                launcher.startPipeline(
+                    ir = prepared.ir,
+                    captureHub = hub,
+                    onStartOutcome = { ok, detail ->
                     if (!epochGate.isCurrent(startToken)) {
                         // M-22 race (b): stopCast landed mid-startup. The stop path already
                         // set IDLE and stopped whatever was live when it ran; anything this
@@ -1056,7 +1065,10 @@ object CastBridgeRuntime {
                         }
                     }
                 }
-            )
+                )
+            } finally {
+                detachingForRestart.set(false)
+            }
             if (!started) {
                 if (epochGate.isCurrent(startToken)) {
                     // The launch was refused before consuming the consent Intent; drop the cached
@@ -1090,12 +1102,17 @@ object CastBridgeRuntime {
         synchronized(lock) {
             cancelVerifyLocked()
             val r = Runnable {
-                if (!epochGate.isCurrent(myEpoch)) return@Runnable
                 val alive = castHandler?.activeMode() != null
-                if (alive && state.phase == CastBridgeContract.PHASE_CASTING) {
-                    updateState(context) {
-                        it.copy(verifiedLive = true)
+                if (!alive) return@Runnable
+                var changed = false
+                synchronized(lock) {
+                    if (epochGate.isCurrent(myEpoch) && state.phase == CastBridgeContract.PHASE_CASTING && !state.verifiedLive) {
+                        state = state.copy(verifiedLive = true)
+                        changed = true
                     }
+                }
+                if (changed) {
+                    runCatching { context.contentResolver.notifyChange(CastBridgeContract.STATE_URI, null) }
                 }
             }
             verifyRunnable = r
@@ -1121,7 +1138,7 @@ object CastBridgeRuntime {
         // up to ~1.5 s — the old tag-only release then dropped the NEW start's
         // registration and left its live cast unarbitrated (the M-24 violation). The
         // token-checked release only clears the registration this stop observed at
-        // entry; -1 (not owner) degrades to the same no-op the tag-only form had.
+        // entry; NO_CLAIM (-1) is a safe no-op.
         val arbiterClaimToken = ActiveCastArbiter.PROCESS.currentClaimTokenOf(BRIDGE_OWNER_TAG)
         stopBridgeCast(context, reason)
         ActiveCastArbiter.PROCESS.release(BRIDGE_OWNER_TAG, arbiterClaimToken)
@@ -1139,7 +1156,7 @@ object CastBridgeRuntime {
      * preemption hook cannot recurse.
      */
     private fun stopBridgeCast(context: Context, reason: String) {
-        epochGate.bump()
+        val stopEpoch = epochGate.bump()
         // R4-4: a stop consumes any start intent still awaiting its consent grant —
         // the in-flight refusal must not outlive the cast it was guarding, and a late
         // grant for the stopped intent is dropped by the M-22 gate below anyway.
@@ -1149,18 +1166,27 @@ object CastBridgeRuntime {
         }
         cancelVerify()
         runCatching { castHandler?.stopAll(reason) }
+        if (!epochGate.isCurrent(stopEpoch)) return
         runCatching { captureHub?.release() }
+        if (!epochGate.isCurrent(stopEpoch)) return
         cachedPermission = null
-        updateState(context) {
-            it.copy(
-                phase = CastBridgeContract.PHASE_IDLE,
-                verifiedLive = false,
-                errorCode = "",
-                errorTitle = "",
-                errorExplanation = "",
-                errorFixAction = "",
-                errorFixLabel = ""
-            )
+        var published = false
+        synchronized(lock) {
+            if (epochGate.isCurrent(stopEpoch)) {
+                state = state.copy(
+                    phase = CastBridgeContract.PHASE_IDLE,
+                    verifiedLive = false,
+                    errorCode = "",
+                    errorTitle = "",
+                    errorExplanation = "",
+                    errorFixAction = "",
+                    errorFixLabel = ""
+                )
+                published = true
+            }
+        }
+        if (published) {
+            runCatching { context.contentResolver.notifyChange(CastBridgeContract.STATE_URI, null) }
         }
     }
 
@@ -1172,6 +1198,15 @@ object CastBridgeRuntime {
         val adapterKey = extras?.getString(CastBridgeContract.ARG_ADAPTER_KEY)?.ifBlank { null } ?: s.activeAdapterKey
         val label = extras?.getString(CastBridgeContract.ARG_SHORT_LABEL)?.ifBlank { null } ?: s.activeShortLabel
         val hostIp = extras?.getString(CastBridgeContract.ARG_HOST_IP)?.ifBlank { null } ?: s.activeHostIp
+        val servicesJson = extras?.getString(CastBridgeContract.ARG_SERVICES_JSON)
+        val services = if (!servicesJson.isNullOrBlank()) {
+            runCatching {
+                val arr = JSONArray(servicesJson)
+                (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+            }.getOrNull() ?: s.activeServices
+        } else {
+            s.activeServices
+        }
         val saved = SavedCastStore.save(
             context = context,
             profile = SavedCastProfile(
@@ -1180,7 +1215,7 @@ object CastBridgeRuntime {
                 adapterKey = adapterKey,
                 shortLabel = label,
                 hostIp = hostIp,
-                services = s.activeServices
+                services = services
             )
         )
         if (saved) {

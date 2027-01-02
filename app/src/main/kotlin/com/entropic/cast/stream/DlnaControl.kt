@@ -46,9 +46,16 @@ class DlnaControl(
         dlnaMonitor.shutdown()
     }
 
-    fun sendDlnaStopSync(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) {
-        dlnaGen.incrementAndGet()
-        dlnaMonitor.stopMonitoring()
+    fun sendDlnaStopSync(
+        targetHost: String,
+        targetPort: Int = 60099,
+        controlUrlOverride: String? = null,
+        bumpGen: Boolean = true
+    ) {
+        if (bumpGen) {
+            dlnaGen.incrementAndGet()
+            dlnaMonitor.stopMonitoring()
+        }
         val liveResolved = if (lastResolvedHost == targetHost) lastResolvedControlUrl else null
         val ctrlUrl = liveResolved?.takeIf { it.isNotBlank() }
             ?: controlUrlOverride?.takeIf { it.isNotBlank() }

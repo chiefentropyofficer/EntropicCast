@@ -105,13 +105,14 @@ class ScreenCaptureHub(private val context: Context) {
             localMp = mp
             val cb = object : MediaProjection.Callback() {
                 override fun onStop() {
-                    SessionTimeline.state("CAPTURE_REVOKED", "Shared MediaProjection stopped by system/user", connId)
                     val perStream: (() -> Unit)?
                     synchronized(lock) {
+                        if (projectionCallback !== this) return
                         perStream = currentRevokeListener
                         currentRevokeListener = null
                         currentSurface = null
                     }
+                    SessionTimeline.state("CAPTURE_REVOKED", "Shared MediaProjection stopped by system/user", connId)
                     releaseInternal(stopProjection = false, connId = connId)
                     runCatching { perStream?.invoke() }
                     runCatching { globalRevokeListener?.invoke() }
@@ -140,15 +141,12 @@ class ScreenCaptureHub(private val context: Context) {
 
             // Surface-loss notification: the pacer parks silently after repeated swap errors;
             // post off the pacer thread so the hub never stalls command processing on `lock`.
-            activePacer?.onOutputSurfaceLost = {
+            val pacerForCallback = activePacer
+            pacerForCallback?.onOutputSurfaceLost = {
                 mainHandler.post {
-                    SessionTimeline.err(
-                        "CAPTURE_HUB",
-                        "EGL pacer lost the encoder surface after repeated swap errors",
-                        connId = connId
-                    )
                     val perStream: (() -> Unit)?
                     synchronized(lock) {
+                        if (eglPacer !== pacerForCallback) return@post
                         // The pacer destroyed this EGL window surface itself; drop the stale
                         // attach bookkeeping so later detach/attach calls see a clean state,
                         // AND hand the loss to the stream that owned the surface (mirroring
@@ -158,6 +156,11 @@ class ScreenCaptureHub(private val context: Context) {
                         currentRevokeListener = null
                         currentSurface = null
                     }
+                    SessionTimeline.err(
+                        "CAPTURE_HUB",
+                        "EGL pacer lost the encoder surface after repeated swap errors",
+                        connId = connId
+                    )
                     runCatching { perStream?.invoke() }
                 }
             }

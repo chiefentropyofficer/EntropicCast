@@ -254,8 +254,12 @@ class TestStreamServer(
         dlna.stopMonitoring()
     }
 
-    fun sendDlnaStopSync(targetHost: String, targetPort: Int = 60099, controlUrlOverride: String? = null) =
-        dlna.sendDlnaStopSync(targetHost, targetPort, controlUrlOverride)
+    fun sendDlnaStopSync(
+        targetHost: String,
+        targetPort: Int = 60099,
+        controlUrlOverride: String? = null,
+        bumpGen: Boolean = true
+    ) = dlna.sendDlnaStopSync(targetHost, targetPort, controlUrlOverride, bumpGen)
 
     fun stopServerIfGen(expectedGen: Long) {
         // Low-7/C-1: the generation check and the stop's lifecycle transition are ONE
@@ -327,7 +331,7 @@ class TestStreamServer(
         // successor's token.
         val startGen = startServer(desiredPort).second
         bindLatch?.let { runCatching { it.await(2_000, TimeUnit.MILLISECONDS) } }
-        if (!running.get()) return null
+        if (!running.get() || serverLease.currentGen() != startGen) return null
         activePipelineIr = ir
         activeCaptureHub = captureHub
         val path = ir.pack.streamPath.takeIf { it == "/direct" || it == "/cast" || it == "/live.mjpeg" } ?: "/direct"
@@ -348,7 +352,7 @@ class TestStreamServer(
         // no-ops instead of capturing the successor's token and killing its server.
         val startGen = startServer(desiredPort).second
         bindLatch?.let { runCatching { it.await(2_000, TimeUnit.MILLISECONDS) } }
-        if (!running.get()) return null
+        if (!running.get() || serverLease.currentGen() != startGen) return null
         activePipelineIr = ir
         activeCaptureHub = captureHub
         if (ir.pack.container == com.entropic.cast.conduit.PackContainer.HLS_LIVE) {
@@ -360,7 +364,7 @@ class TestStreamServer(
                 captureHub = captureHub
             )
             hls.waitForLiveStartWindow()
-            if (!running.get()) return null
+            if (!running.get() || serverLease.currentGen() != startGen) return null
         }
         val path = ir.pack.streamPath.ifBlank { "/live.m3u8" }
         return "http://${com.entropic.cast.probe.hostHeader(phoneIp, localPort)}$path" to startGen

@@ -2,7 +2,6 @@
 <resources>
     <!-- Canonical ENTROPIC // DATUM Graphite Matte palette -->
     <color name="datum_ground">#111214</color>
-    <color name="datum_well">#0A0B0C</color>
     <color name="datum_ink">#ECEAE4</color>
     <color name="datum_ink_secondary">#9E9C94</color>
     <color name="datum_ink_muted">#63615A</color>

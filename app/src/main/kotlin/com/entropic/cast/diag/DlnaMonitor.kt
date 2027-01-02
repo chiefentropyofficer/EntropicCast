@@ -49,6 +49,7 @@ class DlnaMonitor(
     @Volatile private var subscriptionPath: String = "/AVTransport/event"
     @Volatile private var subscriptionTimeoutSec: Int = 300
     @Volatile private var lastSubscribeMs: Long = 0L
+    @Volatile private var lastRenewAttemptMs: Long = 0L
     @Volatile private var queriedHost: String? = null
 
     fun postSoapLogged(
@@ -360,8 +361,12 @@ class DlnaMonitor(
             lastMs = lastSubscribeMs
         }
         if (sid.isNullOrBlank() || subHost.isNullOrBlank() || subPort <= 0 || lastMs <= 0L) return
-        // Renew at 80% of the granted window (grantedSec * 800L == 0.8 * grantedSec * 1000)
-        if (System.currentTimeMillis() < lastMs + grantedSec * 800L) return
+        val nowMs = System.currentTimeMillis()
+        // Renew at 80% of the granted window (grantedSec * 800L == 0.8 * grantedSec * 1000),
+        // with a 10s backoff after transient renewal failures so the 1s poll loop isn't stalled.
+        if (nowMs < lastMs + grantedSec * 800L) return
+        if (nowMs - lastRenewAttemptMs < 10_000L) return
+        lastRenewAttemptMs = nowMs
 
         SessionTimeline.tx("UPNP_RENEW", "SUBSCRIBE $subPath SID=$sid TIMEOUT=Second-300 (renewal)", connId)
         var status = -1
@@ -489,15 +494,17 @@ class DlnaMonitor(
 
     private fun readAsciiLine(input: InputStream): String? {
         val buf = ByteArrayOutputStream(128)
-        while (buf.size() < MAX_HEADER_LINE_BYTES) {
+        var rawBytes = 0
+        while (rawBytes < MAX_HEADER_LINE_BYTES) {
             val b = input.read()
             if (b < 0) return if (buf.size() == 0) null else buf.toString("ISO-8859-1")
             if (b == 0x0A) break
+            rawBytes++
             if (b != 0x0D) buf.write(b)
         }
         // Endless line with no LF (hostile/broken peer): return null so callers abort the parse
         // (soTimeout alone cannot catch this since data keeps arriving).
-        return if (buf.size() >= MAX_HEADER_LINE_BYTES) null else buf.toString("ISO-8859-1")
+        return if (rawBytes >= MAX_HEADER_LINE_BYTES) null else buf.toString("ISO-8859-1")
     }
 
     private fun postSoapQuietly(urlStr: String, soapAction: String, xmlBody: String, label: String, connId: Int): SoapReply {

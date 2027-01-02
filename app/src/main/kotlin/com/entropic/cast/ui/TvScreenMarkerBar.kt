@@ -102,6 +102,4 @@ object TvScreenMarkerBar {
         }
         return root
     }
-
-    private fun dp(context: Context, v: Int): Int = DatumTokens.dp(context, v)
 }

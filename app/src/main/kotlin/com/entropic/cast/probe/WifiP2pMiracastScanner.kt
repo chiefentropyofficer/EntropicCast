@@ -75,8 +75,10 @@ object WifiP2pMiracastScanner {
 
         val handler = Handler(mainLooper)
         val cleaned = AtomicBoolean(false)
+        val peerReq = java.util.concurrent.atomic.AtomicReference<Runnable?>(null)
         fun teardown(stalled: Boolean) {
             if (!cleaned.compareAndSet(false, true)) return
+            peerReq.getAndSet(null)?.let { handler.removeCallbacks(it) }
             if (stalled) {
                 onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "WFD_P2P", "discoverPeers/requestPeers callback never fired; releasing scan after 4s"))
             }
@@ -87,10 +89,9 @@ object WifiP2pMiracastScanner {
         // Watchdog: a never-firing discoverPeers/requestPeers callback must not wedge `scanning`
         // forever — force the same idempotent teardown after ~4s if no callback released it first.
         val watchdog = Runnable { teardown(stalled = true) }
-        var peerReq: Runnable? = null
         fun cleanup() {
             handler.removeCallbacks(watchdog)
-            peerReq?.let { handler.removeCallbacks(it) }
+            peerReq.getAndSet(null)?.let { handler.removeCallbacks(it) }
             teardown(stalled = false)
         }
         handler.postDelayed(watchdog, 4_000L)
@@ -98,7 +99,9 @@ object WifiP2pMiracastScanner {
         runCatching {
             mgr.discoverPeers(channel, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
+                    if (cleaned.get()) return
                     val req = Runnable {
+                        if (cleaned.get()) return@Runnable
                         runCatching {
                             mgr.requestPeers(channel) { peerList ->
                                 val devices = peerList?.deviceList.orEmpty()
@@ -128,8 +131,12 @@ object WifiP2pMiracastScanner {
                             }
                         }.onFailure { cleanup() }
                     }
-                    peerReq = req
-                    handler.postDelayed(req, 2_200L)
+                    peerReq.set(req)
+                    if (!cleaned.get()) {
+                        handler.postDelayed(req, 2_200L)
+                    } else {
+                        peerReq.set(null)
+                    }
                 }
 
                 override fun onFailure(reason: Int) {

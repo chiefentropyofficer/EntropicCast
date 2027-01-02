@@ -361,10 +361,10 @@ class CastProbeEngine(
                     val effectiveAirPlayFairPlay = if (classicClearAirPlay) false else airPlayFacts.requiresFairPlay
                     val webOsDetected = (3000 in verifiedOpenPorts || 3001 in verifiedOpenPorts) ||
                         targetSsdp.any { it.st.contains("webos", true) || it.server.contains("webOS", true) } ||
-                        upnpMeta.manufacturer.contains("LG", ignoreCase = true) && (3000 in openPorts || 3001 in openPorts)
+                        upnpMeta.manufacturer.contains("LG", ignoreCase = true) && (3000 in verifiedOpenPorts || 3001 in verifiedOpenPorts)
                     val vidaaDetected = (36669 in verifiedOpenPorts) ||
                         ssdpServerHeader.contains("VIDAA", ignoreCase = true) ||
-                        upnpMeta.manufacturer.contains("Hisense", ignoreCase = true) && 36669 in openPorts
+                        upnpMeta.manufacturer.contains("Hisense", ignoreCase = true) && 36669 in verifiedOpenPorts
 
                     val preSnap = SinkProbeSnapshot(
                         targetHost = host,

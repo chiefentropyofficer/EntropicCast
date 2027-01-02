@@ -12,6 +12,14 @@ object QrMatrixEncoder {
 
     data class QrMatrix(val size: Int, val modules: BooleanArray) {
         operator fun get(x: Int, y: Int): Boolean = modules[y * size + x]
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is QrMatrix) return false
+            return size == other.size && modules.contentEquals(other.modules)
+        }
+
+        override fun hashCode(): Int = 31 * size + modules.contentHashCode()
     }
 
     // Version 1..6 Level L parameters: (version, totalCodewords, ecCodewordsPerBlock, alignmentCenters)
@@ -355,7 +363,8 @@ object QrMatrixEncoder {
             if (at(i) && !at(i + 1) && at(i + 2) && at(i + 3) && at(i + 4) && !at(i + 5) && at(i + 6)) {
                 val lightBefore = i >= 4 && !at(i - 4) && !at(i - 3) && !at(i - 2) && !at(i - 1)
                 val lightAfter = i + 10 < len && !at(i + 7) && !at(i + 8) && !at(i + 9) && !at(i + 10)
-                if (lightBefore || lightAfter) count++
+                if (lightBefore) count++
+                if (lightAfter) count++
             }
             i++
         }

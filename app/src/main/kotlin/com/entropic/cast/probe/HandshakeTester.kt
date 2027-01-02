@@ -347,9 +347,9 @@ object HandshakeTester {
             .replace(">", "&gt;")
 
     private fun tag(xml: String, name: String): String? =
-        Regex("<$name>([^<]+)</$name>", RegexOption.IGNORE_CASE)
+        Regex("<(?:[A-Za-z0-9_-]+:)?$name(?:\\s[^>]*)?>([^<]+)</(?:[A-Za-z0-9_-]+:)?$name>", RegexOption.IGNORE_CASE)
             .find(xml)?.groupValues?.get(1)?.trim()
 
     private val SERVICE_BLOCK_RX =
-        Regex("<service>(.*?)</service>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        Regex("<(?:[A-Za-z0-9_-]+:)?service(?:\\s[^>]*)?>(.*?)</(?:[A-Za-z0-9_-]+:)?service>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
 }

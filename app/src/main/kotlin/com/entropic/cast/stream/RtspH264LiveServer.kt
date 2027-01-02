@@ -577,18 +577,20 @@ class RtspH264LiveServer(
                         headers[line.substring(0, idx).trim().lowercase(Locale.US)] = line.substring(idx + 1).trim()
                     }
                 }
-                val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
-                if (contentLen > 65536) {
+                val contentLenRaw = headers["content-length"]?.trim()
+                val contentLen = if (contentLenRaw.isNullOrEmpty()) 0L else (contentLenRaw.toLongOrNull() ?: Long.MAX_VALUE)
+                if (contentLen > 65536L || contentLen < 0L) {
                     val cseqErr = headers["cseq"] ?: "1"
                     val errReply = "RTSP/1.0 413 Request Entity Too Large\r\nCSeq: $cseqErr\r\nConnection: close\r\n\r\n"
-                    runCatching { cli.sendControl(errReply.toByteArray(Charsets.US_ASCII)) }
+                    runCatching { sendRtspReply(cli, errReply) }
                     break
                 }
-                if (contentLen in 1..65536) {
-                    val body = ByteArray(contentLen)
+                if (contentLen in 1L..65536L) {
+                    val bodyLen = contentLen.toInt()
+                    val body = ByteArray(bodyLen)
                     var read = 0
-                    while (read < contentLen) {
-                        val n = input.read(body, read, contentLen - read)
+                    while (read < bodyLen) {
+                        val n = input.read(body, read, bodyLen - read)
                         if (n < 0) break
                         read += n
                     }
@@ -643,7 +645,7 @@ class RtspH264LiveServer(
                         } else {
                             if (tr.clientRtpPort !in 1..65535) {
                                 val errReply = "RTSP/1.0 461 Unsupported Transport\r\nCSeq: $cseq\r\n\r\n"
-                                cli.sendControl(errReply.toByteArray(Charsets.US_ASCII))
+                                sendRtspReply(cli, errReply)
                                 continue
                             }
                             cli.isTcpInterleaved = false

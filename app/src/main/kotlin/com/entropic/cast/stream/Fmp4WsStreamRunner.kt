@@ -151,13 +151,13 @@ object Fmp4WsStreamRunner {
                             break
                         }
                         WebSocketServerUtil.OPCODE_TEXT, WebSocketServerUtil.OPCODE_BINARY -> {
-                            if (frame.fin) {
-                                dispatchDataMessage(frame.opcode, frame.payload)
-                            } else if (fragBuf != null) {
+                            if (fragBuf != null) {
                                 // A new data message while another is still fragmented is
                                 // illegal per RFC 6455 §5.4 (no interleaving).
                                 protocolError()
                                 break
+                            } else if (frame.fin) {
+                                dispatchDataMessage(frame.opcode, frame.payload)
                             } else {
                                 fragOpcode = frame.opcode
                                 fragBuf = ByteArrayOutputStream().apply { write(frame.payload) }

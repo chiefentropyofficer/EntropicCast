@@ -147,8 +147,8 @@ object LogCausalAnalyzer {
     /** Tail probes legally land within 512 KiB + alignment of the declared sized-TS EOF. */
     private const val TAIL_PROBE_WINDOW_BYTES = 600_000L
 
-    /** RTSP wire tags actually emitted by the classic/dynamic AirPlay clients (the receiver's RTSP). */
-    private val rtspWireTags = setOf("RTSP", "RTSP_CONN", "RTSP_TX")
+    /** RTSP wire tags emitted by the classic/dynamic AirPlay clients (not the local DLNA RTSP server). */
+    private val rtspWireTags = setOf("RTSP", "AIRPLAY_PAIR", "AIRPLAY_RTSP")
 
     fun analyze(
         events: List<SessionTimeline.TimelineEvent>,
@@ -320,7 +320,7 @@ object LogCausalAnalyzer {
                         sawBrowserDirectFailed = true
                     }
                 }
-                "HLS", "HLS_ENC_FMT", "MPEG_TS", "CAPTURE", "CAPTURE_HUB", "CAPTURE_SVC", "EGL_PACER", "ENC_CFG", "ENC_FMT", "WS_MSE" -> {
+                "HLS", "HLS_ENC_FMT", "MPEG_TS", "CAPTURE", "CAPTURE_HUB", "CAPTURE_SVC", "EGL_PACER", "ENC_CFG", "ENC_FMT", "WS_MSE", "RTSP_ENC", "FMP4_HTTP" -> {
                     if (e.dir == SessionTimeline.Dir.ERR) {
                         sawEncoderErr = true
                     }
@@ -362,12 +362,12 @@ object LogCausalAnalyzer {
             ir.talk.protocol == TalkProtocol.HISENSE_VIDAA_MQTT ||
             ir.talk.protocol == TalkProtocol.ROKU_ECP
         if (sawControlLaunchFailed ||
-            (isAutomatedControlLaunch && httpReqCount == 0 && !sawBrowserDirectFailed &&
+            (!headEvidenceWrapped && isAutomatedControlLaunch && httpReqCount == 0 && !sawBrowserDirectFailed &&
                 feedback in setOf(VisualFeedback.BLACK_SCREEN, VisualFeedback.LOADING, VisualFeedback.NO_DISPLAY, VisualFeedback.ERROR))
         ) {
             symptoms += WireSymptom.CONTROL_LAUNCH_FAILED
         }
-        val directBrowserSurfaceReached = httpReqCount > 0
+        val directBrowserSurfaceReached = httpReqCount > 0 || headEvidenceWrapped
         if (sawBrowserDirectFailed ||
             (ir.pack.container == PackContainer.DIRECT_FRAME_WS &&
                 directBrowserSurfaceReached &&

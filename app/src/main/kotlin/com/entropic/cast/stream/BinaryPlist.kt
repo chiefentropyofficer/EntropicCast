@@ -142,7 +142,9 @@ object BinaryPlist {
         if (offsetSize !in listOf(1, 2, 4, 8) || refSize !in listOf(1, 2, 4)) return null
         if (numObjects <= 0L || numObjects > 10_000L) return null
         if (topObject < 0L || topObject >= numObjects) return null
-        if (offsetTableOffset < 8L || offsetTableOffset + numObjects * offsetSize > trailerOff.toLong()) return null
+        if (offsetTableOffset < 8L || offsetTableOffset > trailerOff.toLong() ||
+            numObjects * offsetSize > trailerOff.toLong() - offsetTableOffset
+        ) return null
 
         val offsets = IntArray(numObjects.toInt())
         val baseOff = offsetTableOffset.toInt()

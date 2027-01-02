@@ -115,23 +115,24 @@ class WifiTargetManager(private val context: Context) {
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                handleWifiUpdate(network, onLinkChanged)
+                handleWifiUpdate(this, network, onLinkChanged)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                handleWifiUpdate(network, onLinkChanged)
+                handleWifiUpdate(this, network, onLinkChanged)
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                     !networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 ) {
-                    handleWifiUpdate(network, onLinkChanged)
+                    handleWifiUpdate(this, network, onLinkChanged)
                 }
             }
 
             override fun onLost(network: Network) {
                 val wasObserved = synchronized(cbLock) {
+                    if (osWifiCallback !== this) return
                     val was = observedWifiNetwork == network
                     if (was) observedWifiNetwork = null
                     was
@@ -140,6 +141,9 @@ class WifiTargetManager(private val context: Context) {
                     // Wi-Fi Direct / Miracast peers observed on the lost link must not leak
                     // into later probe verdicts (audit Low-25).
                     WifiP2pMiracastScanner.clearPeers()
+                }
+                synchronized(cbLock) {
+                    if (osWifiCallback !== this) return
                 }
                 bindToActiveWifiForLan()
                 val link = inspectActiveWifiLink()
@@ -150,10 +154,15 @@ class WifiTargetManager(private val context: Context) {
         runCatching { connectivityManager.registerNetworkCallback(req, cb) }
     }
 
-    private fun handleWifiUpdate(network: Network, onLinkChanged: (ActiveWifiLink) -> Unit) {
+    private fun handleWifiUpdate(
+        callback: ConnectivityManager.NetworkCallback,
+        network: Network,
+        onLinkChanged: (ActiveWifiLink) -> Unit
+    ) {
         val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
         if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
         val prev = synchronized(cbLock) {
+            if (osWifiCallback !== callback) return
             val p = observedWifiNetwork
             observedWifiNetwork = network
             p
@@ -169,7 +178,10 @@ class WifiTargetManager(private val context: Context) {
             // previous observation window are suspect for the same staleness reason.
             WifiP2pMiracastScanner.clearPeers()
         }
-        runCatching { connectivityManager.bindProcessToNetwork(network) }
+        synchronized(cbLock) {
+            if (osWifiCallback !== callback) return
+            runCatching { connectivityManager.bindProcessToNetwork(network) }
+        }
         val link = inspectActiveWifiLink()
         mainHandler.post { onLinkChanged(link) }
     }
@@ -245,7 +257,6 @@ class WifiTargetManager(private val context: Context) {
         }
         return runCatching {
             connectivityManager.bindProcessToNetwork(wifi)
-            true
         }.getOrDefault(false)
     }
 
@@ -264,9 +275,12 @@ class WifiTargetManager(private val context: Context) {
             null
         }
         @Suppress("DEPRECATION")
-        val info: WifiInfo? = capsWifi ?: runCatching { wifiManager.connectionInfo }.getOrNull()
+        val legacyInfo: WifiInfo? = runCatching { wifiManager.connectionInfo }.getOrNull()
+        val info: WifiInfo? = capsWifi ?: legacyInfo
 
-        val ssidRaw = info?.ssid?.removePrefix("\"")?.removeSuffix("\"").orEmpty()
+        val capsSsid = capsWifi?.ssid?.removePrefix("\"")?.removeSuffix("\"").orEmpty()
+        val legacySsid = legacyInfo?.ssid?.removePrefix("\"")?.removeSuffix("\"").orEmpty()
+        val ssidRaw = if (capsSsid.isNotBlank() && capsSsid != "<unknown ssid>") capsSsid else legacySsid
         val ssid = if (ssidRaw.isBlank() || ssidRaw == "<unknown ssid>") "(hidden/unknown)" else ssidRaw
 
         val ipv4Link = lp?.linkAddresses?.firstOrNull {

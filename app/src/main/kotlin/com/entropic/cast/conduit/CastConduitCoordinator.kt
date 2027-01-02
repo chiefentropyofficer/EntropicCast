@@ -145,9 +145,10 @@ data class ConduitUiSnapshot(
  * last-writer-wins clobbered either.
  */
 class CastConduitCoordinator(
-    private val context: Context,
+    context: Context,
     private val onLog: (ProbeLogEntry) -> Unit
 ) {
+    private val context: Context = context.applicationContext
     private val lock = Any()
     private var targetGen: Long = 0L
 
@@ -201,6 +202,10 @@ class CastConduitCoordinator(
     /** M-8: coordinator-owned background executor — solve work never runs on the caller's (UI) thread. */
     private val solveExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "conduit-solve").apply { isDaemon = true }
+    }
+
+    fun shutdown() {
+        solveExecutor.shutdownNow()
     }
 
     private var lastHealBanner: String = ""
@@ -643,6 +648,10 @@ class CastConduitCoordinator(
                 return@synchronized null
             }
             val cloned = CastAdapterStore.cloneBlueprintForSink(sealed, vec) ?: return@synchronized null
+            if (chamber.isAdapterFailed(cloned.adapterKey)) {
+                SessionTimeline.state("CONDUIT_SEALED", "Sealed fast path skipped: rebound lane (${cloned.adapterKey}) failed in the Elimination Chamber")
+                return@synchronized null
+            }
             val box = lastGlovebox ?: SinkGlovebox(vec.fingerprint)
             val ir = CastPipelineIrCompiler.compileIr(cloned, vec, box, captureSourceMode)
             val startSeq = SessionTimeline.beginAttempt()
@@ -946,8 +955,10 @@ class CastConduitCoordinator(
         val shouldExpandFastPath: Boolean
         var chamberCommitted = updatedChamber
         var chamberReMerged = false
-        val healBaseRev: Long
-        val resetCountAtHealStart: Long
+        var healGlovebox = glovebox
+        var deckSizeSnapshot: Int
+        var healBaseRev: Long
+        var resetCountAtHealStart: Long
         synchronized(lock) {
             if (targetGen != myGen) {
                 // Target switched mid-attempt: the failure still happened on the OLD
@@ -1007,6 +1018,8 @@ class CastConduitCoordinator(
             currentLedgerSnapshot = attemptLedger.toList()
             triedHashesSnapshot = triedIrHashes.toSet()
             nextHealPass = sessionHealPass + 1
+            healGlovebox = lastGlovebox ?: glovebox
+            deckSizeSnapshot = activeDeck.size
             healBaseRev = conduitRev
             resetCountAtHealStart = chamberResetCount
         }
@@ -1018,6 +1031,10 @@ class CastConduitCoordinator(
             ensureFullDeckSolved(3)
             nextCandidate = synchronized(lock) {
                 if (targetGen != myGen) return FeedbackOutcome.NoActive
+                healGlovebox = lastGlovebox ?: healGlovebox
+                deckSizeSnapshot = activeDeck.size
+                healBaseRev = conduitRev
+                resetCountAtHealStart = chamberResetCount
                 activeDeck.firstOrNull {
                     it.status == CandidateStatus.READY ||
                         it.status == CandidateStatus.HEALED ||
@@ -1045,14 +1062,14 @@ class CastConduitCoordinator(
         log(
             ProbeLevel.STEP,
             "SELF_HEAL",
-            "All ${activeDeck.size} candidate(s) failed — auditing Master Log (${currentLedgerSnapshot.size} attempt slices) for self-heal pass $nextHealPass/${MasterLogSelfHealer.MAX_HEAL_PASSES}..."
+            "All $deckSizeSnapshot candidate(s) failed — auditing Master Log (${currentLedgerSnapshot.size} attempt slices) for self-heal pass $nextHealPass/${MasterLogSelfHealer.MAX_HEAL_PASSES}..."
         )
         SessionTimeline.state("SELF_HEAL", "Starting pass=$nextHealPass attempts=${currentLedgerSnapshot.size}")
 
         val healResult = MasterLogSelfHealer.heal(
             vec = vec,
             chamber = chamberCommitted,
-            glovebox = glovebox,
+            glovebox = healGlovebox,
             attempts = currentLedgerSnapshot,
             healPass = nextHealPass,
             triedIrHashes = triedHashesSnapshot,
@@ -1063,7 +1080,7 @@ class CastConduitCoordinator(
         // re-applicable deltas so the commit MERGES them onto the LATEST chamber/glovebox
         // instead of swapping in the stale-derived whole state.
         val chamberDelta = ConduitRevisionGate.chamberDelta(chamberCommitted, healResult.updatedChamber)
-        val gloveboxDelta = ConduitRevisionGate.gloveboxDelta(glovebox, healResult.updatedGlovebox)
+        val gloveboxDelta = ConduitRevisionGate.gloveboxDelta(healGlovebox, healResult.updatedGlovebox)
 
         if (healResult.status == HealStatus.HEALED && healResult.healedCandidates.isNotEmpty()) {
             val healedDeck = healResult.healedCandidates.mapIndexed { idx, adapter ->
@@ -1447,7 +1464,7 @@ class CastConduitCoordinator(
         val target: CompiledCastAdapter = if (existingIdx >= 0) {
             compiledCandidates[existingIdx]
         } else {
-            CastAdapterStore.cloneBlueprintForSink(sealed, vec) ?: CastCubeCompiler.compile(
+            val cloned = CastAdapterStore.cloneBlueprintForSink(sealed, vec) ?: CastCubeCompiler.compile(
                 CompileRequest(
                     vector = vec,
                     chamber = chamber,
@@ -1457,6 +1474,11 @@ class CastConduitCoordinator(
                     maxCandidates = 1
                 )
             ).candidates.firstOrNull() ?: return compiledCandidates
+            if (chamber.isAdapterFailed(cloned.adapterKey)) {
+                SessionTimeline.state("CONDUIT_SEALED", "Sealed Primary skipped: rebound lane (${cloned.adapterKey}) failed in the Elimination Chamber")
+                return compiledCandidates
+            }
+            cloned
         }
         // Never let a slower sealed fallback (e.g. DLNA) demote an unquarantined faster DeliveryTier (e.g. Cast 0F5096E8 / AirPlay / Direct)
         val others = compiledCandidates.filterNot { it.adapterKey == target.adapterKey }

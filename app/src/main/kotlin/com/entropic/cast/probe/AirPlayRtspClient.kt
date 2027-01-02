@@ -328,14 +328,16 @@ class AirPlayRtspClient(
 
         fun readLine(): ByteArray? {
             val buf = ByteArrayOutputStream(128)
+            var rawBytes = 0
             while (true) {
                 val b = input.read()
                 if (b == -1) return if (buf.size() == 0) null else buf.toByteArray()
                 if (b == 0x0A) break
+                rawBytes++
+                if (rawBytes > MAX_HEADER_LINE_BYTES) {
+                    throw java.io.IOException("RTSP line exceeds $MAX_HEADER_LINE_BYTES bytes")
+                }
                 if (b != 0x0D) {
-                    if (buf.size() >= MAX_HEADER_LINE_BYTES) {
-                        throw java.io.IOException("RTSP line exceeds $MAX_HEADER_LINE_BYTES bytes")
-                    }
                     buf.write(b)
                 }
             }

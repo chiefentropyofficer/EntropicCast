@@ -86,14 +86,18 @@ object LanPrefix {
         val s = ip.trim()
         val parts = s.split('.')
         if (parts.size != 4) return null
-        for (p in parts) {
+        val out = ByteArray(4)
+        for (i in 0 until 4) {
+            val p = parts[i]
             if (p.isEmpty() || p.length > 3) return null
+            if (p.any { it !in '0'..'9' }) return null
             // reject leading zeros: "010" is octal-ambiguous in some parsers
             if (p.length > 1 && p[0] == '0') return null
             val v = p.toIntOrNull() ?: return null
             if (v !in 0..255) return null
+            out[i] = v.toByte()
         }
-        return runCatching { InetAddress.getByName(s).address }.getOrNull()?.takeIf { it.size == 4 }
+        return out
     }
 
     /** High-bit mask for the trailing partial byte of a non-byte-aligned prefix (index = remaining bits 1..7). */

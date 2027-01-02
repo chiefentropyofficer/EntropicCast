@@ -65,7 +65,6 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:excludeFromRecents="true"
             android:exported="true"
-            android:noHistory="true"
             android:permission="com.entropic.cast.permission.CONTROL_CAST"
             android:theme="@style/Theme.EntropicCast.Trampoline" />
 

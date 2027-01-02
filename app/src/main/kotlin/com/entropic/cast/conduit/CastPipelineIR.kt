@@ -428,10 +428,15 @@ object CastPipelineIrCompiler {
         }
         val hlsSegSec = glovebox.hlsSegmentSecOverride.takeIf { it > 0 }
             ?: packR?.params?.get("hlsSegSec")?.toIntOrNull() ?: 2
-        val hlsStartSegs = glovebox.hlsStartSegmentsOverride.takeIf { it > 0 }
-            ?: packR?.params?.get("hlsStartSegs")?.toIntOrNull() ?: 2
+        val hlsStartSegs = (glovebox.hlsStartSegmentsOverride.takeIf { it > 0 }
+            ?: packR?.params?.get("hlsStartSegs")?.toIntOrNull() ?: 2).coerceIn(1, 6)
         val defaultHlsWin = if (hlsSegSec >= 2) 6 else 3
-        val hlsWindowSize = (packR?.params?.get("hlsWindowSize")?.toIntOrNull() ?: defaultHlsWin).coerceIn(3, 8)
+        val baseHlsWin = if (glovebox.hlsSegmentSecOverride > 0 || glovebox.hlsStartSegmentsOverride > 0) {
+            maxOf(packR?.params?.get("hlsWindowSize")?.toIntOrNull() ?: defaultHlsWin, defaultHlsWin)
+        } else {
+            packR?.params?.get("hlsWindowSize")?.toIntOrNull() ?: defaultHlsWin
+        }
+        val hlsWindowSize = maxOf(baseHlsWin, hlsStartSegs).coerceIn(3, 8)
         val defaultStreamPath = when (container) {
             PackContainer.CAST_RTP_AES_CTR -> "/cast-rtp"
             PackContainer.AIRPLAY_128_AVCC -> "/stream"

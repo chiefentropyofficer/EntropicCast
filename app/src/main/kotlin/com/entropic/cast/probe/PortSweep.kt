@@ -51,7 +51,15 @@ object PortSweep {
                     futures.forEach { it.cancel(true) }
                     break
                 }
-                runCatching { f.get(remainingNs, TimeUnit.NANOSECONDS) }
+                try {
+                    f.get(remainingNs, TimeUnit.NANOSECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    futures.forEach { it.cancel(true) }
+                    break
+                } catch (_: Throwable) {
+                    // Timeout, CancellationException, or ExecutionException — drop this port.
+                }
             }
         } finally {
             pool.shutdownNow()

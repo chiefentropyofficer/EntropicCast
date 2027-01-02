@@ -49,6 +49,8 @@ class LoopbackSinkServer(
     /** Same-device-only send-to-receive lag; 0 for remote senders (different boot clocks). */
     fun latestLatencyMs(): Long = lastLatencyMs
 
+    @Volatile private var activeStateCallback: ((running: Boolean) -> Unit)? = null
+
     fun startReceiver(
         surface: Surface?,
         port: Int = 5004,
@@ -62,6 +64,7 @@ class LoopbackSinkServer(
             localPort = port
             receivedPackets = 0L
             lastLatencyMs = 0L
+            activeStateCallback = onStateChanged
         }
 
         runCatching {
@@ -80,6 +83,7 @@ class LoopbackSinkServer(
                             runCatching { bound.close() }
                             return@execute
                         }
+                        localPort = bound.localPort
                         datagramSocket = bound
                     }
                     val hasValidSurface = surface != null && surface.isValid
@@ -188,6 +192,7 @@ class LoopbackSinkServer(
                         if (sessionGen.get() == myGen) {
                             running.set(false)
                             datagramSocket = null
+                            activeStateCallback = null
                             true
                         } else {
                             false
@@ -204,6 +209,7 @@ class LoopbackSinkServer(
                 if (sessionGen.get() == myGen) {
                     running.set(false)
                     datagramSocket = null
+                    activeStateCallback = null
                 }
             }
             log(ProbeLevel.FAIL, "SINK", "Receiver start failed: ${t.message}")
@@ -213,13 +219,21 @@ class LoopbackSinkServer(
 
     fun stopReceiver() {
         val sock: DatagramSocket?
+        val cb: ((Boolean) -> Unit)?
+        val wasRunning: Boolean
         synchronized(lifecycleLock) {
+            wasRunning = running.getAndSet(false)
             sessionGen.incrementAndGet()
-            running.set(false)
             sock = datagramSocket
             datagramSocket = null
+            cb = activeStateCallback
+            activeStateCallback = null
         }
         runCatching { sock?.close() }
+        if (wasRunning) {
+            log(ProbeLevel.INFO, "SINK", "UDP Receiver stopped")
+            cb?.invoke(false)
+        }
     }
 
     fun shutdown() {

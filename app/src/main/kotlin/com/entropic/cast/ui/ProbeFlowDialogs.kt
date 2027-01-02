@@ -625,7 +625,7 @@ object ProbeFlowDialogs {
                 launch.ir.talk.tizenAuthToken.isBlank() ->
                     "First time: press 'Allow' on your Samsung TV remote to open Browser Mirror."
                 launch.ir.pack.container == com.entropic.cast.conduit.PackContainer.DIRECT_FRAME_WS ->
-                    "Opening Samsung TV Browser for ~60-120 ms EntropicDirect HD mirroring (WebP + crisp settle)..."
+                    "Opening Samsung TV Browser for ~60-120 ms EntropicDirect HD mirroring (JPEG + crisp settle)..."
                 launch.ir.pack.container == com.entropic.cast.conduit.PackContainer.MJPEG_LIVE ->
                     "Opening Samsung TV Browser in zero-JS MJPEG compatibility mode..."
                 else ->

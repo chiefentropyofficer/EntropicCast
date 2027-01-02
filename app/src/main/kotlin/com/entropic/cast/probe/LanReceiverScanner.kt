@@ -363,7 +363,9 @@ class LanReceiverScanner(
             pumpResolveQueue()
         }
 
+        activeNsdCleanup = cleanup
         for ((type, label) in serviceTypes) {
+            if (scanGen.get() != myGen) break
             val listener = object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(serviceType: String?) {}
                 override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
@@ -392,7 +394,11 @@ class LanReceiverScanner(
             }.getOrDefault(false)
             if (started) listeners += listener
         }
-        activeNsdCleanup = cleanup
+        if (scanGen.get() != myGen) {
+            cleanup()
+            done.countDown()
+            return done
+        }
         val stopper = Thread({
             runCatching { Thread.sleep(timeoutMs) }
             cleanup()

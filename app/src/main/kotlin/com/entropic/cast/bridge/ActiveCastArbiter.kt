@@ -92,27 +92,31 @@ class ActiveCastArbiter {
      * it. Per R5-2, stop paths must snapshot [currentClaimTokenOf] and pass it here;
      * the token-less form is reserved for process teardown.
      */
-    fun release(ownerTag: String, claimToken: Long = -1L) {
+    fun release(ownerTag: String, claimToken: Long = UNCONDITIONAL_RELEASE) {
         synchronized(lock) {
             if (owner != ownerTag) return
-            if (claimToken >= 0L && claimToken != currentClaimToken) return
+            if (claimToken != UNCONDITIONAL_RELEASE && (claimToken < 0L || claimToken != currentClaimToken)) return
             owner = null
             onPreempted = null
         }
     }
 
     /**
-     * R5-2: token of the registration [ownerTag] currently holds, or -1 when it does
-     * not own. Lets a stop path snapshot its claim BEFORE a heavy teardown and release
+     * R5-2: token of the registration [ownerTag] currently holds, or [NO_CLAIM] (-1) when it
+     * does not own. Lets a stop path snapshot its claim BEFORE a heavy teardown and release
      * token-checked afterwards — a newer same-tag claim made during the teardown gets a
      * fresh token and the stale stop's release no-ops against it instead of dropping
      * the live cast's registration.
      */
     fun currentClaimTokenOf(ownerTag: String): Long = synchronized(lock) {
-        if (owner == ownerTag) currentClaimToken else -1L
+        if (owner == ownerTag) currentClaimToken else NO_CLAIM
     }
 
     companion object {
+        /** Sentinel returned by [currentClaimTokenOf] when the tag does not own; passing it to [release] is a no-op. */
+        const val NO_CLAIM: Long = -1L
+        /** Default token for 1-arg [release] reserved for process teardown. */
+        const val UNCONDITIONAL_RELEASE: Long = Long.MIN_VALUE
         /** The one process-wide arbiter the app UI and the bridge runtime share. */
         val PROCESS: ActiveCastArbiter = ActiveCastArbiter()
     }

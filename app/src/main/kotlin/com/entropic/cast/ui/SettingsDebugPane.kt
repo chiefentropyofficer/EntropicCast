@@ -84,6 +84,7 @@ internal class SettingsDebugPane(
     private lateinit var d1Btn: TextView
     private lateinit var d8Btn: TextView
     private lateinit var conduitWorkbenchText: TextView
+    private lateinit var castAppInput: EditText
     private lateinit var linkInfoText: TextView
     private lateinit var encoderLabel: TextView
 
@@ -460,7 +461,7 @@ internal class SettingsDebugPane(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        val castAppInput = EditText(context).apply {
+        castAppInput = EditText(context).apply {
             hint = "84912283 (DashCast)"
             setHintTextColor(DatumTokens.INK_MUTED)
             setTextColor(DatumTokens.INK)
@@ -478,6 +479,13 @@ internal class SettingsDebugPane(
             callbacks.onSaveCustomCastAppId(castAppInput.text.toString().trim())
         })
         addView(castAppRow)
+    }
+
+    fun setCustomCastAppId(appId: String) {
+        if (!::castAppInput.isInitialized) return
+        if (!castAppInput.hasFocus() && castAppInput.text.toString() != appId) {
+            castAppInput.setText(appId)
+        }
     }
 
     private fun buildDiagnosticsContent(): LinearLayout = LinearLayout(context).apply {

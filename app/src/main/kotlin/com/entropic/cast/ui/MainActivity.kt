@@ -132,7 +132,8 @@ class MainActivity : Activity() {
 
     // Deck/target generation the pending capture consent was opened against; a probe refresh
     // bumps it so the stale action is dropped instead of dispatched post-grant (L-44).
-    private var probeGen = 0
+    @Volatile private var probeGen = 0
+    @Volatile private var activeProbeStartGen = 0
     private var pendingCaptureGen = 0
 
     private var lanReceivers: List<LanReceiver> = emptyList()
@@ -211,6 +212,7 @@ class MainActivity : Activity() {
             onLog = { entry -> postUi { appendLog(entry) } },
             onVectorUpdate = { v -> postUi { updateVectorUi(v) } },
             onSinkSnapshot = { snap ->
+                val expectedGen = activeProbeStartGen
                 val link = wifiManager.inspectActiveWifiLink()
                 val ui = conduit.onProbeSnapshot(snap, link)
                 // Remember genuine receivers (never a plain HTTP-only WLAN router gateway), including any encryption/DRM warning sign
@@ -253,7 +255,6 @@ class MainActivity : Activity() {
                         )
                     )
                 }
-                val expectedGen = probeGen
                 postUi {
                     if (probeGen != expectedGen) return@postUi
                     probingNow = false
@@ -284,9 +285,15 @@ class MainActivity : Activity() {
         }
 
         captureHub.setGlobalRevokeListener {
+            val claimToken = ActiveCastArbiter.PROCESS.currentClaimTokenOf("ui")
+            Thread({
+                try {
+                    castHandler.stopAll("screen capture revoked")
+                } finally {
+                    ActiveCastArbiter.PROCESS.release("ui", claimToken)
+                }
+            }, "ui-revoke-stop").apply { isDaemon = true; start() }
             postUi {
-                castHandler.stopAll("screen capture revoked")
-                ActiveCastArbiter.PROCESS.release("ui")
                 activeLaunch = null
                 if (homeStage == HomeStage.FEEDBACK || homeStage == HomeStage.SEALED_ACTIVE) {
                     homeStage = if (lastConduitUi.solved) HomeStage.DECK else HomeStage.IDLE
@@ -391,14 +398,15 @@ class MainActivity : Activity() {
                 captureHub.release()
             } finally {
                 ActiveCastArbiter.PROCESS.release("ui", claimToken)
+                runCatching { airPlayStreamer.shutdown() }
+                runCatching { testStreamServer.shutdown() }
+                runCatching { wifiManager.releaseBoundNetwork() }
             }
         }, "ui-destroy-stop").apply { isDaemon = true; start() }
+        conduit.shutdown()
         sinkServer.shutdown()
         lanScanner.shutdown()
         probeEngine.shutdown()
-        airPlayStreamer.shutdown()
-        testStreamServer.shutdown()
-        wifiManager.releaseBoundNetwork()
         autoAppendToMasterLog("SESSION_END", "App closed cleanly.", badge = null)
         super.onDestroy()
     }
@@ -761,9 +769,11 @@ class MainActivity : Activity() {
                                 homeStage = HomeStage.DECK
                                 refreshHomeStage()
                                 if (lastConduitUi.deck.size < 2) {
+                                    val expectedGen = probeGen
                                     Thread({
                                         val expanded = conduit.ensureFullDeckSolved(3)
                                         postUi {
+                                            if (probeGen != expectedGen) return@postUi
                                             lastConduitUi = expanded
                                             refreshWorkbench()
                                             refreshHomeStage()
@@ -844,9 +854,11 @@ class MainActivity : Activity() {
                 if (shouldRefresh) {
                     postUi {
                         if (!castHandler.isBusy() && homeStage == HomeStage.DECK) {
+                            val expectedGen = probeGen
                             Thread({
                                 val refreshed = conduit.solveTopCandidates(3)
                                 postUi {
+                                    if (probeGen != expectedGen) return@postUi
                                     lastConduitUi = refreshed
                                     refreshWorkbench()
                                     refreshHomeStage()
@@ -981,34 +993,47 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Enter or pick a valid display IP first", Toast.LENGTH_SHORT).show()
             return
         }
-        if (castHandler.isBusy()) {
-            castHandler.stopAll("re-probing $label")
-        }
+        val wasBusy = castHandler.isBusy()
         wifiManager.bindToActiveWifiForLan()
         probingNow = true
         activeLaunch = null
         activeBrowserQrUrl = null
-        probeGen++
+        val myGen = ++probeGen
+        activeProbeStartGen = myGen
         lastConduitUi = conduit.clearCurrentTarget(label)
         homeStage = HomeStage.IDLE
         selectTab(CastNavSlot.PROBE)
         refreshPrimaryButton()
         refreshHomeStage()
         statusLabel.text = "Probing $label..."
-        probeEngine.runFullProbe(
-            targetHost = clean,
-            extraPorts = extraPorts,
-            forceRestart = true,
-            knownAirPlayPort = knownAirPlayPort,
-            knownMdnsTxt = knownMdnsTxt
-        )
+        val launchProbe = {
+            probeEngine.runFullProbe(
+                targetHost = clean,
+                extraPorts = extraPorts,
+                forceRestart = true,
+                knownAirPlayPort = knownAirPlayPort,
+                knownMdnsTxt = knownMdnsTxt
+            )
+        }
+        if (wasBusy) {
+            Thread({
+                castHandler.stopAll("re-probing $label")
+                if (probeGen == myGen && !destroyed) {
+                    launchProbe()
+                }
+            }, "ui-reprobe-stop").apply { isDaemon = true; start() }
+        } else {
+            launchProbe()
+        }
     }
 
     private fun solveDisplayAdapters() {
         SessionTimeline.setButton("CONDUIT_SOLVE")
+        val expectedGen = probeGen
         Thread({
             val ui = conduit.solveTopCandidates(3)
             postUi {
+                if (probeGen != expectedGen) return@postUi
                 lastConduitUi = ui
                 homeStage = HomeStage.DECK
                 refreshHomeStage()
@@ -1157,10 +1182,7 @@ class MainActivity : Activity() {
     }
 
     private fun executePreparedLaunch(launch: PreparedLaunch) {
-        // Stop any previous candidate stream cleanly WITHOUT releasing ScreenCaptureHub
-        if (castHandler.isBusy()) {
-            castHandler.stopAll("switching candidate")
-        }
+        val wasBusy = castHandler.isBusy()
         activeLaunch = launch
         activeBrowserQrUrl = null
         lastConduitUi = conduit.snapshot()
@@ -1172,7 +1194,22 @@ class MainActivity : Activity() {
         SessionTimeline.setButton(
             if (launch.deckIndex >= 0) "CAST_CAND_${launch.deckIndex + 1}" else "CAST_WORKBENCH"
         )
+        if (wasBusy) {
+            val expectedGen = probeGen
+            Thread({
+                castHandler.stopAll("switching candidate")
+                postUi {
+                    if (activeLaunch === launch && probeGen == expectedGen) {
+                        startPreparedPipelineNow(launch)
+                    }
+                }
+            }, "ui-switch-stop").apply { isDaemon = true; start() }
+        } else {
+            startPreparedPipelineNow(launch)
+        }
+    }
 
+    private fun startPreparedPipelineNow(launch: PreparedLaunch) {
         // Single-cast arbitration (audit M-24): claiming here cleanly preempts a
         // headless bridge cast (its onPreempted hook stops it) before this UI cast
         // starts. Pure stop path only — never re-claims.
@@ -1253,6 +1290,7 @@ class MainActivity : Activity() {
         val launch = activeLaunch ?: return
         if (feedbackProcessing) return
         feedbackProcessing = true
+        val expectedGen = probeGen
         SessionTimeline.user("HOME_FEEDBACK", "feedback=${feedback.wireName} ir=${launch.ir.irHash}")
 
         if (feedback != VisualFeedback.CRISP) {
@@ -1276,6 +1314,7 @@ class MainActivity : Activity() {
             val outcome = outcomeOrError
             postUi {
                 feedbackProcessing = false
+                if (probeGen != expectedGen) return@postUi
                 if (outcome.isFailure) {
                     val t = outcome.exceptionOrNull()
                     SessionTimeline.err("HOME_FEEDBACK", "feedback audit failed", t)
@@ -1300,7 +1339,6 @@ class MainActivity : Activity() {
                         statusLabel.text = "Switching to #${outcome.nextIndex + 1} ${outcome.nextEntry.adapter.displayTitle()}..."
                         refreshHomeStage()
                         refreshWorkbench()
-                        val expectedGen = probeGen
                         mainHandler.postDelayed({
                             if (uiAlive() && !probingNow && probeGen == expectedGen) {
                                 requestLaunchAction(PendingCaptureAction.Deck(outcome.nextIndex))
@@ -1315,7 +1353,6 @@ class MainActivity : Activity() {
                         refreshHomeStage()
                         refreshWorkbench()
                         Toast.makeText(this, "Self-healed! Trying repaired adapter #1...", Toast.LENGTH_SHORT).show()
-                        val expectedGen = probeGen
                         mainHandler.postDelayed({
                             if (uiAlive() && !probingNow && probeGen == expectedGen) {
                                 requestLaunchAction(PendingCaptureAction.Deck(outcome.nextIndex))
@@ -1341,7 +1378,10 @@ class MainActivity : Activity() {
                         if (activeLaunch === launch) {
                             activeLaunch = null
                             activeBrowserQrUrl = null
-                            captureHub.release()
+                            Thread({ runCatching { captureHub.release() } }, "ui-blocked-release").apply {
+                                isDaemon = true
+                                start()
+                            }
                         }
                         homeStage = HomeStage.DECK
                         // R5-14: render the actual reason (mirrors Blocked.SealFailed).
@@ -1715,13 +1755,13 @@ class MainActivity : Activity() {
             return
         }
         val host = settingsPane.getHostText()
+        if (host.isEmpty() || host == "0.0.0.0" || host == "255.255.255.255" || host.any { it.isWhitespace() }) {
+            Toast.makeText(this, "Enter or select a valid target IP first", Toast.LENGTH_SHORT).show()
+            return
+        }
         SessionTimeline.setButton("MANUAL_${mode.label}")
         val probedVec = conduit.currentVector()?.takeIf { it.targetHost == host }
         if (mode == CastStreamHandler.Mode.AIRPLAY) {
-            if (host.isEmpty() || host == "0.0.0.0" || host == "255.255.255.255" || host.any { it.isWhitespace() }) {
-                Toast.makeText(this, "Enter or select a valid target IP first", Toast.LENGTH_SHORT).show()
-                return
-            }
             if (probedVec != null && !probedVec.hasAirPlayPorts) {
                 Toast.makeText(this, "No unencrypted AirPlay port detected on $host", Toast.LENGTH_LONG).show()
                 return
@@ -1786,6 +1826,7 @@ class MainActivity : Activity() {
 
     private fun refreshWorkbench() {
         settingsPane.updateWorkbenchText(conduit.causalLedgerSummary())
+        settingsPane.setCustomCastAppId(conduit.currentVector()?.customCastAppId.orEmpty())
     }
 
     private fun onOsWifiLinkSynced(link: ActiveWifiLink, fromCallback: Boolean) {
@@ -1794,12 +1835,8 @@ class MainActivity : Activity() {
         val subnetChanged = link.phoneIp.isNotBlank() &&
             lastPhoneIp.isNotBlank() &&
             !wifiManager.isSameSubnet(lastPhoneIp, link.phoneIp, wifiManager.activeLinkPrefixLength())
-        val currentManual = settingsPane.getHostText()
-        val manualStale = link.phoneIp.isNotBlank() &&
-            currentManual.isNotBlank() &&
-            !wifiManager.isSameSubnet(currentManual, link.phoneIp, wifiManager.activeLinkPrefixLength())
 
-        if (subnetChanged || manualStale) {
+        if (subnetChanged) {
             settingsPane.setHostText("")
             lastLanHost = ""
             lastLanPorts = emptySet()
