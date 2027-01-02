@@ -97,7 +97,6 @@ object CastV2Protocol {
         out.flush()
     }
 
-    /** Reads one 4-byte-prefixed CastMessage from [input], returning null on clean EOF. */
     /**
      * Thrown by [readFramed] when the socket read times out AFTER bytes of the current frame
      * were already consumed: the stream position is now mid-frame, so framing is
@@ -107,6 +106,7 @@ object CastV2Protocol {
      */
     class MidFrameTimeoutException(cause: SocketTimeoutException) : IOException(cause)
 
+    /** Reads one 4-byte-prefixed CastMessage from [input], returning null on clean EOF. */
     fun readFramed(input: InputStream): CastMessage? {
         val hdr = ByteArray(4)
         var got = 0

@@ -92,6 +92,7 @@ object SavedCastStore {
         adapterKey: String = ""
     ): SavedCastProfile? = synchronized(lock) {
         val normSsid = ssid.trim()
+        if (normSsid.isBlank() || normSsid == "(hidden/unknown)") return null
         val normFp = deviceFingerprint.trim().lowercase()
         val normKey = adapterKey.trim().lowercase()
         val all = loadAllLocked(context)
