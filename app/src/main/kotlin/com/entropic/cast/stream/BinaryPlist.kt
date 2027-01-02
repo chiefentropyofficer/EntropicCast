@@ -310,13 +310,13 @@ object BinaryPlist {
                 out.write(0x13)
                 for (s in 56 downTo 0 step 8) out.write((value shr s).toInt() and 0xFF)
             }
-            value in 0..Byte.MAX_VALUE -> {
+            value in 0..0xFFL -> {
                 out.write(0x10); out.write(value.toInt() and 0xFF)
             }
-            value in 0..Short.MAX_VALUE -> {
+            value in 0..0xFFFFL -> {
                 out.write(0x11); out.write((value shr 8).toInt() and 0xFF); out.write(value.toInt() and 0xFF)
             }
-            value in 0..Int.MAX_VALUE -> {
+            value in 0..0xFFFF_FFFFL -> {
                 out.write(0x12)
                 for (s in 24 downTo 0 step 8) out.write((value shr s).toInt() and 0xFF)
             }

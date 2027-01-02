@@ -71,7 +71,7 @@ object RokuEcpLauncher {
                 val chunk = ByteArray(4096)
                 var total = 0
                 while (total < MAX_APP_LIST_BYTES) {
-                    val n = ins.read(chunk)
+                    val n = ins.read(chunk, 0, minOf(chunk.size, MAX_APP_LIST_BYTES - total))
                     if (n < 0) break
                     buf.write(chunk, 0, n)
                     total += n

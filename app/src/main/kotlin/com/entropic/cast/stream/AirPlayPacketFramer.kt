@@ -57,11 +57,11 @@ internal object AirPlayPacketFramer {
         var i = 0
         var start = -1
         var outPos = dstOffset
-        while (i < srcLen - 3) {
+        while (i < srcLen - 2) {
             val b0 = src[i]
             val b1 = src[i + 1]
             val b2 = src[i + 2]
-            val is4 = b0 == 0.toByte() && b1 == 0.toByte() && b2 == 0.toByte() && src[i + 3] == 1.toByte()
+            val is4 = i + 3 < srcLen && b0 == 0.toByte() && b1 == 0.toByte() && b2 == 0.toByte() && src[i + 3] == 1.toByte()
             val is3 = b0 == 0.toByte() && b1 == 0.toByte() && b2 == 1.toByte()
             if (is4 || is3) {
                 if (start != -1) {
@@ -167,8 +167,8 @@ internal object AirPlayPacketFramer {
         val nals = mutableListOf<ByteArray>()
         var i = 0
         var start = -1
-        while (i < data.size - 3) {
-            val is4 = data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()
+        while (i < data.size - 2) {
+            val is4 = i + 3 < data.size && data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()
             val is3 = data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte()
             if (is4 || is3) {
                 if (start != -1) {

@@ -124,7 +124,7 @@ object NetworkDiscovery {
                     runCatching {
                         val uniAddr = InetAddress.getByName(target)
                         for (st in SSDP_SEARCH_TARGETS) {
-                            val uniMsg = buildMsearch(st, "$target:1900")
+                            val uniMsg = buildMsearch(st, hostHeader(target, 1900))
                             sock.send(DatagramPacket(uniMsg, uniMsg.size, uniAddr, 1900))
                         }
                     }

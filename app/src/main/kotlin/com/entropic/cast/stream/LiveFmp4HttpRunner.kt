@@ -192,7 +192,7 @@ object LiveFmp4HttpRunner {
 
                 // Drain ALL ready codec output buffers so CSD/FORMAT_CHANGED never stalls test-pattern frames
                 var pollTimeoutUs = 20_000L
-                while (isServerRunning() && !sock.isClosed) {
+                while (isServerRunning() && !sock.isClosed && !revoked.get()) {
                     val outIdx = enc.dequeueOutputBuffer(bufInfo, pollTimeoutUs)
                     pollTimeoutUs = 0L
                     when {

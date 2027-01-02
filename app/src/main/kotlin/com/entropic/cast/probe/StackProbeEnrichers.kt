@@ -261,7 +261,7 @@ object StackProbeEnrichers {
     fun probeSamsungTizen(host: String, onLog: (ProbeLogEntry) -> Unit, wifiNetwork: Network? = null): TizenInfo {
         var conn: HttpURLConnection? = null
         return try {
-            val c = (ProbeNet.openConnection(wifiNetwork, URL("http://$host:8001/api/v2/")) as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNetwork, URL("http://${NetworkDiscovery.hostHeader(host, 8001)}/api/v2/")) as HttpURLConnection).apply {
                 connectTimeout = 1200
                 readTimeout = 1500
                 requestMethod = "GET"
@@ -300,7 +300,7 @@ object StackProbeEnrichers {
     fun probeRokuEcp(host: String, onLog: (ProbeLogEntry) -> Unit, wifiNetwork: Network? = null): String {
         var conn: HttpURLConnection? = null
         return try {
-            val c = (ProbeNet.openConnection(wifiNetwork, URL("http://$host:8060/query/device-info")) as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNetwork, URL("http://${NetworkDiscovery.hostHeader(host, 8060)}/query/device-info")) as HttpURLConnection).apply {
                 connectTimeout = 1200
                 readTimeout = 1500
                 requestMethod = "GET"
@@ -358,7 +358,7 @@ object StackProbeEnrichers {
     fun probeCastEurekaName(host: String, onLog: (ProbeLogEntry) -> Unit, wifiNetwork: Network? = null): String {
         var conn: HttpURLConnection? = null
         return try {
-            val c = (ProbeNet.openConnection(wifiNetwork, URL("http://$host:8008/setup/eureka_info")) as HttpURLConnection).apply {
+            val c = (ProbeNet.openConnection(wifiNetwork, URL("http://${NetworkDiscovery.hostHeader(host, 8008)}/setup/eureka_info")) as HttpURLConnection).apply {
                 connectTimeout = 1200
                 readTimeout = 1500
                 requestMethod = "GET"

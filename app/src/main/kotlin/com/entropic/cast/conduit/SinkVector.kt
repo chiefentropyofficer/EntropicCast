@@ -386,7 +386,7 @@ data class SinkVector(
         get() = airPlayPort > 0 &&
             !(7000 in openPorts && 7100 in openPorts) &&
             (airPlayPort in openPorts || airPlayRtspResponded) &&
-            (airPlayHapPairable || airPlayRtspResponded || !airPlayRequiresFairPlay) &&
+            (airPlayHapPairable || airPlayRtspResponded) &&
             !airPlayRequiresFairPlay
 
     val effectiveAirPlayRtspPort: Int

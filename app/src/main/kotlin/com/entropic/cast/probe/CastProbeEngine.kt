@@ -273,18 +273,20 @@ class CastProbeEngine(
                                 // bar, that is the classifier's least-certain path (consumer
                                 // CPE assigns 100.64.0.0/10 with no VPN) — the log must not
                                 // assert interception with full confidence there.
+                                val silentCount = probedHttp.count { it.verdict == PortVerdict.TCP_ONLY_SILENT }
+                                val timeoutCount = (deadCount - resetCount - silentCount).coerceAtLeast(0)
                                 val cgnatCorroborated = vpnVerdictCgnatCorroborated
                                 if (cgnatCorroborated) {
                                     log(
                                         ProbeLevel.WARN,
                                         "SCAN",
-                                        "All ${probedHttp.size} HTTP-probed open ports failed on GET (reset=$resetCount, timeout=${deadCount - resetCount}) — classified as VPN/proxy interception from the all-dead+reset pattern CORROBORATED by a CGNAT-range link address; some ISP routers assign 100.64.0.0/10 with no VPN at all — if this display is known healthy, re-check its network before trusting the verdict"
+                                        "All ${probedHttp.size} HTTP-probed open ports failed on GET (reset=$resetCount, silent=$silentCount, timeout=$timeoutCount) — classified as VPN/proxy interception from the all-dead+reset pattern CORROBORATED by a CGNAT-range link address; some ISP routers assign 100.64.0.0/10 with no VPN at all — if this display is known healthy, re-check its network before trusting the verdict"
                                     )
                                 } else {
                                     log(
                                         ProbeLevel.WARN,
                                         "SCAN",
-                                        "All ${probedHttp.size} HTTP-probed open ports failed on GET (reset=$resetCount, timeout=${deadCount - resetCount}) — local VPN/firewall proxy is intercepting LAN probes"
+                                        "All ${probedHttp.size} HTTP-probed open ports failed on GET (reset=$resetCount, silent=$silentCount, timeout=$timeoutCount) — local VPN/firewall proxy is intercepting LAN probes"
                                     )
                                 }
                             } else {
@@ -747,7 +749,7 @@ class CastProbeEngine(
         )
 
         /**
-         * Fast ~1.3s SSDP + UPnP XML refresh for receivers whose UPnP HTTP port changes across
+         * Fast ~2.8s SSDP + UPnP XML refresh for receivers whose UPnP HTTP port changes across
          * sessions or app transitions (e.g. Android Cling / CyberLink ephemeral ports).
          * The XML fetch is opened through [wifiNetwork] when supplied (audit H-3); a null
          * network (the legacy 3-arg call) falls back to the process-bound default route.
@@ -764,7 +766,8 @@ class CastProbeEngine(
                 wifiManager = wifiManager,
                 timeoutMs = 2800, // MX: 2 allows replies up to 2s after send; +800ms transit slack
                 onLog = onLog,
-                unicastTargetHost = host
+                unicastTargetHost = host,
+                wifiNetwork = wifiNetwork
             )
             val locs = ssdp.filter { dev ->
                 dev.sourceIp.equals(host, ignoreCase = true) ||

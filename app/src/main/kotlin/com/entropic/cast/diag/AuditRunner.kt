@@ -396,8 +396,8 @@ class AuditRunner(
                             if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                                 val nal = AirPlayPacketFramer.lengthPrefixNals(nals)
                                 if (nal.isNotEmpty()) {
-                                    val enc = (System.nanoTime() / 1000L) - info.presentationTimeUs
-                                    encSum += enc; encMax = maxOf(encMax, enc)
+                                    val encUs = (System.nanoTime() / 1000L) - info.presentationTimeUs
+                                    encSum += encUs; encMax = maxOf(encMax, encUs)
                                     if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0) maxIdr = maxOf(maxIdr, nal.size)
                                     val t0 = SystemClock.elapsedRealtime()
                                     out.write(AirPlayPacketFramer.buildPacket(nal, AirPlayPacketFramer.PAYLOAD_TYPE_VIDEO, t0 * 1000))

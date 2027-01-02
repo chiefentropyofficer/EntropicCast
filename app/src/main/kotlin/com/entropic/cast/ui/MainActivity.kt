@@ -1642,12 +1642,19 @@ class MainActivity : Activity() {
         override fun onTvMarkerRecorded(stateName: String, kb: String) {
             val launch = activeLaunch ?: return
             val detail = if (kb.isNotBlank()) "kb=$kb" else stateName
-            conduit.onVisualFeedback(stateName, detail, expectedFingerprint = launch.ir.fingerprint, expectedAdapterKey = launch.adapter.adapterKey)
-                ?.let {
-                    lastConduitUi = it
-                    refreshWorkbench()
-                    refreshHomeStage()
+            val fp = launch.ir.fingerprint
+            val adapterKey = launch.adapter.adapterKey
+            Thread({
+                val ui = conduit.onVisualFeedback(stateName, detail, expectedFingerprint = fp, expectedAdapterKey = adapterKey)
+                if (ui != null) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        lastConduitUi = ui
+                        refreshWorkbench()
+                        refreshHomeStage()
+                    }
                 }
+            }, "tv-marker-feedback").apply { isDaemon = true; start() }
         }
 
         override fun onOpenLocationSettings() {

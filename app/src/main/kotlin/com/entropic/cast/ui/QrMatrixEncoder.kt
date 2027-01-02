@@ -91,7 +91,6 @@ object QrMatrixEncoder {
                 bestModules = masked
             }
         }
-        drawFormatBits(size, bestMask, bestModules)
         return QrMatrix(size, bestModules)
     }
 

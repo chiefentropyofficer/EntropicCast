@@ -208,7 +208,7 @@ class AirPlayRtspClient(
             host = currentHost
             session = currentSessionId
             wireErr = lastWireError
-            teardownCseq = cseq++
+            teardownCseq = ++cseq
             activeSocket = null
             activeWire = null
         }
@@ -344,7 +344,7 @@ class AirPlayRtspClient(
 
     // -------------------------------------------------------------- helpers
 
-    private fun nextCseq(): Int = synchronized(stateLock) { cseq++ }
+    private fun nextCseq(): Int = synchronized(stateLock) { ++cseq }
 
     private fun closed(phase: String, why: String): RtspResponse? {
         val now = System.currentTimeMillis()

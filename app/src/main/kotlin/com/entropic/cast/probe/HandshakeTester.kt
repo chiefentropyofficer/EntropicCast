@@ -77,7 +77,7 @@ object HandshakeTester {
             return
         }
         val effDlnaPort = if (dlnaPort in 1..65535) dlnaPort else 60099
-        emit("--- [1] DLNA / UPnP (http://$host:$effDlnaPort/) ---")
+        emit("--- [1] DLNA / UPnP (http://${NetworkDiscovery.hostHeader(host, effDlnaPort)}/) ---")
         val dlnaServices = probeDlnaAndSoap(host, effDlnaPort, ::emit)
         if (dlnaServices.isEmpty()) {
             emit("[INFO] No UPnP services parsed from port $effDlnaPort.")
@@ -89,10 +89,11 @@ object HandshakeTester {
             onComplete("CANCELLED", buf.toString())
             return
         }
+        val host7000 = NetworkDiscovery.hostHeader(host, 7000)
         emit("--- [2] AirPlay Control (port 7000) ---")
-        rawRequest(host, 7000, "GET /server-info HTTP/1.1\r\nHost: $host:7000\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n", "GET /server-info", ::emit)
-        rawRequest(host, 7000, "GET /playback-info HTTP/1.1\r\nHost: $host:7000\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n", "GET /playback-info", ::emit)
-        rawRequest(host, 7000, "GET /stream.xml HTTP/1.1\r\nHost: $host:7000\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n", "GET /stream.xml", ::emit)
+        rawRequest(host, 7000, "GET /server-info HTTP/1.1\r\nHost: $host7000\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n", "GET /server-info", ::emit)
+        rawRequest(host, 7000, "GET /playback-info HTTP/1.1\r\nHost: $host7000\r\nUser-Agent: MediaControl/1.0\r\nConnection: close\r\n\r\n", "GET /playback-info", ::emit)
+        rawRequest(host, 7000, "GET /stream.xml HTTP/1.1\r\nHost: $host7000\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n", "GET /stream.xml", ::emit)
         rawRequest(host, 7000, "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: AirPlay/220.68\r\n\r\n", "RTSP OPTIONS *", ::emit)
         emit("")
 
@@ -101,9 +102,10 @@ object HandshakeTester {
             onComplete("CANCELLED", buf.toString())
             return
         }
+        val host7100 = NetworkDiscovery.hostHeader(host, 7100)
         emit("--- [3] AirPlay Mirroring (port 7100) ---")
-        rawRequest(host, 7100, "GET /stream.xml HTTP/1.1\r\nHost: $host:7100\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n", "GET /stream.xml", ::emit)
-        rawRequest(host, 7100, "GET /server-info HTTP/1.1\r\nHost: $host:7100\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n", "GET /server-info", ::emit)
+        rawRequest(host, 7100, "GET /stream.xml HTTP/1.1\r\nHost: $host7100\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n", "GET /stream.xml", ::emit)
+        rawRequest(host, 7100, "GET /server-info HTTP/1.1\r\nHost: $host7100\r\nUser-Agent: AirPlay/220.68\r\nConnection: close\r\n\r\n", "GET /server-info", ::emit)
         passivePeek(host, 7100, ::emit)
         emit("")
 

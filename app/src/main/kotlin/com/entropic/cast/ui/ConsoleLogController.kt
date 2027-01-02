@@ -117,7 +117,7 @@ internal class ConsoleLogController(
                 badge.background = DatumDrawables.flatPlate(appContext, DatumTokens.WELL, fg, DatumTokens.RADIUS_WELL_DP)
                 if (tag == "MANUAL_EXPORT") {
                     Toast.makeText(
-                        badge.context,
+                        appContext,
                         detail.ifBlank { if (ok) "Master log saved" else "Log save failed" },
                         Toast.LENGTH_SHORT
                     ).show()

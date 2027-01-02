@@ -270,8 +270,14 @@ class KnownLanDisplayStore(context: Context) {
         fun slash24Prefix(ip: String): String? {
             val parts = ip.trim().split('.')
             if (parts.size != 4) return null
-            if (parts.any { it.toIntOrNull() !in 0..255 }) return null
-            return "${parts[0]}.${parts[1]}.${parts[2]}"
+            val octets = parts.map { p ->
+                if (p.isEmpty() || p.length > 3 || p.any { it !in '0'..'9' }) return null
+                if (p.length > 1 && p[0] == '0') return null
+                val v = p.toIntOrNull() ?: return null
+                if (v !in 0..255) return null
+                v
+            }
+            return "${octets[0]}.${octets[1]}.${octets[2]}"
         }
 
         /**

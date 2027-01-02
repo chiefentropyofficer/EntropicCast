@@ -254,12 +254,15 @@ object DirectFrameProtocol {
 
         @Synchronized
         fun onPaintAck(ack: PaintAck, nowMs: Long): Long {
-            if (inFlightCount > 0) inFlightCount--
-            if (inFlightCount == 0) oldestSentMs = 0L
             lastTvDecodeMs = ack.tvDecodeMs
             val slot = ack.frameId and 0xFF
-            val rtt = if (sentIds[slot] == ack.frameId && sentAtMs[slot] > 0L) {
-                (nowMs - sentAtMs[slot]).coerceIn(1L, 2_000L)
+            val matched = sentIds[slot] == ack.frameId && sentAtMs[slot] > 0L
+            val rtt = if (matched) {
+                val measured = (nowMs - sentAtMs[slot]).coerceIn(1L, 2_000L)
+                sentAtMs[slot] = 0L
+                if (inFlightCount > 0) inFlightCount--
+                if (inFlightCount == 0) oldestSentMs = 0L
+                measured
             } else {
                 smoothedRttMs.toLong()
             }

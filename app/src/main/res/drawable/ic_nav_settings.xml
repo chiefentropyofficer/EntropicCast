@@ -12,7 +12,7 @@
         android:strokeLineJoin="round"
         android:strokeWidth="1.9" />
     <path
-        android:fillColor="#191B1E"
+        android:fillColor="#00000000"
         android:pathData="M9,6m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0M15,12m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0M10,18m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0"
         android:strokeColor="#ECEAE4"
         android:strokeLineCap="round"

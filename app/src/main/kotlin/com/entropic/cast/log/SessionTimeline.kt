@@ -182,9 +182,10 @@ object SessionTimeline {
         val mono = monotonicMs() - monoOriginMs
         val wall = synchronized(wallFmt) { wallFmt.format(Date()) }
         val cleanDetail = detail.replace('\n', ' ').replace('\r', ' ')
+        val evt: TimelineEvent
         synchronized(ringLock) {
             val seq = eventCount.incrementAndGet()
-            val evt = TimelineEvent(seq, mono, wall, connId, dir, tag, cleanDetail)
+            evt = TimelineEvent(seq, mono, wall, connId, dir, tag, cleanDetail)
             if (ring.size >= MAX_RING_EVENTS) ring.removeFirst()
             ring.addLast(evt)
         }
