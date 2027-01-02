@@ -425,6 +425,15 @@ object WireMicroKernels {
             badge = "⚠ VIDAA mTLS",
             detail = "VIDAA :36669 remote launch requires mTLS cert; open DLNA / Browser QR lanes remain available."
         )
+        vidaaMqttState == VidaaMqttState.AUTH_REJECTED -> DisplayWarning(
+            severity = WarningSeverity.CAUTION,
+            badge = "⚠ VIDAA auth",
+            detail = if (!hasAlternativeOpenLane) {
+                "Hisense VIDAA :36669 rejected credentials; use Universal Browser QR or OS Miracast."
+            } else {
+                "VIDAA :36669 remote launch rejected credentials; open DLNA / Browser QR lanes remain available."
+            }
+        )
         airPlayRequiresFairPlay && hasAlternativeOpenLane -> DisplayWarning(
             severity = WarningSeverity.CAUTION,
             badge = "⚠ AirPlay encrypted",
