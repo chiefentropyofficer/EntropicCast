@@ -196,73 +196,83 @@ object BinaryPlist {
                 }
                 0x1 -> {
                     val nBytes = 1 shl lo
-                    if (nBytes > 16 || pos + nBytes > offsetTableOffset.toInt()) return null
-                    val v = if (nBytes == 16) readBeLong(bytes, pos + 8, 8) else readBeLong(bytes, pos, nBytes)
-                    Value.Num(v)
+                    if (nBytes > 16 || pos + nBytes > offsetTableOffset.toInt()) null
+                    else {
+                        val v = if (nBytes == 16) readBeLong(bytes, pos + 8, 8) else readBeLong(bytes, pos, nBytes)
+                        Value.Num(v)
+                    }
                 }
                 0x2 -> {
                     val nBytes = 1 shl lo
-                    if (pos + nBytes > offsetTableOffset.toInt()) return null
-                    when (nBytes) {
+                    if (pos + nBytes > offsetTableOffset.toInt()) null
+                    else when (nBytes) {
                         4 -> Value.Real(java.lang.Float.intBitsToFloat(readBeLong(bytes, pos, 4).toInt()).toDouble())
                         8 -> Value.Real(java.lang.Double.longBitsToDouble(readBeLong(bytes, pos, 8)))
                         else -> null
                     }
                 }
                 0x3 -> { // Date (8-byte float64)
-                    if (pos + 8 > offsetTableOffset.toInt()) return null
-                    Value.Real(java.lang.Double.longBitsToDouble(readBeLong(bytes, pos, 8)))
+                    if (pos + 8 > offsetTableOffset.toInt()) null
+                    else Value.Real(java.lang.Double.longBitsToDouble(readBeLong(bytes, pos, 8)))
                 }
                 0x4 -> {
                     val count = readCount()
-                    if (count < 0 || count.toLong() > offsetTableOffset - pos) return null
-                    Value.Data(bytes.copyOfRange(pos, pos + count))
+                    if (count < 0 || count.toLong() > offsetTableOffset - pos) null
+                    else Value.Data(bytes.copyOfRange(pos, pos + count))
                 }
                 0x5 -> {
                     val count = readCount()
-                    if (count < 0 || count.toLong() > offsetTableOffset - pos) return null
-                    Value.Str(String(bytes, pos, count, Charsets.US_ASCII))
+                    if (count < 0 || count.toLong() > offsetTableOffset - pos) null
+                    else Value.Str(String(bytes, pos, count, Charsets.US_ASCII))
                 }
                 0x6 -> {
                     val count = readCount()
-                    if (count < 0) return null
-                    val byteLen = count.toLong() * 2L
-                    if (byteLen > offsetTableOffset - pos) return null
-                    Value.Str(String(bytes, pos, byteLen.toInt(), Charsets.UTF_16BE))
+                    if (count < 0) null
+                    else {
+                        val byteLen = count.toLong() * 2L
+                        if (byteLen > offsetTableOffset - pos) null
+                        else Value.Str(String(bytes, pos, byteLen.toInt(), Charsets.UTF_16BE))
+                    }
                 }
                 0x8 -> { // UID
                     val nBytes = lo + 1
-                    if (nBytes > 8 || pos + nBytes > offsetTableOffset.toInt()) return null
-                    Value.Num(readBeLong(bytes, pos, nBytes))
+                    if (nBytes > 8 || pos + nBytes > offsetTableOffset.toInt()) null
+                    else Value.Num(readBeLong(bytes, pos, nBytes))
                 }
                 0xA -> {
                     val count = readCount()
-                    if (count < 0) return null
                     val refsLen = count.toLong() * refSize
-                    if (refsLen > offsetTableOffset - pos) return null
-                    val items = ArrayList<Value>(count)
-                    for (i in 0 until count) {
-                        val ref = readBeLong(bytes, pos + i * refSize, refSize).toInt()
-                        val item = decodeAt(ref, depth + 1) ?: return null
-                        items += item
+                    if (count < 0 || refsLen > offsetTableOffset - pos) null
+                    else {
+                        val items = ArrayList<Value>(count)
+                        var ok = true
+                        for (i in 0 until count) {
+                            val ref = readBeLong(bytes, pos + i * refSize, refSize).toInt()
+                            val item = decodeAt(ref, depth + 1)
+                            if (item == null) { ok = false; break }
+                            items += item
+                        }
+                        if (ok) Value.Arr(items) else null
                     }
-                    Value.Arr(items)
                 }
                 0xD -> {
                     val count = readCount()
-                    if (count < 0) return null
                     val refsLen = count.toLong() * refSize
-                    if (refsLen * 2L > offsetTableOffset - pos) return null
-                    val entries = ArrayList<Pair<String, Value>>(count)
-                    val valBase = pos + refsLen.toInt()
-                    for (i in 0 until count) {
-                        val kRef = readBeLong(bytes, pos + i * refSize, refSize).toInt()
-                        val vRef = readBeLong(bytes, valBase + i * refSize, refSize).toInt()
-                        val kVal = decodeAt(kRef, depth + 1) as? Value.Str ?: return null
-                        val vVal = decodeAt(vRef, depth + 1) ?: return null
-                        entries += kVal.text to vVal
+                    if (count < 0 || refsLen * 2L > offsetTableOffset - pos) null
+                    else {
+                        val entries = ArrayList<Pair<String, Value>>(count)
+                        val valBase = pos + refsLen.toInt()
+                        var ok = true
+                        for (i in 0 until count) {
+                            val kRef = readBeLong(bytes, pos + i * refSize, refSize).toInt()
+                            val vRef = readBeLong(bytes, valBase + i * refSize, refSize).toInt()
+                            val kVal = decodeAt(kRef, depth + 1) as? Value.Str
+                            val vVal = if (kVal != null) decodeAt(vRef, depth + 1) else null
+                            if (kVal == null || vVal == null) { ok = false; break }
+                            entries += kVal.text to vVal
+                        }
+                        if (ok) Value.Dict(entries) else null
                     }
-                    Value.Dict(entries)
                 }
                 else -> null
                 }
