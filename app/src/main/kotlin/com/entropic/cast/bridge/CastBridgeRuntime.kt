@@ -404,7 +404,16 @@ object CastBridgeRuntime {
             // fetched). The old budget (nsdMs + 1500 ms, ~5 s at the default) expired
             // first, so scan_devices returned ok=true with an EMPTY list (plus a bogus
             // VPN_BLOCKING_SCAN error) for healthy LANs. Await the real composition.
-            latch.await(nsdMs + SCAN_WALL_BUDGET_MS, TimeUnit.MILLISECONDS)
+            val completed = latch.await(nsdMs + SCAN_WALL_BUDGET_MS, TimeUnit.MILLISECONDS)
+            if (!completed) {
+                return errorBundle(
+                    code = "SCAN_TIMEOUT",
+                    title = "Scan Timed Out",
+                    explanation = "LAN discovery did not finish in time. Check your Wi-Fi connection and retry.",
+                    fixAction = CastBridgeContract.FIX_RETRY,
+                    fixLabel = "Retry"
+                )
+            }
             if (statusRef.get() == "LAN scan already running") {
                 // R8-L7: the scanner itself is busy (typically the app-side scan) — say so
                 // instead of returning an empty ok list for it.
