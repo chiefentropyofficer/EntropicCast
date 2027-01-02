@@ -72,7 +72,12 @@ object HisenseVidaaLauncher {
 
     /** Builds the VIDAA Browser launch JSON payload targeting [castUrl]. */
     fun buildLaunchBrowserJson(castUrl: String): String {
-        val escaped = castUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+        val escaped = castUrl
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("\t", "\\t")
         return """{"name":"Browser","urlType":37,"storeType":0,"url":"$escaped"}"""
     }
 
@@ -156,7 +161,7 @@ object HisenseVidaaLauncher {
 
             // Expect MQTT CONNACK: [0x20, 0x02, flags, returnCode]
             val connack = readExact(input, 4)
-            if (connack == null || (connack[0].toInt() and 0xF0) != 0x20) {
+            if (connack == null || (connack[0].toInt() and 0xF0) != 0x20 || (connack[1].toInt() and 0xFF) != 0x02) {
                 return VidaaResult(false, "No MQTT CONNACK (tls=$useTls)", useTls)
             }
             val rc = connack[3].toInt() and 0xFF

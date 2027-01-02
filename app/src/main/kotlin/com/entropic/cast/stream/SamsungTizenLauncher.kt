@@ -298,6 +298,7 @@ object SamsungTizenLauncher {
                 // Listen briefly for launch ack or error; fall back to DEEP_LINK if NATIVE_LAUNCH returns ms.error
                 val ackDeadline = System.currentTimeMillis() + 1_500L
                 var retryDeepLink = false
+                var ackPending: java.io.ByteArrayOutputStream? = null
                 while (System.currentTimeMillis() < ackDeadline && isStillValid()) {
                     val frame = try {
                         WebSocketServerUtil.readFrame(input, maxPayloadBytes = 262_144, requireMasked = false) ?: break
@@ -306,15 +307,40 @@ object SamsungTizenLauncher {
                     } catch (_: Throwable) {
                         break
                     }
-                    if (frame.opcode == WebSocketServerUtil.OPCODE_TEXT) {
-                        val txt = String(frame.payload, Charsets.UTF_8)
-                        SessionTimeline.rx("TIZEN_WS", txt.take(400), connId)
-                        if (txt.contains("ms.error", ignoreCase = true) || txt.contains("\"error\"", ignoreCase = true)) {
-                            retryDeepLink = true
-                            break
+                    when (frame.opcode) {
+                        WebSocketServerUtil.OPCODE_PING -> {
+                            runCatching { writeMaskedFrame(out, WebSocketServerUtil.OPCODE_PONG, frame.payload) }
                         }
-                    } else if (frame.opcode == WebSocketServerUtil.OPCODE_CLOSE) {
-                        break
+                        WebSocketServerUtil.OPCODE_CLOSE -> break
+                        WebSocketServerUtil.OPCODE_TEXT -> {
+                            if (ackPending != null) break
+                            val txt = if (frame.fin) {
+                                String(frame.payload, Charsets.UTF_8)
+                            } else {
+                                if (frame.payload.size > 262_144) break
+                                ackPending = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
+                                continue
+                            }
+                            SessionTimeline.rx("TIZEN_WS", txt.take(400), connId)
+                            if (txt.contains("ms.error", ignoreCase = true) || txt.contains("\"error\"", ignoreCase = true)) {
+                                retryDeepLink = true
+                                break
+                            }
+                        }
+                        WebSocketServerUtil.OPCODE_CONTINUATION -> {
+                            val buf = ackPending ?: break
+                            if (buf.size() + frame.payload.size > 262_144) break
+                            buf.write(frame.payload)
+                            if (frame.fin) {
+                                val txt = buf.toString("UTF-8")
+                                ackPending = null
+                                SessionTimeline.rx("TIZEN_WS", txt.take(400), connId)
+                                if (txt.contains("ms.error", ignoreCase = true) || txt.contains("\"error\"", ignoreCase = true)) {
+                                    retryDeepLink = true
+                                    break
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -398,7 +424,7 @@ object SamsungTizenLauncher {
         val tokenParam = if (token.isNotBlank()) "&token=" + java.net.URLEncoder.encode(token, "UTF-8") else ""
         val path = "/api/v2/channels/samsung.remote.control?name=$nameB64$tokenParam"
         val req = "GET $path HTTP/1.1\r\n" +
-            "Host: $host:$port\r\n" +
+            "Host: ${com.entropic.cast.probe.NetworkDiscovery.hostHeader(host, port)}\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Key: $wsKey\r\n" +

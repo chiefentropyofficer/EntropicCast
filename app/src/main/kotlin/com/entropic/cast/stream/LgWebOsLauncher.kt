@@ -104,8 +104,13 @@ object LgWebOsLauncher {
                 writeMaskedText(out, buildRegisterJson(savedClientKey))
                 val deadline = System.currentTimeMillis() + 2_500L
                 while (System.currentTimeMillis() < deadline) {
-                    val txt = readNextTextFrame(input, out) ?: break
-                    if (txt.contains("\"registered\"")) {
+                    val txt = try {
+                        readNextTextFrame(input, out)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        continue
+                    } ?: break
+                    val type = runCatching { org.json.JSONObject(txt).optString("type") }.getOrDefault("")
+                    if (type == "registered") {
                         writeMaskedText(out, buildCloseBrowserJson())
                         SessionTimeline.tx("WEBOS_SSAP", "Sent browser close to $host:$port", connId)
                         onLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.INFO, "WEBOS", "Sent clean browser close to LG webOS TV"))
@@ -203,11 +208,13 @@ object LgWebOsLauncher {
     private fun openSocket(host: String, port: Int, useTls: Boolean, timeoutMs: Int): Socket {
         val raw = Socket()
         raw.connect(InetSocketAddress(host, port), timeoutMs)
+        raw.soTimeout = timeoutMs
         raw.tcpNoDelay = true
         if (!useTls) return raw
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(null, arrayOf(TrustAllLgCert), SecureRandom())
         val ssl = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
+        ssl.soTimeout = timeoutMs
         return try {
             ssl.startHandshake()
             ssl
@@ -226,7 +233,7 @@ object LgWebOsLauncher {
         val nonce = ByteArray(16).also { rng.nextBytes(it) }
         val key = Base64.getEncoder().encodeToString(nonce)
         val req = "GET / HTTP/1.1\r\n" +
-            "Host: $host:$port\r\n" +
+            "Host: ${com.entropic.cast.probe.NetworkDiscovery.hostHeader(host, port)}\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Key: $key\r\n" +
@@ -270,6 +277,7 @@ object LgWebOsLauncher {
                 WebSocketServerUtil.OPCODE_PING -> writeMaskedFrame(out, WebSocketServerUtil.OPCODE_PONG, frame.payload)
                 WebSocketServerUtil.OPCODE_CLOSE -> return null
                 WebSocketServerUtil.OPCODE_TEXT -> {
+                    if (pending != null) return null // new data frame before continuation finished: protocol violation
                     if (frame.fin) return String(frame.payload, Charsets.UTF_8)
                     pending = java.io.ByteArrayOutputStream(frame.payload.size).apply { write(frame.payload) }
                     pendingBytes = frame.payload.size

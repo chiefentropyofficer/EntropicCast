@@ -1282,8 +1282,9 @@ class MainActivity : Activity() {
                         statusLabel.text = "Switching to #${outcome.nextIndex + 1} ${outcome.nextEntry.adapter.displayTitle()}..."
                         refreshHomeStage()
                         refreshWorkbench()
+                        val expectedGen = probeGen
                         mainHandler.postDelayed({
-                            if (uiAlive() && !probingNow) {
+                            if (uiAlive() && !probingNow && probeGen == expectedGen) {
                                 requestLaunchAction(PendingCaptureAction.Deck(outcome.nextIndex))
                             }
                         }, 450L)
@@ -1296,8 +1297,9 @@ class MainActivity : Activity() {
                         refreshHomeStage()
                         refreshWorkbench()
                         Toast.makeText(this, "Self-healed! Trying repaired adapter #1...", Toast.LENGTH_SHORT).show()
+                        val expectedGen = probeGen
                         mainHandler.postDelayed({
-                            if (uiAlive() && !probingNow) {
+                            if (uiAlive() && !probingNow && probeGen == expectedGen) {
                                 requestLaunchAction(PendingCaptureAction.Deck(outcome.nextIndex))
                             }
                         }, 550L)

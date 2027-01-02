@@ -244,7 +244,7 @@ class ScreenCaptureHub(private val context: Context) {
         preferDirectSurface: Boolean = false,
         onRevoked: (() -> Unit)? = null
     ): Boolean {
-        val w = width.coerceAtLeast(240)
+        val w = width.coerceAtLeast(320)
         val h = height.coerceAtLeast(240)
         val vd: VirtualDisplay
         val pacer: EglSurfacePacer?
@@ -436,7 +436,9 @@ class ScreenCaptureHub(private val context: Context) {
                 ScreenCaptureService.stop(context)
             }
         } else {
-            ScreenCaptureService.stop(context)
+            synchronized(CaptureOwnership.PROCESS.transitionLock) {
+                ScreenCaptureService.stop(context)
+            }
         }
         SessionTimeline.state("CAPTURE_HUB_STOP", "Shared MediaProjection released", connId)
     }

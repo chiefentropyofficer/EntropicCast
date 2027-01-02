@@ -809,13 +809,16 @@ class AirPlayDynamicClient(
             return decBuf[decPos++].toInt() and 0xFF
         }
 
-        fun readLine(): ByteArray? {
+        fun readLine(maxBytes: Int = 65_536): ByteArray? {
             val buf = ByteArrayOutputStream(128)
             while (true) {
                 val b = readByte()
                 if (b < 0) return if (buf.size() == 0) null else buf.toByteArray()
                 if (b == 0x0A) break
-                if (b != 0x0D) buf.write(b)
+                if (b != 0x0D) {
+                    if (buf.size() >= maxBytes) return null
+                    buf.write(b)
+                }
             }
             return buf.toByteArray()
         }

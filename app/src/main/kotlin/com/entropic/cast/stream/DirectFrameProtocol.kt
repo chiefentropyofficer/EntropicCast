@@ -261,7 +261,15 @@ object DirectFrameProtocol {
                 val measured = (nowMs - sentAtMs[slot]).coerceIn(1L, 2_000L)
                 sentAtMs[slot] = 0L
                 if (inFlightCount > 0) inFlightCount--
-                if (inFlightCount == 0) oldestSentMs = 0L
+                if (inFlightCount == 0) {
+                    oldestSentMs = 0L
+                } else {
+                    var minSent = Long.MAX_VALUE
+                    for (t in sentAtMs) {
+                        if (t > 0L && t < minSent) minSent = t
+                    }
+                    oldestSentMs = if (minSent == Long.MAX_VALUE) 0L else minSent
+                }
                 measured
             } else {
                 smoothedRttMs.toLong()

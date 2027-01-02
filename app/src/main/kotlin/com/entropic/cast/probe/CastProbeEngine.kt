@@ -41,7 +41,7 @@ class CastProbeEngine(
     private val onSinkSnapshot: ((SinkProbeSnapshot) -> Unit)? = null,
     private val wifiNetworkProvider: () -> Network? = { null }
 ) {
-    private val executor = Executors.newFixedThreadPool(10) { r ->
+    private val executor = Executors.newFixedThreadPool(32) { r ->
         Thread(r, "cast-probe").apply { isDaemon = true }
     }
     private val probing = AtomicBoolean(false)
@@ -794,8 +794,11 @@ class CastProbeEngine(
                 conn = c
                 val code = c.responseCode
                 val dialAppUrl = c.getHeaderField("Application-URL")?.trim().orEmpty()
-                val stream = if (code in 200..299) c.inputStream else c.errorStream
-                val body = stream?.let { readLimitedUtf8(it, 32_000) }.orEmpty()
+                val body = if (code in 200..299) {
+                    c.inputStream?.let { readLimitedUtf8(it, 32_000) }.orEmpty()
+                } else {
+                    ""
+                }
                 val udn = extractTag(body, "UDN").orEmpty()
                 val name = extractTag(body, "friendlyName")
                 val model = extractTag(body, "modelName")

@@ -323,6 +323,7 @@ class CastLauncher(
         val ticket = handler.beginStart(driver.mode, "${driver.mode.label} start") ?: return false
         Thread({
             var serverGen = -1L
+            var activated = false
             try {
                 Thread.sleep(200)
                 if (!ticket.stillValid) return@Thread
@@ -344,6 +345,7 @@ class CastLauncher(
                     streamServer.stopServerIfGen(gen)
                     return@Thread
                 }
+                activated = true
                 handler.emit(ProbeLevel.INFO, driver.tag, "Local stream ready at $streamUrl")
                 // Low-6: claim the launch under the session's launch-decision lock BEFORE
                 // opening the TV control channel — if a concurrent stop() already decided
@@ -352,7 +354,7 @@ class CastLauncher(
                 if (!session.tryMarkLaunched()) return@Thread
                 val (ok, detail) = driver.open(streamUrl) { !session.wasKilled() }
                 if (session.wasKilled()) {
-                    if (ok) runCatching { driver.close() }
+                    // ConduitSession.stop() already owns driver.close() once tryMarkLaunched() returned true.
                     return@Thread
                 }
                 onMasterLog(driver.tag, detail)
@@ -365,10 +367,15 @@ class CastLauncher(
                     onStartOutcome?.invoke(false, detail)
                 }
             } catch (t: Throwable) {
+                val msg = "${driver.mode.label} start error: ${t.message}"
+                if (activated) {
+                    handler.stopMode(driver.mode, msg)
+                } else {
+                    handler.abandon(ticket, msg)
+                }
                 runCatching { driver.close() }
                 if (serverGen >= 0L) streamServer.stopServerIfGen(serverGen)
-                handler.abandon(ticket, "${driver.mode.label} start error: ${t.message}")
-                onStartOutcome?.invoke(false, "${driver.mode.label} start error: ${t.message}")
+                onStartOutcome?.invoke(false, msg)
             }
         }, "conduit-${driver.tag.lowercase()}").apply { isDaemon = true; start() }
         return true
@@ -385,11 +392,13 @@ class CastLauncher(
         val ticket = handler.beginStart(CastStreamHandler.Mode.GOOGLE_CAST, "Cast Streaming 0F5096E8 start") ?: return false
         val engine = CastStreamingEngine(onProbeLog)
         Thread({
+            var activated = false
             try {
                 Thread.sleep(200)
                 if (!ticket.stillValid) return@Thread
                 val session = CastStreamingSession(engine, handler)
                 if (!handler.activate(ticket, session)) return@Thread
+                activated = true
                 val (ok, detail) = engine.start(
                     ir = ir,
                     captureHub = captureHub,
@@ -416,9 +425,14 @@ class CastLauncher(
                     onStartOutcome?.invoke(false, detail)
                 }
             } catch (t: Throwable) {
+                val msg = "Cast Streaming start error: ${t.message}"
+                if (activated) {
+                    handler.stopMode(CastStreamHandler.Mode.GOOGLE_CAST, msg)
+                } else {
+                    handler.abandon(ticket, msg)
+                }
                 engine.stop()
-                handler.abandon(ticket, "Cast Streaming start error: ${t.message}")
-                onStartOutcome?.invoke(false, "Cast Streaming start error: ${t.message}")
+                onStartOutcome?.invoke(false, msg)
             }
         }, "cast-rtp-launcher").apply { isDaemon = true; start() }
         return true
@@ -568,12 +582,17 @@ class CastLauncher(
                 }
                 onStartOutcome?.invoke(true, "AirPlay mirroring active ($host:$mirrorPort)")
             } catch (t: Throwable) {
+                val msg = "AirPlay start error: ${t.message}"
+                if (sessionRef.get() != null) {
+                    handler.stopMode(CastStreamHandler.Mode.AIRPLAY, msg)
+                } else {
+                    handler.abandon(ticket, msg)
+                }
                 mirrorClient.stop(mirror)
                 responder?.stop()
                 mirrorNtp?.stop()
                 if (ticket.stillValid) rtspClient.disconnect()
-                handler.abandon(ticket, "AirPlay start error: ${t.message}")
-                onStartOutcome?.invoke(false, "AirPlay start error: ${t.message}")
+                onStartOutcome?.invoke(false, msg)
             }
         }, "airplay-launcher").apply { isDaemon = true; start() }
         return true
@@ -667,11 +686,16 @@ class CastLauncher(
                 }
                 onStartOutcome?.invoke(true, res.summary)
             } catch (t: Throwable) {
+                val msg = "Dynamic AirPlay start error: ${t.message}"
+                if (sessionRef.get() != null) {
+                    handler.stopMode(CastStreamHandler.Mode.AIRPLAY, msg)
+                } else {
+                    handler.abandon(ticket, msg)
+                }
                 runCatching { mirrorLink?.socket?.close() }
                 mirrorNtp?.stop()
                 if (ticket.stillValid) dynClient.disconnect()
-                handler.abandon(ticket, "Dynamic AirPlay start error: ${t.message}")
-                onStartOutcome?.invoke(false, "Dynamic AirPlay start error: ${t.message}")
+                onStartOutcome?.invoke(false, msg)
             }
         }, "airplay-dyn-launcher").apply { isDaemon = true; start() }
         return true
@@ -687,12 +711,14 @@ class CastLauncher(
         if (!validateTargetHost(host, "CAST")) return false
         val ticket = handler.beginStart(mode, "${mode.label} pipeline start") ?: return false
         Thread({
+            var activated = false
             try {
                 Thread.sleep(300)
                 if (!ticket.stillValid) return@Thread
                 val ctrlUrl = ir.talk.avTransportControlUrl.takeIf { it.isNotBlank() }
                 val session = DlnaSession(mode, streamServer, host, ctrlUrl)
                 if (!handler.activate(ticket, session)) return@Thread
+                activated = true
                 session.startPipeline(ir, captureHub) { ok, msg ->
                     if (session.wasKilled()) return@startPipeline
                     handler.emit(if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg)
@@ -707,8 +733,9 @@ class CastLauncher(
                     onStartOutcome?.invoke(ok, msg)
                 }
             } catch (t: Throwable) {
-                handler.abandon(ticket, "${mode.label} start error: ${t.message}")
-                onStartOutcome?.invoke(false, "${mode.label} start error: ${t.message}")
+                val msg = "${mode.label} start error: ${t.message}"
+                if (activated) handler.stopMode(mode, msg) else handler.abandon(ticket, msg)
+                onStartOutcome?.invoke(false, msg)
             }
         }, "dlna-pipeline-launcher").apply { isDaemon = true; start() }
         return true
@@ -723,11 +750,13 @@ class CastLauncher(
         if (!validateTargetHost(host, "CAST")) return false
         val ticket = handler.beginStart(mode, "${mode.label} start") ?: return false
         Thread({
+            var activated = false
             try {
                 Thread.sleep(400)
                 if (!ticket.stillValid) return@Thread
                 val session = DlnaSession(mode, streamServer, host, controlUrlOverride)
                 if (!handler.activate(ticket, session)) return@Thread
+                activated = true
                 session.start(modeKey) { ok, msg ->
                     if (session.wasKilled()) return@start
                     handler.emit(if (ok) ProbeLevel.OK else ProbeLevel.FAIL, "CAST", msg)
@@ -735,7 +764,8 @@ class CastLauncher(
                     if (!ok) handler.stopMode(mode, "cast start failed")
                 }
             } catch (t: Throwable) {
-                handler.abandon(ticket, "${mode.label} start error: ${t.message}")
+                val msg = "${mode.label} start error: ${t.message}"
+                if (activated) handler.stopMode(mode, msg) else handler.abandon(ticket, msg)
             }
         }, "dlna-launcher").apply { isDaemon = true; start() }
         return true
@@ -745,18 +775,21 @@ class CastLauncher(
         if (!validateTargetHost(host, "AUDIT")) return false
         val ticket = handler.beginStart(CastStreamHandler.Mode.AUDIT, "audit run") ?: return false
         Thread({
+            var activated = false
             try {
                 Thread.sleep(600)
                 if (!ticket.stillValid) return@Thread
                 val session = AuditSession(audit)
                 if (!handler.activate(ticket, session)) return@Thread
+                activated = true
                 // M-17: forward the probe-resolved AVTransport control URL (if any) so the
                 // audit's TS/HLS steps and Stop target the actual control endpoint instead
                 // of the hardcoded Andowl Q-713 :60099 default.
                 audit.run(host, linkInfo, dlnaControlUrl)
                 if (!audit.isBusy()) handler.stopMode(CastStreamHandler.Mode.AUDIT, "audit refused to start (busy or empty target)")
             } catch (t: Throwable) {
-                handler.abandon(ticket, "audit start error: ${t.message}")
+                val msg = "audit start error: ${t.message}"
+                if (activated) handler.stopMode(CastStreamHandler.Mode.AUDIT, msg) else handler.abandon(ticket, msg)
             }
         }, "audit-launcher").apply { isDaemon = true; start() }
         return true

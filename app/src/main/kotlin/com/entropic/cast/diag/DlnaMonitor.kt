@@ -259,7 +259,10 @@ class DlnaMonitor(
                 runCatching {
                     while (monitoring.get() && sessionGen.get() == myGen && !ss.isClosed) {
                         val sock = runCatching { ss.accept() }.getOrNull() ?: break
-                        handleNotify(sock, connId)
+                        Thread({ handleNotify(sock, connId) }, "dlna-notify").apply {
+                            isDaemon = true
+                            start()
+                        }
                     }
                 }
             }
@@ -292,7 +295,7 @@ class DlnaMonitor(
                             if (line.isEmpty()) break
                             if (firstLine) {
                                 firstLine = false
-                                is2xx = line.contains(" 200") || Regex("^HTTP/\\d\\.\\d\\s+2\\d\\d\\b").containsMatchIn(line)
+                                is2xx = Regex("^HTTP/\\d\\.\\d\\s+2\\d\\d\\b").containsMatchIn(line)
                             }
                             resp.append(line).append(" | ")
                             if (line.startsWith("SID:", ignoreCase = true)) {

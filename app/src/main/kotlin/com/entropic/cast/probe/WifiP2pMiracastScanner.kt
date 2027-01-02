@@ -83,8 +83,10 @@ object WifiP2pMiracastScanner {
         // Watchdog: a never-firing discoverPeers/requestPeers callback must not wedge `scanning`
         // forever — force the same idempotent teardown after ~4s if no callback released it first.
         val watchdog = Runnable { teardown(stalled = true) }
+        var peerReq: Runnable? = null
         fun cleanup() {
             handler.removeCallbacks(watchdog)
+            peerReq?.let { handler.removeCallbacks(it) }
             teardown(stalled = false)
         }
         handler.postDelayed(watchdog, 4_000L)
@@ -92,7 +94,7 @@ object WifiP2pMiracastScanner {
         runCatching {
             mgr.discoverPeers(channel, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    handler.postDelayed({
+                    val req = Runnable {
                         runCatching {
                             mgr.requestPeers(channel) { peerList ->
                                 val devices = peerList?.deviceList.orEmpty()
@@ -122,7 +124,9 @@ object WifiP2pMiracastScanner {
                                 cleanup()
                             }
                         }.onFailure { cleanup() }
-                    }, 2_200L)
+                    }
+                    peerReq = req
+                    handler.postDelayed(req, 2_200L)
                 }
 
                 override fun onFailure(reason: Int) {

@@ -388,7 +388,7 @@ class CastConduitCoordinator(
             triedIrHashes.clear()
             attemptLedger.clear()
             sessionHealPass = 0
-            lastHealBanner = glovebox.lastHealSummary
+            lastHealBanner = lastGlovebox?.lastHealSummary.orEmpty()
             lastBlockerReason = when {
                 vec.proxyIntercepted ->
                     "Local VPN/firewall proxy intercepted LAN traffic to ${vec.targetHost}. Bypass RFC1918/local LAN in your VPN app and re-probe."
@@ -1142,17 +1142,22 @@ class CastConduitCoordinator(
             )
         } else {
             val reason = healResult.blockerReason.ifBlank { healResult.summary }
-            commitHealResult(myGen, healBaseRev, vec, healResult, chamberDelta, gloveboxDelta, resetCountAtHealStart) {
+            val commitStatus = commitHealResult(myGen, healBaseRev, vec, healResult, chamberDelta, gloveboxDelta, resetCountAtHealStart) {
                 sessionHealPass = healResult.healPass
                 lastHealBanner = healResult.summary
                 lastBlockerReason = reason
                 lastBlockedByDrm = healResult.status == HealStatus.HARD_BLOCKED && vec.drmWallDetected
             }
-            SessionTimeline.state("SELF_HEAL", "STOP status=${healResult.status.name} reason=$reason")
-            log(ProbeLevel.FAIL, "SELF_HEAL", reason)
+            val finalReason = when (commitStatus) {
+                HealCommitStatus.RESET_DROPPED -> "Reset cleared the previous self-heal state — re-run probe to continue."
+                HealCommitStatus.TARGET_SWITCHED -> "Target switched during self-heal — ignoring stale result."
+                HealCommitStatus.COMMITTED -> reason
+            }
+            SessionTimeline.state("SELF_HEAL", "STOP status=${healResult.status.name} commit=$commitStatus reason=$finalReason")
+            log(ProbeLevel.FAIL, "SELF_HEAL", finalReason)
             return FeedbackOutcome.Blocked.Generic(
                 snapshot = snapshot(),
-                reason = reason,
+                reason = finalReason,
                 diagnosis = analysis.summary
             )
         }
@@ -1385,6 +1390,7 @@ class CastConduitCoordinator(
             existing = lastGlovebox ?: SinkGloveboxStore.load(context, vec.fingerprint)
         }
         val mutator = { st: SinkGlovebox -> st.copy(castCustomAppId = clean, updatedAtMs = System.currentTimeMillis()) }
+        var committed = false
         val shouldResolve: Boolean
         synchronized(lock) {
             // Generation guard (not just fingerprint): if this sink was re-probed while the
@@ -1403,14 +1409,21 @@ class CastConduitCoordinator(
                 lastGlovebox = commit.state
                 lastVector = lastVector?.copy(customCastAppId = clean) ?: vec.copy(customCastAppId = clean)
                 SinkGloveboxStore.applyAndSave(context, vec.fingerprint, mutator)
+                committed = true
                 shouldResolve = solvedForCurrentTarget
             } else {
                 shouldResolve = false
             }
         }
-        val msg = if (clean.isNotBlank()) "Custom Cast Web Receiver App ID set to $clean" else "Reset Cast Web Receiver App ID to default (DashCast)"
-        SessionTimeline.state("CAST_APP_ID", msg)
-        log(ProbeLevel.OK, "CAST_APP_ID", msg)
+        if (committed) {
+            val msg = if (clean.isNotBlank()) "Custom Cast Web Receiver App ID set to $clean" else "Reset Cast Web Receiver App ID to default (DashCast)"
+            SessionTimeline.state("CAST_APP_ID", msg)
+            log(ProbeLevel.OK, "CAST_APP_ID", msg)
+        } else {
+            val msg = "Custom Cast Web Receiver App ID change ignored — target switched or re-probed"
+            SessionTimeline.state("CAST_APP_ID", msg)
+            log(ProbeLevel.WARN, "CAST_APP_ID", msg)
+        }
         return if (shouldResolve) solveTopCandidates(3) else snapshot()
     }
 

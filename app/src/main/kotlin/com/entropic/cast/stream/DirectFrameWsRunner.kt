@@ -476,7 +476,7 @@ object DirectFrameWsRunner {
                     }
                 }
 
-                // Dual-phase crisp settle: 140 ms after motion pauses, push a sharp q=94 full frame
+                // Dual-phase crisp settle: 140 ms after motion pauses, push a sharp q=96 full frame
                 val dueForCrispSettle = hasSentFirstFull &&
                     settleNeeded &&
                     !imageAvailable.get() &&

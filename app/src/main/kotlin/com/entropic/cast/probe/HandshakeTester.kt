@@ -137,7 +137,7 @@ object HandshakeTester {
     private data class UpnpService(val type: String, val controlUrl: String, val scpdUrl: String)
 
     private fun probeDlnaAndSoap(host: String, port: Int, emit: (String) -> Unit): List<UpnpService> {
-        val baseUrl = "http://$host:$port"
+        val baseUrl = "http://${NetworkDiscovery.hostHeader(host, port)}"
         val xml = httpGetText("$baseUrl/", emit, "GET $baseUrl/") ?: return emptyList()
         emit("[XML] length=${xml.length}B | friendlyName=${tag(xml, "friendlyName") ?: "?"} | model=${tag(xml, "modelName") ?: "?"}")
 
@@ -203,7 +203,7 @@ object HandshakeTester {
         xmlBody: String,
         label: String,
         emit: (String) -> Unit,
-        maxBytes: Int = 1800
+        maxChars: Int = 1800
     ) {
         var conn: HttpURLConnection? = null
         try {
@@ -219,7 +219,7 @@ object HandshakeTester {
             c.outputStream.use { it.write(xmlBody.toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
             val stream = if (code in 200..299) c.inputStream else c.errorStream
-            val resp = stream?.let { readLimitedUtf8(it, maxBytes) }.orEmpty()
+            val resp = stream?.let { readLimitedUtf8(it, maxChars) }.orEmpty()
             emit("[${if (code in 200..299) "OK" else "WARN"}] $label -> HTTP $code")
             emit(resp.trim())
         } catch (err: Throwable) {

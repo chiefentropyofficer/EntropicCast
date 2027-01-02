@@ -372,6 +372,13 @@ class AirPlayRtspClient(
     }
 
     private fun failSession(sock: Socket?, why: String): RtspSessionInfo {
+        synchronized(stateLock) {
+            if (activeSocket === sock) {
+                activeSocket = null
+                activeWire = null
+                connected = false
+            }
+        }
         runCatching { sock?.close() }
         log(ProbeLevel.WARN, "RTSP", "Handshake failed: $why")
         return RtspSessionInfo(false, summary = why)

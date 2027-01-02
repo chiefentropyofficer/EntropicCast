@@ -251,7 +251,6 @@ class WifiTargetManager(private val context: Context) {
 
     fun releaseBoundNetwork() {
         stopObservingOsWifi()
-        runCatching { connectivityManager.bindProcessToNetwork(null) }
     }
 
     @SuppressLint("MissingPermission")

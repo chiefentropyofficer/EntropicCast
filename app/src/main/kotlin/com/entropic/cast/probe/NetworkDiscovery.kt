@@ -548,7 +548,8 @@ object NetworkDiscovery {
         if (instanceTypes.isEmpty()) return emptyList()
         val out = ArrayList<MdnsServiceRecord>(instanceTypes.size)
         for ((fullName, svcType) in instanceTypes) {
-            val inst = fullName.substringBefore(".$svcType").ifBlank { fullName }
+            val suffixIdx = fullName.indexOf(".$svcType", ignoreCase = true)
+            val inst = (if (suffixIdx >= 0) fullName.substring(0, suffixIdx) else fullName).ifBlank { fullName }
             val port = srvPorts[fullName] ?: 0
             val txt = txtMaps[fullName]?.toMap().orEmpty()
             // Correlate each service with the A record owned by its SRV target so a multi-A-record
@@ -587,6 +588,8 @@ object NetworkDiscovery {
                 if (!jumped) endPos = pos + 2
                 pos = pktOffset + ptr
                 jumped = true
+            } else if ((len and 0xC0) != 0) {
+                return null // reserved DNS label type (RFC 1035)
             } else {
                 pos++
                 if (pos + len > pktEnd) return null

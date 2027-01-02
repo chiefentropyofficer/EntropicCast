@@ -158,7 +158,7 @@ object CastAdapterStore {
      */
     fun findStableFingerprintByHost(storeRoot: File, host: String): String? = synchronized(storeLock) {
         if (host.isBlank()) return null
-        val sinksRoot = File(File(storeRoot, SINKS_DIR), "")
+        val sinksRoot = File(storeRoot, SINKS_DIR)
         val dirs = runCatching { sinksRoot.listFiles()?.toList() }.getOrNull() ?: return null
         var bestFp: String? = null
         var bestSealedAtMs = -1L

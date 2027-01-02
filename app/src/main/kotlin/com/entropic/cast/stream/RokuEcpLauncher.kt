@@ -54,7 +54,7 @@ object RokuEcpLauncher {
      */
     fun queryMediaChannels(host: String, port: Int = ECP_PORT, wifiNetwork: android.net.Network? = null): List<String> = runCatching {
         val conn = (com.entropic.cast.probe.ProbeNet.openConnection(
-            wifiNetwork, URL("http://$host:$port/query/apps")
+            wifiNetwork, URL("http://${com.entropic.cast.probe.NetworkDiscovery.hostHeader(host, port)}/query/apps")
         ) as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 2_000
@@ -88,10 +88,11 @@ object RokuEcpLauncher {
     /** Builds the Roku ECP deep-link URL for launching a live HLS stream. */
     fun buildDeeplinkUrl(host: String, port: Int, channelId: String, streamUrl: String): String {
         val encoded = URLEncoder.encode(streamUrl, "UTF-8")
+        val authority = com.entropic.cast.probe.NetworkDiscovery.hostHeader(host, port)
         return if (channelId == "15985") {
-            "http://$host:$port/input/15985?t=v&u=$encoded&videoFormat=hls&videoName=EntropicCast"
+            "http://$authority/input/15985?t=v&u=$encoded&videoFormat=hls&videoName=EntropicCast"
         } else {
-            "http://$host:$port/launch/$channelId?t=v&u=$encoded&videoFormat=hls&videoName=EntropicCast"
+            "http://$authority/launch/$channelId?t=v&u=$encoded&videoFormat=hls&videoName=EntropicCast"
         }
     }
 
@@ -151,7 +152,7 @@ object RokuEcpLauncher {
         runCatching {
             // R4-10: bound Home exit, same as the launch POST above.
             val conn = (com.entropic.cast.probe.ProbeNet.openConnection(
-                wifiNetwork, URL("http://$host:$port/keypress/Home")
+                wifiNetwork, URL("http://${com.entropic.cast.probe.NetworkDiscovery.hostHeader(host, port)}/keypress/Home")
             ) as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
@@ -169,5 +170,5 @@ object RokuEcpLauncher {
         }
     }
 
-    private val APP_XML_RX = Regex("""<app\s+[^>]*id="([^"]+)"[^>]*>([^<]*)</app>""", RegexOption.IGNORE_CASE)
+    private val APP_XML_RX = Regex("""<app\s+[^>]*id=["']([^"']+)["'][^>]*>([^<]*)</app>""", RegexOption.IGNORE_CASE)
 }
