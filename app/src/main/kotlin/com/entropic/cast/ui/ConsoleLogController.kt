@@ -27,7 +27,9 @@ internal class ConsoleLogController(
     private val isAlive: () -> Boolean = { true }
 ) {
     private val appContext = context.applicationContext
-    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val timeFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+    }
     private val logLines = ArrayDeque<String>()
     private var flushScheduled = false
     private var pendingDiagText: TextView? = null
@@ -48,7 +50,7 @@ internal class ConsoleLogController(
         diagText: TextView,
         diagScroll: ScrollView
     ) {
-        val ts = timeFmt.format(Date(entry.timestampMs))
+        val ts = timeFmt.get()!!.format(Date(entry.timestampMs))
         val line = "[$ts] [${entry.level.name}] ${entry.tag}: ${entry.message}"
         appendFormattedLine(line, diagText, diagScroll)
         audit.record(line)

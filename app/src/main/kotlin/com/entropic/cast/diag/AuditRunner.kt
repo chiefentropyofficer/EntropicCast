@@ -226,7 +226,7 @@ class AuditRunner(
             if (!responder.start()) {
                 log("MIRROR", "timing responder (7010) did not start - classic NTP polls will go unanswered", ProbeLevel.WARN)
             }
-            val rtspRes = rtsp.executeRtspHandshake(host, 7000)
+            val rtspRes = rtsp.executeRtspHandshake(host, 7000, wifiNetwork = server.activeWifiNetwork())
             log("MIRROR", "RTSP 7000 handshake: ok=${rtspRes.success} udpPort=${rtspRes.serverUdpPort} ${rtspRes.summary}",
                 if (rtspRes.success) ProbeLevel.OK else ProbeLevel.FAIL)
             if (!rtspRes.success || stopRequested) {

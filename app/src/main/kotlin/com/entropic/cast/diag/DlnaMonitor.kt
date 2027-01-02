@@ -203,7 +203,14 @@ class DlnaMonitor(
 
     fun shutdown() {
         stopMonitoring()
-        executor.shutdownNow()
+        executor.shutdown()
+        runCatching {
+            if (!executor.awaitTermination(300L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                executor.shutdownNow()
+            }
+        }.onFailure {
+            executor.shutdownNow()
+        }
     }
 
     private fun sendUnsubscribe(targetHost: String, targetPort: Int, eventPath: String, sid: String) {

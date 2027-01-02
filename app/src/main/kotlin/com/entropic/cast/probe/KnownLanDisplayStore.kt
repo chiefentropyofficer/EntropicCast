@@ -195,7 +195,7 @@ class KnownLanDisplayStore(context: Context) {
                 val ip = obj.optString("ip").trim()
                 if (ip.isEmpty()) continue
                 val lastSeen = obj.optLong("ts", 0L)
-                if (lastSeen > 0L && nowMs - lastSeen > TTL_MS) continue
+                if (lastSeen <= 0L || nowMs - lastSeen > TTL_MS) continue
                 val svcArr = obj.optJSONArray("svcs")
                 val svcs = LinkedHashSet<String>()
                 if (svcArr != null) {

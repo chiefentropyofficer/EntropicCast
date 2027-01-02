@@ -694,7 +694,6 @@ object ProbeFlowDialogs {
                 text = shortUrl
                 setTextColor(DatumTokens.PROVEN)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                typeface = Typeface.MONOSPACE
                 setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
                 setTextIsSelectable(true)
             })

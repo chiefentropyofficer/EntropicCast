@@ -242,13 +242,18 @@ object LgWebOsLauncher {
         out.flush()
         val statusLine = readAsciiLine(input) ?: return false
         var acceptHeader: String? = null
+        var sawBlank = false
         while (true) {
             val line = readAsciiLine(input) ?: break
-            if (line.isEmpty()) break
+            if (line.isEmpty()) {
+                sawBlank = true
+                break
+            }
             if (line.startsWith("Sec-WebSocket-Accept:", ignoreCase = true)) {
                 acceptHeader = line.substringAfter(':').trim()
             }
         }
+        if (!sawBlank) return false
         // Low-12: exact `HTTP/x.y 101` status parse (token split + int parse — not a
         // "101" substring) and RFC 6455 §4.2.2 Sec-WebSocket-Accept verification
         // (base64(SHA1(clientKey + magic GUID))); abort on mismatch.

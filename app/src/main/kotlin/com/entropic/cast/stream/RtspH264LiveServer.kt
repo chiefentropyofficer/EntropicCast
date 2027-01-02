@@ -439,8 +439,8 @@ class RtspH264LiveServer(
                 cli.waitingFirstIdr = false
                 // L-18: remember the first actually-dispatched RTP timestamp/seq (the IDR wait
                 // offsets both from the random base) so PLAY's RTP-Info matches the wire.
-                cli.firstRtpTsSent = rtpTs
                 cli.firstSeqSent = cli.seq
+                cli.firstRtpTsSent = rtpTs
             }
             val (packets, nextSeq) = RtpH264Packetizer.packetizeAccessUnit(
                 nalus = nalus,
@@ -578,6 +578,12 @@ class RtspH264LiveServer(
                     }
                 }
                 val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
+                if (contentLen > 65536) {
+                    val cseqErr = headers["cseq"] ?: "1"
+                    val errReply = "RTSP/1.0 413 Request Entity Too Large\r\nCSeq: $cseqErr\r\nConnection: close\r\n\r\n"
+                    runCatching { cli.sendControl(errReply.toByteArray(Charsets.US_ASCII)) }
+                    break
+                }
                 if (contentLen in 1..65536) {
                     val body = ByteArray(contentLen)
                     var read = 0
@@ -635,6 +641,11 @@ class RtspH264LiveServer(
                             cli.rtcpChannel = tr.interleavedRtcpChannel
                             "RTP/AVP/TCP;unicast;interleaved=${cli.rtpChannel}-${cli.rtcpChannel};ssrc=$ssrcHex"
                         } else {
+                            if (tr.clientRtpPort !in 1..65535) {
+                                val errReply = "RTSP/1.0 461 Unsupported Transport\r\nCSeq: $cseq\r\n\r\n"
+                                cli.sendControl(errReply.toByteArray(Charsets.US_ASCII))
+                                continue
+                            }
                             cli.isTcpInterleaved = false
                             cli.clientRtpPort = tr.clientRtpPort
                             cli.clientRtcpPort = tr.clientRtcpPort

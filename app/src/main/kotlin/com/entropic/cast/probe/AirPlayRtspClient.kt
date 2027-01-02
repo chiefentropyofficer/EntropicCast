@@ -1,5 +1,6 @@
 package com.entropic.cast.probe
 
+import android.net.Network
 import com.entropic.cast.model.ProbeLevel
 import com.entropic.cast.model.ProbeLogEntry
 import com.entropic.cast.stream.AirPlayPorts
@@ -44,7 +45,11 @@ class AirPlayRtspClient(
 
     fun isConnected(): Boolean = connected.get() && activeSocket?.isClosed == false
 
-    fun executeRtspHandshake(targetHost: String, port: Int = 7000): RtspSessionInfo = synchronized(ioLock) {
+    fun executeRtspHandshake(
+        targetHost: String,
+        port: Int = 7000,
+        wifiNetwork: Network? = null
+    ): RtspSessionInfo = synchronized(ioLock) {
         val host = targetHost.trim()
         if (host.isEmpty()) {
             log(ProbeLevel.FAIL, "RTSP", "Target IP is empty")
@@ -73,6 +78,7 @@ class AirPlayRtspClient(
         try {
             val s = Socket()
             sock = s
+            ProbeNet.bindTo(wifiNetwork, s)
             synchronized(stateLock) {
                 activeSocket = s
             }
@@ -324,7 +330,12 @@ class AirPlayRtspClient(
                 val b = input.read()
                 if (b == -1) return if (buf.size() == 0) null else buf.toByteArray()
                 if (b == 0x0A) break
-                if (b != 0x0D) buf.write(b)
+                if (b != 0x0D) {
+                    if (buf.size() >= MAX_HEADER_LINE_BYTES) {
+                        throw java.io.IOException("RTSP line exceeds $MAX_HEADER_LINE_BYTES bytes")
+                    }
+                    buf.write(b)
+                }
             }
             return buf.toByteArray()
         }
@@ -411,6 +422,7 @@ class AirPlayRtspClient(
 
     companion object {
         private const val SO_TIMEOUT_MS = 3000
+        private const val MAX_HEADER_LINE_BYTES = 8192
         private const val MAX_SANE_BODY_BYTES = 1_000_000
         private val RTSP_STATUS_RX = Regex("^RTSP/\\d+\\.\\d+\\s+(\\d{3})", RegexOption.IGNORE_CASE)
         private val SERVER_PORT_RX = Regex("server_port=(\\d+)", RegexOption.IGNORE_CASE)

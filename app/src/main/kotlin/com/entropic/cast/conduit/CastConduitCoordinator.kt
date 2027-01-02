@@ -337,22 +337,6 @@ class CastConduitCoordinator(
             encoderMaxBitrateBps = enc?.maxBitrateBps ?: 8_000_000
         )
 
-        val sealedRaw = CastAdapterStore.loadPrimary(context, fp)
-        // B-16: a host-based reconcile matched by IP only — DHCP can seat a DIFFERENT receiver
-        // at a recycled address. Keep the chamber/glovebox history but re-require the Sight
-        // Gate for this session: the sealed Primary demotes to a plain candidate (no 1-tap
-        // fast path, no SEALED pin) until the user re-verifies it. In-memory only — the
-        // persisted Primary and its .prev rollback stay intact, so a re-verify re-seals
-        // cleanly if this IS the same physical receiver.
-        val sealed = if (hostReconciled && sealedRaw?.scorecard?.sightGatePassed == true) {
-            log(ProbeLevel.WARN, "CONDUIT_PROBE", "Host-based reconcile: Sight Gate re-verification required before the sealed Primary can be reused")
-            SessionTimeline.state("CONDUIT_PROBE", "sight_gate_recheck_required=true")
-            sealedRaw.copy(scorecard = sealedRaw.scorecard.copy(sightGatePassed = false))
-        } else {
-            sealedRaw
-        }
-        val hasPrev = CastAdapterStore.hasPrevious(context, fp)
-
         SessionTimeline.state("CONDUIT_PROBE", vec.compactSummary())
         log(ProbeLevel.INFO, "CONDUIT_PROBE", vec.compactSummary())
 
@@ -375,9 +359,15 @@ class CastConduitCoordinator(
             // refresh (applyAndSave already persisted it) and every transient committed
             // before this point, so the replace is safe by construction.
             lastGlovebox = SinkGloveboxStore.load(context, fp)
-            lastSealed = sealed
+            val freshSealedRaw = CastAdapterStore.loadPrimary(context, fp)
+            val freshSealed = if (hostReconciled && freshSealedRaw?.scorecard?.sightGatePassed == true) {
+                freshSealedRaw.copy(scorecard = freshSealedRaw.scorecard.copy(sightGatePassed = false))
+            } else {
+                freshSealedRaw
+            }
+            lastSealed = freshSealed
             lastBlueprintMatched = false
-            lastHasPrev = hasPrev
+            lastHasPrev = CastAdapterStore.hasPrevious(context, fp)
             lastCandidates = emptyList()
             selectedIndex = 0
             lastBlockedByDrm = vec.drmWallDetected
@@ -1661,7 +1651,8 @@ class CastConduitCoordinator(
             chamberResetCount++
         }
         val cleanChamber = CastEliminationChamber.clear(context, fp)
-        val cleanBox = SinkGloveboxStore.clear(context, fp).copy(
+        val cleanBox = SinkGlovebox(
+            fingerprint = fp,
             avTransportControlUrl = vec.avTransportControlUrl,
             connectionManagerControlUrl = vec.connectionManagerControlUrl,
             avTransportEventSubUrl = vec.avTransportEventSubUrl,
@@ -1671,15 +1662,18 @@ class CastConduitCoordinator(
             updatedAtMs = System.currentTimeMillis()
         )
         // Intentional FULL-STATE reset (not a merge): the user explicitly asked to clear the
-        // chamber, so this write wins over any other instance's concurrent quarantine.
-        SinkGloveboxStore.save(context, cleanBox)
-        SessionTimeline.state("CONDUIT_CHAMBER", "fp=$fp reset=true gloveboxReset=true pairingPreserved=true")
+        // chamber, so this single atomic write wins without wiping pairing keys on disk first.
+        val savedBox = SinkGloveboxStore.save(context, cleanBox)
+        if (!savedBox) {
+            log(ProbeLevel.WARN, "CONDUIT_CHAMBER", "Failed to persist reset glovebox for $fp")
+        }
+        SessionTimeline.state("CONDUIT_CHAMBER", "fp=$fp reset=true gloveboxReset=$savedBox pairingPreserved=true")
         log(ProbeLevel.INFO, "CONDUIT_CHAMBER", "Cleared chamber quarantines & self-heal overrides for $fp (kept TV pairing keys)")
         synchronized(lock) {
             if (targetGen != myGen) return uiSnapshotLocked()
             conduitRev++
             lastChamber = cleanChamber
-            lastGlovebox = cleanBox
+            if (savedBox) lastGlovebox = cleanBox
             triedIrHashes.clear()
             attemptLedger.clear()
             sessionHealPass = 0

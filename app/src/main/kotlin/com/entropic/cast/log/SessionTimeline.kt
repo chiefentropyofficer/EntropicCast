@@ -352,10 +352,10 @@ object SessionTimeline {
         private var closed = false
 
         @Synchronized
-        fun write(data: ByteArray, offset: Int = 0, length: Int = data.size) {
+        fun write(data: ByteArray, offset: Int = 0, length: Int = (data.size - offset).coerceAtLeast(0)) {
             val out = outStream ?: return
-            if (closed || written >= maxBytes || length <= 0) return
-            val toWrite = minOf(length, maxBytes - written)
+            if (closed || written >= maxBytes || length <= 0 || offset < 0 || offset >= data.size) return
+            val toWrite = minOf(length, data.size - offset, maxBytes - written)
             runCatching {
                 out.write(data, offset, toWrite)
                 written += toWrite

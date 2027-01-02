@@ -276,7 +276,7 @@ class ClassicMirrorClient(
                 line.regionMatches(0, "Transfer-Encoding:", 0, 18, ignoreCase = true) &&
                     line.substringAfter(':').trim().equals("chunked", ignoreCase = true)
             }
-            var consumed = 0
+            var consumed = 0L
             var body = ByteArray(0)
             if (declaredLen > 0L) {
                 val captureCap = declaredLen.coerceAtMost(MAX_BODY_BYTES.toLong()).toInt()
@@ -291,7 +291,7 @@ class ClassicMirrorClient(
                     if (sink.size() < captureCap) {
                         sink.write(readBuf, 0, minOf(n, captureCap - sink.size()))
                     }
-                    consumed += n
+                    consumed += n.toLong()
                 }
                 body = sink.toByteArray()
             } else if (chunked) {

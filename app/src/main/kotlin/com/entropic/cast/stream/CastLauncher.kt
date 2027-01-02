@@ -497,7 +497,7 @@ class CastLauncher(
                 handler.emit(ProbeLevel.INFO, "PHASE_A_CONFIG", cfgSummary)
                 onMasterLog("PHASE_A_CONFIG", cfgSummary)
 
-                var res = rtspClient.executeRtspHandshake(host, rtspPort)
+                var res = rtspClient.executeRtspHandshake(host, rtspPort, wifiNetwork = launchWifiNetwork())
                 var rtspAttempt = 1
                 while (!(res.success && res.serverUdpPort > 0) && rtspAttempt < maxTry && ticket.stillValid) {
                     val isRefused = res.summary.contains("ECONNREFUSED", ignoreCase = true)
@@ -515,7 +515,7 @@ class CastLauncher(
                         slept += 100L
                     }
                     if (!ticket.stillValid) { r.stop(); mn.stop(); return@Thread }
-                    res = rtspClient.executeRtspHandshake(host, rtspPort)
+                    res = rtspClient.executeRtspHandshake(host, rtspPort, wifiNetwork = launchWifiNetwork())
                     rtspAttempt++
                 }
                 onMasterLog("AIRPLAY_RTSP", res.summary)

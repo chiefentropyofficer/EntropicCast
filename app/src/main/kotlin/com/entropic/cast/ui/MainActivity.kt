@@ -253,7 +253,9 @@ class MainActivity : Activity() {
                         )
                     )
                 }
+                val expectedGen = probeGen
                 postUi {
+                    if (probeGen != expectedGen) return@postUi
                     probingNow = false
                     lastConduitUi = ui
                     homeStage = HomeStage.PROMPT
@@ -1111,12 +1113,16 @@ class MainActivity : Activity() {
                 activeLaunch = null
                 activeBrowserQrUrl = null
                 claimUiCastArbiter()
+                val claimToken = ActiveCastArbiter.PROCESS.currentClaimTokenOf("ui")
                 val ok = castLauncher.startCast(
                     mode = CastStreamHandler.Mode.AIRPLAY,
                     host = action.host,
                     linkInfo = settingsPane.getLinkInfoText().toString(),
                     captureHub = captureHub
                 )
+                if (!ok && claimToken != 0L) {
+                    ActiveCastArbiter.PROCESS.release("ui", claimToken)
+                }
                 Toast.makeText(this, if (ok) "Starting manual AirPlay..." else "AirPlay start refused", Toast.LENGTH_SHORT).show()
             }
         }
@@ -1167,6 +1173,7 @@ class MainActivity : Activity() {
         // headless bridge cast (its onPreempted hook stops it) before this UI cast
         // starts. Pure stop path only — never re-claims.
         claimUiCastArbiter()
+        val claimToken = ActiveCastArbiter.PROCESS.currentClaimTokenOf("ui")
 
         val launchedFp = launch.ir.fingerprint
         val ok = castLauncher.startPipeline(
@@ -1223,6 +1230,9 @@ class MainActivity : Activity() {
             }
         )
         if (!ok) {
+            if (claimToken != 0L) {
+                ActiveCastArbiter.PROCESS.release("ui", claimToken)
+            }
             appendLog(ProbeLogEntry(System.currentTimeMillis(), ProbeLevel.WARN, "CAST", "Pipeline launch deferred/refused — retry in a moment"))
         }
         refreshPrimaryButton()
@@ -1680,10 +1690,19 @@ class MainActivity : Activity() {
         onOsWifiLinkSynced(wifiManager.inspectActiveWifiLink(), fromCallback = false)
         if (castHandler.isRunning(mode) || castHandler.pendingMode() == mode) {
             SessionTimeline.setButton("${mode.label}:STOP")
+            val claimToken = ActiveCastArbiter.PROCESS.currentClaimTokenOf("ui")
             Toast.makeText(this, "Stopping ${mode.label}...", Toast.LENGTH_SHORT).show()
             Thread({
-                castHandler.stopMode(mode, "${mode.label} manual stop")
-                captureHub.release()
+                try {
+                    castHandler.stopMode(mode, "${mode.label} manual stop")
+                    if (castHandler.activeMode() == null && castHandler.pendingMode() == null) {
+                        captureHub.release()
+                    }
+                } finally {
+                    if (claimToken != 0L && castHandler.activeMode() == null && castHandler.pendingMode() == null) {
+                        ActiveCastArbiter.PROCESS.release("ui", claimToken)
+                    }
+                }
             }, "manual-lane-stop").apply { isDaemon = true; start() }
             return
         }
@@ -1716,7 +1735,11 @@ class MainActivity : Activity() {
         // bridge cast must cleanly preempt each other instead of colliding on the capture
         // foreground service and the fixed local ports.
         claimUiCastArbiter()
+        val claimToken = ActiveCastArbiter.PROCESS.currentClaimTokenOf("ui")
         val accepted = castLauncher.startCast(mode, host, settingsPane.getLinkInfoText().toString(), dlnaControlUrl = dlnaUrl)
+        if (!accepted && claimToken != 0L) {
+            ActiveCastArbiter.PROCESS.release("ui", claimToken)
+        }
         Toast.makeText(this, if (accepted) "Starting ${mode.label}..." else "${mode.label} start refused", Toast.LENGTH_SHORT).show()
     }
 

@@ -131,8 +131,8 @@ object Fmp4WsStreamRunner {
                 SessionTimeline.state("WS_MSE", "RX protocol error (RFC 6455 §5.4 fragmentation): closing 1002", connId)
                 writeLock.withLock {
                     runCatching { WebSocketServerUtil.writeCloseFrame(bufferedOut, 1002, "Fragmentation protocol error") }
+                    closeStatusSent.set(true)
                 }
-                closeStatusSent.set(true)
                 stopped.set(true)
             }
 

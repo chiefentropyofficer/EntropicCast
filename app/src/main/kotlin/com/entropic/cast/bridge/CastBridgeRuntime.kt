@@ -898,6 +898,7 @@ object CastBridgeRuntime {
         // clear would open the NEWER start's consent window to a third start.
         synchronized(lock) {
             if (pendingStartToken == startToken) {
+                pendingStartToken = 0L
                 startIntentInFlight.set(false)
             }
         }

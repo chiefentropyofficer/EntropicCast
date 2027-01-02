@@ -88,7 +88,7 @@ object HisenseVidaaLauncher {
         onLog: (ProbeLogEntry) -> Unit
     ): VidaaResult {
         val connId = SessionTimeline.nextConnId()
-        val clientId = "EntropicCast"
+        val clientId = "EntropicCast-${java.util.UUID.randomUUID().toString().take(8)}"
         val topic = "/remoteapp/tv/ui_service/$clientId/actions/launchapp"
         val payload = buildLaunchBrowserJson(castUrl)
 
@@ -109,7 +109,7 @@ object HisenseVidaaLauncher {
 
     fun closeBrowser(host: String, port: Int = MQTT_PORT, onLog: (ProbeLogEntry) -> Unit) {
         val connId = SessionTimeline.nextConnId()
-        val clientId = "EntropicCast"
+        val clientId = "EntropicCast-${java.util.UUID.randomUUID().toString().take(8)}"
         val topic = "/remoteapp/tv/remote_service/$clientId/actions/sendkey"
         for (useTls in booleanArrayOf(true, false)) {
             if (publishOnce(host, port, useTls, clientId, topic, "KEY_EXIT", connId).ok) {
